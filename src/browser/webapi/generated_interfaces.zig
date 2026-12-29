@@ -410,8 +410,6 @@ pub fn registerTypes() []const type {
         IntegrityViolationReportBody,
         Origin,
         PageSwapEvent,
-        PerformanceLongAnimationFrameTiming,
-        PerformanceScriptTiming,
         PeriodicSyncManager,
         Profiler,
         PushManager,
@@ -9740,59 +9738,6 @@ pub const PageSwapEvent = struct {
 
         pub const viewTransition = bridge.accessor(InitDictionary.Field(PageSwapEvent, "_viewTransition").get, null, .{});
         pub const activation = bridge.accessor(InitDictionary.Field(PageSwapEvent, "_activation").get, null, .{});
-    };
-};
-
-pub const PerformanceLongAnimationFrameTiming = struct {
-    _proto: *Performance.Entry,
-
-    pub const Proto = Performance.Entry;
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(PerformanceLongAnimationFrameTiming);
-
-        pub const Meta = struct {
-            pub const name = "PerformanceLongAnimationFrameTiming";
-            pub const constructor_after = "toJSON";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-
-        pub const renderStart = bridge.stubAccessor(.{});
-        pub const styleAndLayoutStart = bridge.stubAccessor(.{});
-        pub const firstUIEventTimestamp = bridge.stubAccessor(.{});
-        pub const blockingDuration = bridge.stubAccessor(.{});
-        pub const scripts = bridge.stubAccessor(.{});
-        pub const toJSON = bridge.stubFunction(0, .{});
-        pub const paintTime = bridge.stubAccessor(.{});
-        pub const presentationTime = bridge.stubAccessor(.{});
-    };
-};
-
-pub const PerformanceScriptTiming = struct {
-    _proto: *Performance.Entry,
-
-    pub const Proto = Performance.Entry;
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(PerformanceScriptTiming);
-
-        pub const Meta = struct {
-            pub const name = "PerformanceScriptTiming";
-            pub const constructor_after = "toJSON";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-
-        pub const invokerType = bridge.stubAccessor(.{});
-        pub const invoker = bridge.stubAccessor(.{});
-        pub const executionStart = bridge.stubAccessor(.{});
-        pub const forcedStyleAndLayoutDuration = bridge.stubAccessor(.{});
-        pub const pauseDuration = bridge.stubAccessor(.{});
-        pub const sourceURL = bridge.stubAccessor(.{});
-        pub const sourceFunctionName = bridge.stubAccessor(.{});
-        pub const sourceCharPosition = bridge.stubAccessor(.{});
-        pub const toJSON = bridge.stubFunction(0, .{});
-        pub const windowAttribution = bridge.stubAccessor(.{});
-        pub const window = bridge.stubAccessor(.{});
     };
 };
 

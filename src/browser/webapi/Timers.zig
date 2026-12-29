@@ -64,6 +64,8 @@ _nesting_level: u8 = 0,
 _frame_queued: u64 = 0,
 _frame_time: u64 = 0,
 _in_frame: bool = false,
+// Animation frame callbacks waiting for their frame.
+_animation_frames: u32 = 0,
 
 const Key = u32;
 const CallbackHashMap = std.HashMapUnmanaged(
@@ -180,7 +182,13 @@ pub fn scheduleAnimationFrame(self: *Timers, exec: *js.Execution, cb: js.Functio
     if (self._callbacks.get(id)) |callback| {
         callback.frame_tick = tick;
     }
+    self._animation_frames += 1;
     return id;
+}
+
+/// An animation frame callback is waiting: the next frame renders.
+pub fn hasAnimationFrames(self: *const Timers) bool {
+    return self._animation_frames > 0;
 }
 
 fn frameTime(self: *Timers, queued: u64) u64 {
@@ -198,7 +206,7 @@ fn vsync(k: u64) u64 {
     return k * std.time.us_per_s / refresh_rate;
 }
 
-fn nextVsyncAfter(t: u64) u64 {
+pub fn nextVsyncAfter(t: u64) u64 {
     var k = t * refresh_rate / std.time.us_per_s;
     while (vsync(k) <= t) k += 1;
     return vsync(k);
@@ -221,6 +229,9 @@ pub fn clear(self: *Timers, id: u32) void {
     var sc = self._callbacks.fetchRemove(id) orelse return;
     if (sc.value.repeat_ms != null) {
         self._repeating -= 1;
+    }
+    if (sc.value.mode == .animation_frame) {
+        self._animation_frames -|= 1;
     }
     sc.value.removed = true;
 }
@@ -330,6 +341,15 @@ const ScheduleCallback = struct {
         }
 
         const timers = self.timers;
+        const loaf = &self.exec.page.loaf;
+        switch (self.mode) {
+            .idle => loaf.setInvoker(.{ .callback = "IdleRequestCallback" }),
+            .animation_frame => {
+                timers._animation_frames -|= 1;
+                loaf.setInvoker(.animation_frame);
+            },
+            .normal => loaf.setInvoker(.{ .callback = if (self.repeat_ms != null) "TimerHandler:setInterval" else "TimerHandler:setTimeout" }),
+        }
         const prev_nesting = timers._nesting_level;
         timers._nesting_level = self.nesting;
         defer timers._nesting_level = prev_nesting;

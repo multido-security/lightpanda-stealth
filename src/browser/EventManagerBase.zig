@@ -527,6 +527,9 @@ pub const Listener = struct {
         event: *Event,
         comptime context: []const u8,
     ) error{ExecutionTerminated}!void {
+        if (event._current_target) |target| {
+            local.ctx.page.loaf.setInvoker(.{ .listener = .{ .target = target, .type = event.getType() } });
+        }
         switch (self.function) {
             .value => |value| {
                 var try_catch: js.TryCatch = undefined;

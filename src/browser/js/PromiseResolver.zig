@@ -45,6 +45,8 @@ pub fn promise(self: PromiseResolver) js.Promise {
 }
 
 pub fn resolve(self: PromiseResolver, comptime source: []const u8, value: anytype) void {
+    // Settled from outside JS, its reactions are a task of the promise's.
+    self.local.ctx.page.loaf.noteSettled(self.local.ctx, source, false);
     self._resolve(value) catch |err| {
         // A string too long for V8 (e.g. text() on a huge body): reject the
         // way a synchronous call throws, rather than leaving it pending.
@@ -68,6 +70,7 @@ fn _resolve(self: PromiseResolver, value: anytype) !void {
 }
 
 pub fn reject(self: PromiseResolver, comptime source: []const u8, value: anytype) void {
+    self.local.ctx.page.loaf.noteSettled(self.local.ctx, source, true);
     self._reject(value) catch |err| {
         log.err(.bug, "reject", .{ .source = source, .err = err, .persistent = false });
     };

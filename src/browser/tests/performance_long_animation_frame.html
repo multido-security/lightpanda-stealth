@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<script src="testing.js"></script>
+<body>
+<div id=target>x</div>
+<script id=commit_task>
+{
+  // The task that commits a document and parses its first chunk isn't
+  // timed: Chrome reports no frame for this script.
+  const t = performance.now();
+  while (performance.now() - t < 60) {}
+  testing.expectEqual(0, performance.getEntriesByType('long-animation-frame').length);
+}
+</script>
+
+<script id=shape>
+{
+  // Chrome 155's interfaces, in its member order.
+  testing.expectEqual(PerformanceEntry.prototype, Object.getPrototypeOf(PerformanceLongAnimationFrameTiming.prototype));
+  testing.expectEqual(
+    'renderStart,styleAndLayoutStart,firstUIEventTimestamp,blockingDuration,scripts,toJSON,constructor,paintTime,presentationTime',
+    Object.getOwnPropertyNames(PerformanceLongAnimationFrameTiming.prototype).join(','));
+  testing.expectEqual(PerformanceEntry.prototype, Object.getPrototypeOf(PerformanceScriptTiming.prototype));
+  testing.expectEqual(
+    'invokerType,invoker,executionStart,forcedStyleAndLayoutDuration,pauseDuration,sourceURL,sourceFunctionName,sourceCharPosition,toJSON,constructor,windowAttribution,window',
+    Object.getOwnPropertyNames(PerformanceScriptTiming.prototype).join(','));
+  testing.expectError('TypeError', () => new PerformanceLongAnimationFrameTiming());
+  testing.expectError('TypeError', () => new PerformanceScriptTiming());
+  testing.expectEqual(true, PerformanceObserver.supportedEntryTypes.includes('long-animation-frame'));
+}
+</script>
+
+<script id=frames type=module>
+{
+  // Each step's values as headless Chrome 155 reports them.
+  const busy = (ms) => { const t = performance.now(); while (performance.now() - t < ms) {} };
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const frames = () => performance.getEntriesByType('long-animation-frame');
+  const source = document.getElementById('frames').textContent;
+  const observed = [];
+  new PerformanceObserver((list) => observed.push(...list.getEntries())).observe({ type: 'long-animation-frame' });
+
+  const state = await testing.async();
+  const results = {};
+  (async () => {
+    await wait(20);
+
+    // A long task with nothing to render is a frame of its own: the first,
+    // as the parser's script wasn't timed.
+    setTimeout(function work() { busy(60); }, 0);
+    await wait(150);
+    results.plain = frames().slice();
+
+    // Two shorter ones aren't joined.
+    const before = frames().length;
+    setTimeout(() => busy(30), 0);
+    setTimeout(() => busy(30), 0);
+    await wait(150);
+    results.short = frames().length - before;
+
+    // A task that asks for an animation frame: the frame ends after it.
+    setTimeout(() => {
+      requestAnimationFrame(function paint() { busy(55); });
+      busy(20);
+    }, 0);
+    await wait(250);
+    results.animated = frames().at(-1);
+
+    // A task that changes the DOM renders right after.
+    setTimeout(() => { busy(70); document.getElementById('target').textContent = 'y'; }, 0);
+    await wait(250);
+    results.changed = frames().at(-1);
+    state.resolve(results);
+  })();
+
+  await state.done(({ plain, short, animated, changed }) => {
+    testing.expectEqual(1, plain.length);
+    const e = plain[0];
+    testing.expectEqual('long-animation-frame', e.name);
+    testing.expectEqual('long-animation-frame', e.entryType);
+    testing.expectEqual('[object PerformanceLongAnimationFrameTiming]', Object.prototype.toString.call(e));
+    testing.expectEqual(true, e.duration > 50);
+    testing.expectEqual(0, e.renderStart);
+    testing.expectEqual(0, e.styleAndLayoutStart);
+    testing.expectEqual(0, e.paintTime);
+    testing.expectEqual(0, e.presentationTime);
+    testing.expectEqual(0, e.firstUIEventTimestamp);
+    testing.expectEqual(true, Math.abs(e.blockingDuration - (e.duration - 50)) < 2);
+    testing.expectEqual(e, observed[0]);
+    testing.expectEqual(0, performance.getEntriesByType('script').length);
+
+    testing.expectEqual(e.scripts, e.scripts);
+    testing.expectEqual(true, Object.isFrozen(e.scripts));
+    testing.expectEqual(1, e.scripts.length);
+    const s = e.scripts[0];
+    testing.expectEqual('[object PerformanceScriptTiming]', Object.prototype.toString.call(s));
+    testing.expectEqual('script', s.name);
+    testing.expectEqual('script', s.entryType);
+    testing.expectEqual('TimerHandler:setTimeout', s.invoker);
+    testing.expectEqual('user-callback', s.invokerType);
+    testing.expectEqual('work', s.sourceFunctionName);
+    testing.expectEqual(location.href, s.sourceURL);
+    testing.expectEqual(source.indexOf('function work(') + 'function work'.length, s.sourceCharPosition);
+    testing.expectEqual('self', s.windowAttribution);
+    testing.expectEqual(window, s.window);
+    testing.expectEqual(s.startTime, s.executionStart);
+    testing.expectEqual(true, s.duration >= 59.9);
+    testing.expectEqual(0, s.forcedStyleAndLayoutDuration);
+    testing.expectEqual(0, s.pauseDuration);
+
+    // toJSON: a frame that didn't render has no paint times, and it lists
+    // the scripts themselves.
+    const json = e.toJSON();
+    testing.expectEqual('name,entryType,startTime,duration,navigationId,renderStart,styleAndLayoutStart,firstUIEventTimestamp,blockingDuration,scripts', Object.keys(json).join(','));
+    testing.expectEqual(s, json.scripts[0]);
+    testing.expectEqual('name,entryType,startTime,duration,navigationId,invoker,invokerType,windowAttribution,executionStart,forcedStyleAndLayoutDuration,pauseDuration,sourceURL,sourceFunctionName,sourceCharPosition', Object.keys(s.toJSON()).join(','));
+
+    testing.expectEqual(0, short);
+
+    // The animation frame callback is the rendering: it starts it, and
+    // style and layout follow it.
+    testing.expectEqual(2, animated.scripts.length);
+    testing.expectEqual('TimerHandler:setTimeout', animated.scripts[0].invoker);
+    testing.expectEqual('FrameRequestCallback', animated.scripts[1].invoker);
+    testing.expectEqual('paint', animated.scripts[1].sourceFunctionName);
+    testing.expectEqual(true, animated.renderStart >= animated.scripts[1].startTime - 0.2);
+    testing.expectEqual(true, animated.renderStart > animated.startTime + 19);
+    testing.expectEqual(true, animated.styleAndLayoutStart >= animated.renderStart + 54.9);
+    testing.expectEqual(true, animated.paintTime >= animated.styleAndLayoutStart);
+    testing.expectEqual(true, Math.abs(animated.paintTime - (animated.startTime + animated.duration)) < 0.01);
+    testing.expectEqual(Math.round(animated.presentationTime), animated.presentationTime);
+    testing.expectEqual(true, animated.presentationTime >= animated.paintTime);
+    testing.expectEqual(true, Math.abs(animated.blockingDuration - (animated.duration - 50)) < 2);
+    testing.expectEqual('name,entryType,startTime,duration,navigationId,paintTime,presentationTime,renderStart,styleAndLayoutStart,firstUIEventTimestamp,blockingDuration,scripts', Object.keys(animated.toJSON()).join(','));
+
+    // The vsync passed during the task: no wait for the next one.
+    testing.expectEqual(true, changed.duration > 69.5 && changed.duration < 90);
+    testing.expectEqual(changed.renderStart, changed.styleAndLayoutStart);
+    testing.expectEqual(true, changed.renderStart > changed.startTime + 69);
+  });
+}
+</script>
+
+<script id=invokers type=module>
+{
+  // What each kind of entry point is named, after the frames above.
+  const busy = (ms) => { const t = performance.now(); while (performance.now() - t < ms) {} };
+  const t0 = performance.now();
+  const state = await testing.async();
+  const channel = new MessageChannel();
+  channel.port1.onmessage = function () { busy(60); };
+  setTimeout(() => channel.port2.postMessage(1), 900);
+  setTimeout(() => {
+    // Dispatched by a timer, the listener is the timer's script.
+    const div = document.getElementById('target');
+    div.addEventListener('ping', () => busy(60));
+    div.dispatchEvent(new Event('ping'));
+  }, 1150);
+  setTimeout(() => {
+    // A mutation callback runs in the timer's checkpoint: still the timer's.
+    const div = document.createElement('div');
+    document.body.appendChild(div);
+    new MutationObserver(() => busy(60)).observe(div, { attributes: true });
+    setTimeout(() => div.setAttribute('a', '1'), 0);
+  }, 1400);
+  setTimeout(() => {
+    // The reaction to the promise that ran long: Response.text's.
+    fetch(location.href).then((r) => r.text()).then(() => busy(60));
+  }, 1650);
+  setTimeout(() => state.resolve(performance.getEntriesByType('long-animation-frame')
+    .filter((e) => e.startTime > t0 + 880)
+    .map((e) => e.scripts.map((s) => s.invokerType + ' ' + s.invoker + ' ' + s.sourceFunctionName).join('|'))), 2000);
+  await state.done((seen) => {
+    testing.expectEqual([
+      'event-listener MessagePort.onmessage ',
+      'user-callback TimerHandler:setTimeout ',
+      'user-callback TimerHandler:setTimeout ',
+      'resolve-promise Response.text.then ',
+    ], seen);
+  });
+}
+</script>
+</body>

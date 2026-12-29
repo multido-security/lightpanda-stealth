@@ -169,8 +169,9 @@ pub fn takeRecords(self: *PerformanceObserver) ![]*Performance.Entry {
     return records;
 }
 
+// The types we report, among Chrome's.
 fn getSupportedEntryTypes() []const []const u8 {
-    return &.{ "mark", "measure", "navigation", "resource" };
+    return &.{ "long-animation-frame", "mark", "measure", "navigation", "paint", "resource", "visibility-state" };
 }
 
 /// Returns true if observer interested with given entry.
@@ -198,6 +199,7 @@ pub fn dispatch(self: *PerformanceObserver) !void {
     self._js.localScope(&ls);
     defer ls.deinit();
 
+    ls.local.ctx.page.loaf.setInvoker(.{ .callback = "PerformanceObserverCallback" });
     ls.toLocal(self._callback).callWithThisReport(self, .{ EntryList{ ._entries = records }, self }) catch |err| {
         log.debug(.frame, "PerfObserver.dispatch", .{ .err = err });
         return err;

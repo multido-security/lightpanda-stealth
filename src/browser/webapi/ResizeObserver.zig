@@ -186,6 +186,7 @@ pub fn deliverEntries(self: *ResizeObserver, frame: *Frame) !void {
     frame.js.localScope(&ls);
     defer ls.deinit();
 
+    frame.page.loaf.setInvoker(.{ .callback = "ResizeObserverCallback" });
     ls.toLocal(self._callback).callWithThisReport(self, .{ entries.items, self }) catch |err| {
         log.debug(.frame, "ResizeObserver.deliverEntries", .{ .err = err });
         return err;

@@ -25,6 +25,8 @@ const Factory = @import("../Factory.zig");
 const Scheduler = @import("../js/Scheduler.zig");
 
 const Event = @import("Event.zig");
+const Timers = @import("Timers.zig");
+const Window = @import("Window.zig");
 const EventTarget = @import("EventTarget.zig");
 const EventCounts = @import("EventCounts.zig");
 const PerformanceObserver = @import("PerformanceObserver.zig");
@@ -38,7 +40,7 @@ const DEFAULT_RESOURCE_BUFFER_SIZE = 250;
 const BUFFER_FULL = "resourcetimingbufferfull";
 
 pub fn registerTypes() []const type {
-    return &.{ Performance, Entry, Mark, Measure, ResourceTiming, NavigationTiming, PaintTiming, VisibilityState, ServerTiming, PerformanceTiming, PerformanceNavigation, MemoryInfo };
+    return &.{ Performance, Entry, Mark, Measure, ResourceTiming, NavigationTiming, PaintTiming, VisibilityState, LongAnimationFrameTiming, ScriptTiming, ServerTiming, PerformanceTiming, PerformanceNavigation, MemoryInfo };
 }
 
 const Performance = @This();
@@ -69,6 +71,8 @@ _navigation: PerformanceNavigation = .{},
 _navigation_timing: ?*NavigationTiming = null,
 // Whether the first paint entries are in.
 _painted: bool = false,
+// The long-animation-frame entries in _entries.
+_long_animation_frames: u32 = 0,
 // Set by the Frame before it fetches the document.
 _navigation_type: NavigationTiming.Type = .navigate,
 _event_counts: EventCounts = .{},
@@ -474,6 +478,112 @@ pub fn addPaints(self: *Performance, paint_time: f64) !void {
         try self.insertOrdered(&self._entries, p._proto);
         try self.notifyObservers(p._proto);
     }
+}
+
+// https://w3c.github.io/long-animation-frames/#sec-loaf-timing
+const LONG_ANIMATION_FRAME_BUFFER_SIZE = 200;
+
+/// A script of a long animation frame; see LongAnimationFrames.zig. Times
+/// are highResTimestamp's.
+pub const ScriptInfo = struct {
+    start: u64,
+    end: u64,
+    invoker_type: []const u8,
+    invoker: []const u8,
+    source_url: []const u8,
+    function_name: []const u8,
+    char_position: i32,
+    window_attribution: []const u8,
+    window: ?*Window,
+};
+
+pub const LongAnimationFrameInfo = struct {
+    start: u64,
+    end: u64,
+    // 0 when nothing was rendered.
+    render_start: u64,
+    style_and_layout_start: u64,
+    first_ui_event: u64,
+    blocking: u64,
+    scripts: []const ScriptInfo,
+};
+
+/// A frame of over 50ms that ran this window's scripts. A rendered one goes
+/// in at its presentation, the next vsync, as Chrome's waits for it.
+pub fn addLongAnimationFrame(self: *Performance, info: LongAnimationFrameInfo) !void {
+    const start = self.fromMonotonic(info.start);
+    const rendered = info.render_start != 0;
+    const paint_time = if (rendered) self.fromMonotonic(info.end) else 0;
+    const presented = if (rendered) Timers.nextVsyncAfter(info.end) else 0;
+
+    const scripts = try self._arena.alloc(*ScriptTiming, info.scripts.len);
+    for (info.scripts, scripts) |script, *out| {
+        const script_start = self.fromMonotonic(script.start);
+        const st = try self._factory.chained(.{
+            Entry{
+                ._start_time = script_start,
+                ._duration = self.fromMonotonic(script.end) - script_start,
+                ._name = "script",
+                ._type = undefined,
+            },
+            ScriptTiming{
+                ._proto = undefined,
+                ._invoker_type = script.invoker_type,
+                ._invoker = script.invoker,
+                ._execution_start = script_start,
+                ._source_url = script.source_url,
+                ._function_name = script.function_name,
+                ._char_position = script.char_position,
+                ._window_attribution = script.window_attribution,
+                ._window = script.window,
+            },
+        });
+        st._proto._type = .{ .script = st };
+        out.* = st;
+    }
+
+    const loaf = try self._factory.chained(.{
+        Entry{
+            ._start_time = start,
+            ._duration = @max(0, (if (rendered) paint_time else self.fromMonotonic(info.end)) - start),
+            ._name = "long-animation-frame",
+            ._type = undefined,
+        },
+        LongAnimationFrameTiming{
+            ._proto = undefined,
+            ._performance = self,
+            ._render_start = if (rendered) self.fromMonotonic(info.render_start) else 0,
+            ._style_and_layout_start = if (rendered) self.fromMonotonic(info.style_and_layout_start) else 0,
+            ._first_ui_event_timestamp = if (info.first_ui_event != 0) self.fromMonotonic(info.first_ui_event) else 0,
+            ._blocking_duration = millisBetween(0, self.clamp(info.blocking)),
+            ._paint_time = paint_time,
+            // Chrome's presentation times are whole milliseconds.
+            ._presentation_time = if (rendered) @ceil(self.fromMonotonic(presented)) else 0,
+            ._scripts = scripts,
+        },
+    });
+    loaf._proto._type = .{ .@"long-animation-frame" = loaf };
+
+    const now_us = highResTimestamp();
+    if (presented > now_us) {
+        const delay: u32 = @intCast(@min((presented - now_us + 999) / 1000, std.math.maxInt(u32)));
+        return self._scheduler.add(loaf, struct {
+            fn run(ptr: *anyopaque) anyerror!?u32 {
+                const entry: *LongAnimationFrameTiming = @ptrCast(@alignCast(ptr));
+                try entry._performance.timeLongAnimationFrame(entry);
+                return null;
+            }
+        }.run, delay, .{ .name = "Performance.longAnimationFrame", .blocks_done = false });
+    }
+    try self.timeLongAnimationFrame(loaf);
+}
+
+fn timeLongAnimationFrame(self: *Performance, loaf: *LongAnimationFrameTiming) !void {
+    if (self._long_animation_frames < LONG_ANIMATION_FRAME_BUFFER_SIZE) {
+        self._long_animation_frames += 1;
+        try self.insertOrdered(&self._entries, loaf._proto);
+    }
+    try self.notifyObservers(loaf._proto);
 }
 
 pub const NavigationPhase = enum {
@@ -1061,7 +1171,7 @@ pub const Entry = struct {
         first_input,
         @"largest-contentful-paint",
         @"layout-shift",
-        @"long-animation-frame",
+        @"long-animation-frame": *LongAnimationFrameTiming,
         longtask,
         measure: *Measure,
         navigation: *ResourceTiming,
@@ -1070,6 +1180,7 @@ pub const Entry = struct {
         taskattribution,
         @"visibility-state": *VisibilityState,
         mark: *Mark,
+        script: *ScriptTiming,
 
         pub const Enum = enum(u8) {
             element = 1, // Changing this affect PerformanceObserver's behavior.
@@ -1086,6 +1197,8 @@ pub const Entry = struct {
             taskattribution = 12,
             @"visibility-state" = 13,
             mark = 14,
+            // A long animation frame's script: listed by the frame alone.
+            script = 15,
             // If we ever have types more than 16, we have to update entry
             // table of PerformanceObserver too.
 
@@ -1130,6 +1243,8 @@ pub const Entry = struct {
                 try r._type.navigation.jsonInto(result);
             },
             .paint => |p| try p.jsonInto(result),
+            .@"long-animation-frame" => |l| try l.jsonInto(result, exec),
+            .script => |st| try st.jsonInto(result),
             else => {},
         }
         return result;
@@ -1196,6 +1311,199 @@ const PaintTiming = struct {
         pub const toJSON = bridge.function(PaintTiming.toJSON, .{});
         pub const paintTime = bridge.accessor(PaintTiming.getPaintTime, null, .{});
         pub const presentationTime = bridge.accessor(PaintTiming.getPresentationTime, null, .{});
+    };
+};
+
+/// A frame of over 50ms: its tasks, its rendering and its long scripts.
+const LongAnimationFrameTiming = struct {
+    pub const Proto = Entry;
+
+    _proto: *Entry,
+    _performance: *Performance,
+    _render_start: f64,
+    _style_and_layout_start: f64,
+    _first_ui_event_timestamp: f64,
+    _blocking_duration: f64,
+    _paint_time: f64,
+    _presentation_time: f64,
+    _scripts: []const *ScriptTiming,
+    // The frozen array `scripts` returns, the same each time.
+    _frozen_scripts: ?js.Object.Global = null,
+
+    fn getRenderStart(self: *const LongAnimationFrameTiming) f64 {
+        return self._render_start;
+    }
+
+    fn getStyleAndLayoutStart(self: *const LongAnimationFrameTiming) f64 {
+        return self._style_and_layout_start;
+    }
+
+    fn getFirstUIEventTimestamp(self: *const LongAnimationFrameTiming) f64 {
+        return self._first_ui_event_timestamp;
+    }
+
+    fn getBlockingDuration(self: *const LongAnimationFrameTiming) f64 {
+        return self._blocking_duration;
+    }
+
+    fn getPaintTime(self: *const LongAnimationFrameTiming) f64 {
+        return self._paint_time;
+    }
+
+    fn getPresentationTime(self: *const LongAnimationFrameTiming) f64 {
+        return self._presentation_time;
+    }
+
+    fn getScripts(self: *LongAnimationFrameTiming, exec: *const Execution) !js.Value {
+        const local = exec.js.local.?;
+        if (self._frozen_scripts) |frozen| {
+            return frozen.local(local).toValue();
+        }
+        const array = local.newArray(@intCast(self._scripts.len));
+        for (self._scripts, 0..) |script, i| {
+            _ = try array.set(@intCast(i), script, .{});
+        }
+        try freezeArray(array, exec);
+        // Kept in the owner's context alone: another's can go first.
+        if (exec.js == self._performance._exec.js) {
+            self._frozen_scripts = try array.toObject().persist();
+        }
+        return array.toValue();
+    }
+
+    // Chrome's toJSON has the paint times of a frame that rendered, after
+    // the entry's own members.
+    fn jsonInto(self: *LongAnimationFrameTiming, result: js.Object, exec: *const Execution) !void {
+        if (self._paint_time != 0) {
+            _ = try result.set("paintTime", self._paint_time, .{});
+            _ = try result.set("presentationTime", self._presentation_time, .{});
+        }
+        _ = try result.set("renderStart", self._render_start, .{});
+        _ = try result.set("styleAndLayoutStart", self._style_and_layout_start, .{});
+        _ = try result.set("firstUIEventTimestamp", self._first_ui_event_timestamp, .{});
+        _ = try result.set("blockingDuration", self._blocking_duration, .{});
+        _ = try result.set("scripts", try self.getScripts(exec), .{});
+    }
+
+    fn toJSON(self: *LongAnimationFrameTiming, exec: *const Execution) !js.Object {
+        return self._proto.toJSON(exec);
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(LongAnimationFrameTiming);
+
+        pub const Meta = struct {
+            pub const name = "PerformanceLongAnimationFrameTiming";
+            pub var class_id: bridge.ClassId = undefined;
+            pub const constructor_after = "toJSON";
+        };
+
+        pub const renderStart = bridge.accessor(LongAnimationFrameTiming.getRenderStart, null, .{});
+        pub const styleAndLayoutStart = bridge.accessor(LongAnimationFrameTiming.getStyleAndLayoutStart, null, .{});
+        pub const firstUIEventTimestamp = bridge.accessor(LongAnimationFrameTiming.getFirstUIEventTimestamp, null, .{});
+        pub const blockingDuration = bridge.accessor(LongAnimationFrameTiming.getBlockingDuration, null, .{});
+        pub const scripts = bridge.accessor(LongAnimationFrameTiming.getScripts, null, .{});
+        pub const toJSON = bridge.function(LongAnimationFrameTiming.toJSON, .{});
+        pub const paintTime = bridge.accessor(LongAnimationFrameTiming.getPaintTime, null, .{});
+        pub const presentationTime = bridge.accessor(LongAnimationFrameTiming.getPresentationTime, null, .{});
+    };
+};
+
+/// A script of 5ms or more that a long animation frame ran.
+const ScriptTiming = struct {
+    pub const Proto = Entry;
+
+    _proto: *Entry,
+    _invoker_type: []const u8,
+    _invoker: []const u8,
+    _execution_start: f64,
+    _source_url: []const u8,
+    _function_name: []const u8,
+    _char_position: i32,
+    _window_attribution: []const u8,
+    _window: ?*Window,
+
+    fn getInvokerType(self: *const ScriptTiming) []const u8 {
+        return self._invoker_type;
+    }
+
+    fn getInvoker(self: *const ScriptTiming) []const u8 {
+        return self._invoker;
+    }
+
+    fn getExecutionStart(self: *const ScriptTiming) f64 {
+        return self._execution_start;
+    }
+
+    // Neither is measured: no forced layout, no pause (alert, sync XHR).
+    fn getForcedStyleAndLayoutDuration(_: *const ScriptTiming) f64 {
+        return 0;
+    }
+
+    fn getPauseDuration(_: *const ScriptTiming) f64 {
+        return 0;
+    }
+
+    fn getSourceURL(self: *const ScriptTiming) []const u8 {
+        return self._source_url;
+    }
+
+    fn getSourceFunctionName(self: *const ScriptTiming) []const u8 {
+        return self._function_name;
+    }
+
+    fn getSourceCharPosition(self: *const ScriptTiming) i32 {
+        return self._char_position;
+    }
+
+    fn getWindowAttribution(self: *const ScriptTiming) []const u8 {
+        return self._window_attribution;
+    }
+
+    fn getWindow(self: *const ScriptTiming, exec: *const Execution) ?Window.Access {
+        const window = self._window orelse return null;
+        return switch (exec.js.global) {
+            .frame => |frame| Window.Access.init(frame.window, window),
+            .worker => null,
+        };
+    }
+
+    fn jsonInto(self: *const ScriptTiming, result: js.Object) !void {
+        _ = try result.set("invoker", self._invoker, .{});
+        _ = try result.set("invokerType", self._invoker_type, .{});
+        _ = try result.set("windowAttribution", self._window_attribution, .{});
+        _ = try result.set("executionStart", self._execution_start, .{});
+        _ = try result.set("forcedStyleAndLayoutDuration", @as(f64, 0), .{});
+        _ = try result.set("pauseDuration", @as(f64, 0), .{});
+        _ = try result.set("sourceURL", self._source_url, .{});
+        _ = try result.set("sourceFunctionName", self._function_name, .{});
+        _ = try result.set("sourceCharPosition", self._char_position, .{});
+    }
+
+    fn toJSON(self: *ScriptTiming, exec: *const Execution) !js.Object {
+        return self._proto.toJSON(exec);
+    }
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(ScriptTiming);
+
+        pub const Meta = struct {
+            pub const name = "PerformanceScriptTiming";
+            pub var class_id: bridge.ClassId = undefined;
+            pub const constructor_after = "toJSON";
+        };
+
+        pub const invokerType = bridge.accessor(ScriptTiming.getInvokerType, null, .{});
+        pub const invoker = bridge.accessor(ScriptTiming.getInvoker, null, .{});
+        pub const executionStart = bridge.accessor(ScriptTiming.getExecutionStart, null, .{});
+        pub const forcedStyleAndLayoutDuration = bridge.accessor(ScriptTiming.getForcedStyleAndLayoutDuration, null, .{});
+        pub const pauseDuration = bridge.accessor(ScriptTiming.getPauseDuration, null, .{});
+        pub const sourceURL = bridge.accessor(ScriptTiming.getSourceURL, null, .{});
+        pub const sourceFunctionName = bridge.accessor(ScriptTiming.getSourceFunctionName, null, .{});
+        pub const sourceCharPosition = bridge.accessor(ScriptTiming.getSourceCharPosition, null, .{});
+        pub const toJSON = bridge.function(ScriptTiming.toJSON, .{});
+        pub const windowAttribution = bridge.accessor(ScriptTiming.getWindowAttribution, null, .{});
+        pub const window = bridge.accessor(ScriptTiming.getWindow, null, .{});
     };
 };
 
@@ -2004,6 +2312,7 @@ const testing = @import("../../testing.zig");
 test "WebApi: Performance" {
     try testing.htmlRunner("performance.html", .{});
     try testing.htmlRunner("performance_paint.html", .{});
+    try testing.htmlRunner("performance_long_animation_frame.html", .{});
     try testing.htmlRunner("performance_server_timing.html", .{});
 }
 

@@ -15,5 +15,9 @@
     _ZN2v87Isolate42SetModifyCodeGenerationFromStringsCallbackEPFNS_37ModifyCodeGenerationFromStringsResultENS_5LocalINS_7ContextEEENS2_INS_5ValueEEEbE;
     /* v8::FunctionTemplate::HasInstance(), for an operation's receiver */
     _ZN2v816FunctionTemplate11HasInstanceENS_5LocalINS_5ValueEEE;
+    /* v8::Function::GetScriptOrigin() and GetScriptStartPosition(), for a
+       long animation frame's script timing */
+    _ZNK2v88Function15GetScriptOriginEv;
+    _ZNK2v88Function22GetScriptStartPositionEv;
   local: *;
 };

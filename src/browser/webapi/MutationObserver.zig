@@ -362,6 +362,7 @@ pub fn deliverRecords(self: *MutationObserver, frame: *Frame) !void {
     frame.js.localScope(&ls);
     defer ls.deinit();
 
+    frame.page.loaf.setInvoker(.{ .callback = "MutationCallback" });
     ls.toLocal(self._callback).callWithThisReport(self, .{ records, self }) catch |err| {
         log.debug(.frame, "MutObserver.deliverRecords", .{ .err = err });
         return err;

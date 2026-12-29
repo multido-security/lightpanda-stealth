@@ -420,6 +420,7 @@ pub fn deliverEntries(self: *IntersectionObserver, frame: *Frame) !void {
     frame.js.localScope(&ls);
     defer ls.deinit();
 
+    frame.page.loaf.setInvoker(.{ .callback = "IntersectionObserverCallback" });
     ls.toLocal(self._callback).callWithThisReport(self, .{ entries, self }) catch |err| {
         log.debug(.frame, "IntsctObserver.deliverEntries", .{ .err = err });
         return err;

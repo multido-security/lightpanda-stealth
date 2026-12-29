@@ -549,6 +549,10 @@ pub fn runMicrotasks(self: *Env) void {
         var i: usize = 0;
         while (i < self.contexts.items.len) : (i += 1) {
             const ctx = self.contexts.items[i];
+            // A checkpoint with no task before it is a task of its own.
+            const loaf = &ctx.page.loaf;
+            const checkpoint = loaf.beginCheckpoint(ctx);
+            defer loaf.endCheckpoint(checkpoint);
             // Reporting a rejection runs the page's listeners, which can queue
             // microtasks: checkpoint again, a bounded number of times.
             var rounds: u8 = 0;

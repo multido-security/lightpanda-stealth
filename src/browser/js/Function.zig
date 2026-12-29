@@ -201,6 +201,12 @@ fn _tryCallWithThis(self: *const Function, comptime T: type, this: anytype, args
     ctx.call_depth = call_depth + 1;
     defer ctx.call_depth = call_depth;
 
+    // An outermost call is a task that long animation frames time. Entered
+    // before the arguments are made: making one can call JS.
+    const loaf = &ctx.page.loaf;
+    const loaf_entry = loaf.enter(ctx);
+    defer loaf.exit(loaf_entry, self.handle);
+
     const js_this = blk: {
         if (@TypeOf(this) == js.Object) {
             break :blk this;

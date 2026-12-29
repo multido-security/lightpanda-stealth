@@ -997,6 +997,13 @@ pub const Script = struct {
         const ce_checkpoint = frame._ce_reactions.push();
         defer frame._ce_reactions.popAndInvoke(ce_checkpoint, frame);
 
+        // A long animation frame names a script by its URL, an inline one
+        // by its document's.
+        const loaf = &frame.page.loaf;
+        const script_url: []const u8 = if (self.source == .@"inline") frame.url else url;
+        loaf.setInvoker(if (fe.kind == .module) .{ .module_script = script_url } else .{ .classic_script = script_url });
+        const loaf_entry = loaf.enter(frame.js);
+
         const success = blk: {
             switch (fe.kind) {
                 .javascript => {
@@ -1011,6 +1018,7 @@ pub const Script = struct {
             }
             break :blk true;
         };
+        loaf.exit(loaf_entry, null);
 
         if (comptime lp.IS_DEBUG) {
             log.debug(.browser, "executed script", .{ .src = url, .success = success });

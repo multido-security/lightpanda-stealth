@@ -230,6 +230,10 @@ _load_state: LoadState = .waiting,
 // navigation commits. null means the text/html default.
 _pending_content_type: ?[]const u8 = null,
 _parse_state: ParseState = .pre,
+// The document's network chunks so far, and whether the JS that runs now
+// is in the task that commits it, which long animation frames leave out.
+_loaf_chunks: u32 = 0,
+_loaf_untimed: bool = false,
 
 /// `frameErrorCallback` swallows the failure into a placeholder page;
 /// callers that need to detect it read this.
@@ -508,6 +512,7 @@ pub fn deinit(self: *Frame) void {
     // pointer state on this document's elements.
     user_input.forgetFrame(self);
     const page = self.page;
+    page.loaf.forgetFrame(self);
 
     if (comptime lp.IS_DEBUG) {
         log.debug(.frame, "frame.deinit", .{ .url = self.url, .type = self._type });
@@ -2019,7 +2024,10 @@ fn frameDataCallback(transfer: *HttpClient.Transfer, data: []const u8) !void {
     }
 
     switch (self._parse_state) {
-        .html => |*html| try html.buffer.appendSlice(html.arena.allocator(), data),
+        .html => |*html| {
+            self._loaf_chunks += 1;
+            try html.buffer.appendSlice(html.arena.allocator(), data);
+        },
         .text => |*buf| {
             // The payload is text, not markup: `&` has to be escaped too, or
             // the parser turns a literal "&#9733;" in the body into a star.
@@ -2093,6 +2101,12 @@ fn frameDoneCallback(ctx: *anyopaque) !void {
                 const raw_html = html.buffer.items;
 
                 preload.prescan(self, raw_html);
+
+                // A document of one chunk parses in the task that commits
+                // it. A longer one's scripts each run in the task of their
+                // chunk, as Chrome's do.
+                self._loaf_untimed = self._loaf_chunks <= 1;
+                defer self._loaf_untimed = false;
 
                 if (html.xml) {
                     const encoding = h5e.EncodingInfo.forLabel(self.charset) orelse h5e.EncodingInfo.utf8();

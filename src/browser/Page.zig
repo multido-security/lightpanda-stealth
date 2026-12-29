@@ -27,6 +27,7 @@ const Factory = @import("Factory.zig");
 const Viewport = @import("Viewport.zig");
 const EventManagerBase = @import("EventManagerBase.zig");
 const PageStatus = @import("PageStatus.zig");
+const LongAnimationFrames = @import("LongAnimationFrames.zig");
 
 const Blob = @import("webapi/Blob.zig");
 const Node = @import("webapi/Node.zig");
@@ -90,6 +91,9 @@ broadcast_sequence: u64 = 0,
 
 // Health signals for this Page
 status: PageStatus = .{},
+
+// Times this page's tasks and reports its frames of over 50ms.
+loaf: LongAnimationFrames = .{},
 
 // The browsing context group is cross-origin isolated: its top-level document
 // sent Cross-Origin-Opener-Policy: same-origin and a Cross-Origin-Embedder-Policy.
@@ -329,6 +333,7 @@ pub fn logScope(self: *Page) log.PageScope {
 pub fn deinit(self: *Page) void {
     const page_scope = self.logScope();
     defer page_scope.exit();
+    defer self.loaf.deinit();
 
     log.log(.frame, self.log_context.max_level, "navigation done", .{ .url = self.frame.url });
 

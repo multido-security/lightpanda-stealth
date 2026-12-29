@@ -135,7 +135,7 @@ pub const FrameMouse = struct {
 /// The frame heading the renderer that gets `frame`'s mouse input in Chrome:
 /// the top-level frame, or the nearest one cross-site from its parent, which
 /// site isolation puts in a process of its own.
-fn localRoot(frame: *Frame) *Frame {
+pub fn localRoot(frame: *Frame) *Frame {
     var current = frame;
     while (current.parent) |parent| : (current = parent) {
         if (!sameSite(current, parent)) break;
@@ -806,7 +806,11 @@ fn trackMousePosition(frame: *Frame, x: f64, y: f64) Point {
 fn beginInput(frame: *Frame) ?u64 {
     const page = frame.page;
     const previous = page.input_time_stamp;
-    if (previous == null) page.input_time_stamp = Performance.highResTimestamp();
+    if (previous == null) {
+        const now = Performance.highResTimestamp();
+        page.input_time_stamp = now;
+        page.loaf.noteUIEvent(frame, now);
+    }
     return previous;
 }
 
