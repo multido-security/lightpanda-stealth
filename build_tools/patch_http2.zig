@@ -16,8 +16,9 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Build-time patch of libcurl's lib/http2.c and nghttp2's nghttp2_submit.c so
-//! the HTTP/2 connection looks like Chrome's (the "Akamai" HTTP/2 fingerprint
+//! Build-time patch of libcurl's lib/http2.c and lib/http.c, and nghttp2's
+//! nghttp2_submit.c, so the HTTP/2 connection looks like Chrome's (the "Akamai"
+//! HTTP/2 fingerprint
 //! `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`):
 //! - SETTINGS: HEADER_TABLE_SIZE 65536, ENABLE_PUSH 0, INITIAL_WINDOW_SIZE
 //!   6291456, MAX_HEADER_LIST_SIZE 262144 (libcurl sends
@@ -26,12 +27,15 @@
 //! - pseudo-headers in Chrome's :method, :authority, :scheme, :path order;
 //! - HEADERS carrying Chrome's priority: exclusive, with the weight Chrome maps
 //!   the request's urgency to (256 for a document). nghttp2 ignores the
-//!   priority it is given (RFC 9113 deprecates it), hence its own patch.
+//!   priority it is given (RFC 9113 deprecates it), hence its own patch;
+//! - a Priority header Chrome sends only over HTTP/2 and HTTP/3 (a
+//!   subresource's, an iframe's): Lightpanda asks for it as `Lp-H2-Priority`,
+//!   which lib/http.c sends as `priority` on HTTP/2 and drops on HTTP/1.1.
 //!
 //! Each replacement must match exactly once, so an upgrade that moves the
 //! code fails the build here instead of silently dropping a change.
 //!
-//! Usage: patch_http2 curl|nghttp2 <in.c> <out.c>
+//! Usage: patch_http2 curl|curl_http|nghttp2 <in.c> <out.c>
 
 const std = @import("std");
 
@@ -112,6 +116,27 @@ const curl = [_]Replacement{
     },
 };
 
+const curl_http = [_]Replacement{
+    .{
+        .old =
+        \\      else if(curlx_str_casecompare(&name, "Connection"))
+        \\        /* Connection headers are handled specially */
+        \\        ;
+        ,
+        .new =
+        \\      else if(curlx_str_casecompare(&name, "Connection"))
+        \\        /* Connection headers are handled specially */
+        \\        ;
+        \\      else if(curlx_str_casecompare(&name, "Lp-H2-Priority")) {
+        \\        /* lightpanda: Chrome's Priority for HTTP/2 and up only. */
+        \\        if(httpversion >= 20)
+        \\          result = curlx_dyn_addf(req, "priority%s\r\n",
+        \\                                  origp + strlen("Lp-H2-Priority"));
+        \\      }
+        ,
+    },
+};
+
 const nghttp2 = [_]Replacement{
     .{
         .old =
@@ -152,7 +177,7 @@ pub fn main(init: std.process.Init) !void {
 
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
-    const library = std.meta.stringToEnum(enum { curl, nghttp2 }, args.next() orelse return error.Usage) orelse return error.Usage;
+    const library = std.meta.stringToEnum(enum { curl, curl_http, nghttp2 }, args.next() orelse return error.Usage) orelse return error.Usage;
     const in_path = args.next() orelse return error.Usage;
     const out_path = args.next() orelse return error.Usage;
 
@@ -161,6 +186,7 @@ pub fn main(init: std.process.Init) !void {
 
     const replacements: []const Replacement = switch (library) {
         .curl => &curl,
+        .curl_http => &curl_http,
         .nghttp2 => &nghttp2,
     };
     for (replacements) |r| {

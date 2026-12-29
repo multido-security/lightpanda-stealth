@@ -207,6 +207,49 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
+    if (std.mem.eql(u8, path, "/src/browser/tests/net/critical_ch.html")) {
+        // Cloudflare's challenge answers a first visit with a 403 whose
+        // Critical-CH asks for hints. Chrome asks again at once, with them
+        // and the cookie the 403 set.
+        var it = req.iterateHeaders();
+        var names: std.ArrayList(u8) = .empty;
+        var cookie: []const u8 = "";
+        var has_hints = false;
+        while (it.next()) |h| {
+            var lower: [64]u8 = undefined;
+            const name = std.ascii.lowerString(&lower, h.name[0..@min(h.name.len, lower.len)]);
+            if (std.mem.eql(u8, name, "sec-ch-ua-arch")) has_hints = true;
+            if (std.mem.eql(u8, name, "cookie")) cookie = h.value;
+            try names.appendSlice(req_allocator, name);
+            try names.append(req_allocator, ',');
+        }
+        if (has_hints == false) {
+            return req.respond("<!DOCTYPE html><script src=\"../testing.js\"></script><script>testing.fail('the first response was used');</script>", .{
+                .status = .forbidden,
+                .extra_headers = &.{
+                    .{ .name = "Content-Type", .value = "text/html" },
+                    .{ .name = "Accept-CH", .value = "Sec-CH-UA-Bitness, Sec-CH-UA-Arch, Sec-CH-UA-Full-Version-List, Sec-CH-UA" },
+                    .{ .name = "Critical-CH", .value = "Sec-CH-UA-Bitness, Sec-CH-UA-Arch, Sec-CH-UA-Full-Version-List, Sec-CH-UA" },
+                    // Scoped to this page: the cookie jar is shared with the other tests.
+                    .{ .name = "Set-Cookie", .value = "critical_ch=first; Path=/src/browser/tests/net/critical_ch.html" },
+                },
+            });
+        }
+        const body = try std.fmt.allocPrint(req_allocator, "<!DOCTYPE html><script>const received = '{s}'; const receivedCookie = '{s}';</script>\n{s}", .{
+            names.items,
+            cookie,
+            @embedFile("browser/tests/net/critical_ch.html"),
+        });
+        return req.respond(body, .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html" },
+                // Asked for again: no second restart.
+                .{ .name = "Accept-CH", .value = "Sec-CH-UA-Model" },
+                .{ .name = "Critical-CH", .value = "Sec-CH-UA-Model" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/src/browser/tests/net/client_hints.html")) {
         return req.respond(@embedFile("browser/tests/net/client_hints.html"), .{
             .extra_headers = &.{

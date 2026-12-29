@@ -37,6 +37,7 @@ const Network = @import("Network.zig");
 const Cache = @import("cache/Cache.zig");
 const RobotsGate = @import("RobotsGate.zig");
 const ClientHints = @import("ClientHints.zig");
+const blink_header_order = @import("blink_header_order.zig");
 const CorsGate = @import("CorsGate.zig");
 const UrlBlocklist = @import("UrlBlocklist.zig");
 const repeat = @import("../string.zig").repeat;
@@ -516,7 +517,21 @@ pub const BaselineHeaders = struct {
 pub const ChromeHeaderOrder = struct {
     pub const accept_encoding = "gzip, deflate, br, zstd";
 
-    pub const Entry = struct { name: []const u8, value: []const u8 };
+    pub const Entry = struct {
+        name: []const u8,
+        value: []const u8,
+        /// Set by the page's script (XHR, fetch).
+        author: bool = false,
+    };
+
+    /// A Priority header libcurl sends only over HTTP/2 (as `priority`), and
+    /// drops over HTTP/1.1: see build_tools/patch_http2.zig.
+    pub const h2_priority = "Lp-H2-Priority";
+
+    // Ranks the HTTP/2-only Priority where Priority goes.
+    fn orderName(name: []const u8) []const u8 {
+        return if (std.ascii.eqlIgnoreCase(name, h2_priority)) "priority" else name;
+    }
 
     const order = [_][]const u8{
         "content-length",
@@ -541,32 +556,174 @@ pub const ChromeHeaderOrder = struct {
         "sec-ch-ua-form-factors",
         "sec-ch-prefers-color-scheme",
         "sec-ch-prefers-reduced-motion",
-        "origin",
-        "content-type",
     };
+    // A form POST's Content-Type and Origin as Chrome 155 sends them (NetLog of
+    // a navigation POST to www.topps.com).
     const tail = [_][]const u8{
-        "upgrade-insecure-requests", "user-agent",      "accept",         "sec-fetch-site",
-        "sec-fetch-mode",            "sec-fetch-user",  "sec-fetch-dest", "referer",
-        "accept-encoding",           "accept-language", "cookie",         "priority",
+        "upgrade-insecure-requests", "content-type",   "user-agent",      "origin",
+        "accept",                    "sec-fetch-site", "sec-fetch-mode",  "sec-fetch-user",
+        "sec-fetch-dest",            "referer",        "accept-encoding", "accept-language",
+        "cookie",                    "priority",
     };
 
-    fn rank(name: []const u8) usize {
+    // The client hints in `order`: device-memory to sec-ch-prefers-reduced-motion.
+    const hints_first = 2;
+    const hints_end = order.len;
+    comptime {
+        std.debug.assert(std.mem.eql(u8, order[hints_first], "device-memory"));
+        std.debug.assert(std.mem.eql(u8, order[hints_end - 1], "sec-ch-prefers-reduced-motion"));
+    }
+
+    pub const Opts = struct {
+        /// A Critical-CH retry, whose hints Chrome sets again after the
+        /// request was built: they all follow Accept (Chrome 155's NetLog of
+        /// a Cloudflare challenge page).
+        critical_ch_restart: bool = false,
+    };
+
+    fn rank(name: []const u8, opts: Opts) usize {
+        // Spaced out, so a restart's hints fit in after Accept.
+        const step = 64;
         for (order, 0..) |h, i| {
-            if (std.ascii.eqlIgnoreCase(h, name)) return i;
+            if (std.ascii.eqlIgnoreCase(h, name)) {
+                if (opts.critical_ch_restart and i >= hints_first and i < hints_end) {
+                    return rank("accept", .{}) + 1 + i;
+                }
+                return i * step;
+            }
         }
         for (tail, 0..) |h, i| {
-            if (std.ascii.eqlIgnoreCase(h, name)) return order.len + 1 + i;
+            if (std.ascii.eqlIgnoreCase(h, name)) return (order.len + 1 + i) * step;
         }
-        return order.len;
+        return order.len * step;
     }
 
-    fn lessThan(_: void, a: Entry, b: Entry) bool {
-        return rank(a.name) < rank(b.name);
+    fn lessThan(opts: Opts, a: Entry, b: Entry) bool {
+        return rank(orderName(a.name), opts) < rank(orderName(b.name), opts);
     }
 
-    pub fn sort(entries: []Entry) void {
+    pub fn sort(entries: []Entry, opts: Opts) void {
         // Stable, so unknown headers keep the order they were added in.
-        std.sort.insertion(Entry, entries, {}, lessThan);
+        std.sort.insertion(Entry, entries, opts, lessThan);
+    }
+
+    // What the network service adds after Blink's map, in order; anything
+    // else not in the map goes before Accept-Encoding (unverified).
+    const subresource_tail = [_][]const u8{
+        "accept", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest", "referer",
+    };
+    const subresource_end = [_][]const u8{ "accept-encoding", "accept-language", "cookie", "priority" };
+
+    fn hintIndex(name: []const u8) ?usize {
+        for (order[hints_first..hints_end], hints_first..) |h, i| {
+            if (std.ascii.eqlIgnoreCase(h, name)) return i;
+        }
+        return null;
+    }
+
+    fn inBlinkMap(entry: Entry) bool {
+        return entry.author or hintIndex(entry.name) != null or
+            std.ascii.eqlIgnoreCase(entry.name, "content-type") or
+            std.ascii.eqlIgnoreCase(entry.name, "user-agent");
+    }
+
+    // The order Blink puts the map's headers in: the request's own map (the
+    // script's headers and Content-Type) is copied in first, then the
+    // client hints, low-entropy ones first, then User-Agent.
+    fn insertRank(entry: Entry) usize {
+        if (std.ascii.eqlIgnoreCase(entry.name, "user-agent")) return 1000;
+        const hint = hintIndex(entry.name) orelse return 0;
+        const low = [_][]const u8{ "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform" };
+        for (low, 1..) |h, i| {
+            if (std.ascii.eqlIgnoreCase(h, entry.name)) return i;
+        }
+        return 10 + hint;
+    }
+
+    fn tailRank(name: []const u8) usize {
+        for (subresource_tail, 0..) |h, i| {
+            if (std.ascii.eqlIgnoreCase(h, name)) return i;
+        }
+        for (subresource_end, 0..) |h, i| {
+            if (std.ascii.eqlIgnoreCase(h, name)) return subresource_tail.len + 1 + i;
+        }
+        return subresource_tail.len;
+    }
+
+    fn tailLessThan(_: void, a: Entry, b: Entry) bool {
+        return tailRank(orderName(a.name)) < tailRank(orderName(b.name));
+    }
+
+    fn insertLessThan(_: void, a: Entry, b: Entry) bool {
+        return insertRank(a) < insertRank(b);
+    }
+
+    /// A subresource request's order (XHR, fetch, scripts, images), as Chrome
+    /// 155 sends it: Content-Length, then the headers Blink keeps in its
+    /// HTTPHeaderMap in that map's order (blink_header_order.zig), then what
+    /// the network service adds. Checked against Chrome 155's XHR, fetch,
+    /// beacon, script, stylesheet and image requests, with and without
+    /// Accept-CH.
+    pub fn sortSubresource(entries: []Entry) void {
+        const max = blink_header_order.max_names;
+        if (entries.len > max) return sort(entries, .{});
+        var head: [max]Entry = undefined;
+        var head_n: usize = 0;
+        var mapped: [max]Entry = undefined;
+        var mapped_n: usize = 0;
+        var rest: [max]Entry = undefined;
+        var rest_n: usize = 0;
+        for (entries) |e| {
+            if (std.ascii.eqlIgnoreCase(e.name, "content-length")) {
+                head[head_n] = e;
+                head_n += 1;
+            } else if (inBlinkMap(e)) {
+                mapped[mapped_n] = e;
+                mapped_n += 1;
+            } else {
+                rest[rest_n] = e;
+                rest_n += 1;
+            }
+        }
+
+        // The request's own map first: the order it iterates in is the
+        // order those go into the final map.
+        std.sort.insertion(Entry, mapped[0..mapped_n], {}, insertLessThan);
+        var own_n: usize = 0;
+        while (own_n < mapped_n and insertRank(mapped[own_n]) == 0) own_n += 1;
+        var names: [max][]const u8 = undefined;
+        for (mapped[0..mapped_n], 0..) |e, i| names[i] = e.name;
+        var own: blink_header_order.Map = .{};
+        for (0..own_n) |i| {
+            if (own.insert(names[0..mapped_n], i) != .inserted) return sort(entries, .{});
+        }
+        var inserted: [max]u8 = undefined;
+        var inserted_n = own.order(&inserted);
+        for (own_n..mapped_n) |i| {
+            inserted[inserted_n] = @intCast(i);
+            inserted_n += 1;
+        }
+        var map: blink_header_order.Map = .{};
+        for (inserted[0..inserted_n]) |i| {
+            if (map.insert(names[0..mapped_n], i) != .inserted) return sort(entries, .{});
+        }
+        var iteration: [max]u8 = undefined;
+        const iteration_n = map.order(&iteration);
+
+        std.sort.insertion(Entry, rest[0..rest_n], {}, tailLessThan);
+        var n: usize = 0;
+        for (head[0..head_n]) |e| {
+            entries[n] = e;
+            n += 1;
+        }
+        for (iteration[0..iteration_n]) |i| {
+            entries[n] = mapped[i];
+            n += 1;
+        }
+        for (rest[0..rest_n]) |e| {
+            entries[n] = e;
+            n += 1;
+        }
     }
 };
 
@@ -2102,6 +2259,20 @@ fn processOneMessage(self: *Client, msg: http.Handles.MultiMessage, transfer: *T
                 .manual => {},
             };
         }
+        if (transfer.wantsCriticalHintsRestart(msg.conn)) {
+            // It skips CDP interception, so any header overrides stay.
+            // Materializing stores the response's cookies and Accept-CH, so
+            // the second request carries both. The response is dropped: the
+            // frame never sees it, and it isn't a redirect (redirectCount
+            // stays 0, as in Chrome).
+            try transfer.materializeResponse(msg.conn, .{ .check_content_length = false });
+            self.removeConn(msg.conn);
+            transfer._conn = null;
+            transfer._critical_ch_restarted = true;
+            transfer.state = .created;
+            try self.pipeline(transfer, .after_intercept);
+            return true;
+        }
     }
 
     // Transfer is done (success or error). Materialize the response into the
@@ -2810,6 +2981,8 @@ pub const Transfer = struct {
     // incremented by reset func.
     _tries: u8 = 0,
     _redirect_count: u8 = 0,
+    // Sent again for its Critical-CH hints (once per navigation).
+    _critical_ch_restarted: bool = false,
 
     // Fetch.continueRequest header overrides apply to a single network hop. We
     // need to restore (and hence capture) the original headers.
@@ -3334,6 +3507,56 @@ pub const Transfer = struct {
     fn isTopLevelNavigation(self: *const Transfer) bool {
         const owner = self.owner orelse return false;
         return self.req.resource_type == .document and owner.parent == null;
+    }
+
+    /// The Priority header Chrome 155 sends over HTTP/2 and HTTP/3 (net's
+    /// spdy_http_utils / quic_http_utils, from the request's load priority),
+    /// but not over HTTP/1.1, where only a top-level navigation carries one
+    /// (the frame sets that). As Chrome's NetLog shows it for www.topps.com:
+    /// XHR and fetch, an iframe, a stylesheet, an image not yet in view.
+    /// Default-priority (u=3) requests, such as async scripts, carry none.
+    fn chromeH2Priority(self: *const Transfer) ?[]const u8 {
+        if (self.req.internal) return null;
+        return switch (self.req.resource_type) {
+            .document => if (self.isTopLevelNavigation()) null else "u=0, i",
+            .xhr, .fetch, .beacon => "u=1, i",
+            .stylesheet => "u=0",
+            .image => "i",
+            else => null,
+        };
+    }
+
+    /// Chrome's Critical-CH retry (CriticalClientHintsThrottle): a top-level
+    /// navigation whose response names, in Critical-CH, a hint its Accept-CH
+    /// asks for but the request didn't carry is sent again, once, with the
+    /// hints. Cloudflare's challenge page asks this way, and Chrome runs the
+    /// challenge from the second response.
+    fn wantsCriticalHintsRestart(self: *const Transfer, conn: *const http.Connection) bool {
+        if (self._critical_ch_restarted or self.client_hints == null) return false;
+        if (self.client.isStealth() == false) return false;
+        if (self.req.method != .GET or self.isTopLevelNavigation() == false) return false;
+        if (URL.isPotentiallyTrustworthy(self.req.url) == false) return false;
+        const critical = responseHintSet(conn, "critical-ch");
+        if (critical.count() == 0) return false;
+        const wanted = critical.intersectWith(responseHintSet(conn, "accept-ch"));
+        var it = wanted.iterator();
+        while (it.next()) |hint| {
+            if (self.findRequestHeader(@tagName(hint)) == null) return true;
+        }
+        return false;
+    }
+
+    // Every `name` header of the response, as a set of the hints it lists.
+    fn responseHintSet(conn: *const http.Connection, comptime name: [:0]const u8) ClientHints.Set {
+        var set: ClientHints.Set = .empty;
+        const first = conn.getResponseHeader(name, 0) orelse return set;
+        set = set.unionWith(ClientHints.parse(first.value));
+        var i: usize = 1;
+        while (i < first.amount) : (i += 1) {
+            const more = conn.getResponseHeader(name, i) orelse break;
+            set = set.unionWith(ClientHints.parse(more.value));
+        }
+        return set;
     }
 
     /// How this request reaches its target, which is what a cross-site
@@ -4013,11 +4236,35 @@ pub const Transfer = struct {
             // the list too (libcurl would otherwise append its own at the
             // end); CURLOPT_ACCEPT_ENCODING still drives decoding.
             const cookies = try self.getCookieString(arena);
-            const ordered = try arena.alloc(ChromeHeaderOrder.Entry, self.req_headers.items.len + 2);
+            const ordered = try arena.alloc(ChromeHeaderOrder.Entry, self.req_headers.items.len + 5);
             var n: usize = 0;
             for (self.req_headers.items) |hdr| {
-                ordered[n] = .{ .name = hdr.name, .value = hdr.value };
+                ordered[n] = .{ .name = hdr.name, .value = hdr.value, .author = hdr.source == .author };
                 n += 1;
+            }
+            const navigation = req.resource_type == .document;
+            if (self.findRequestHeader("content-length") == null) {
+                // Chrome sends a body's length first; libcurl would add it
+                // last. https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+                // step 10 gives a bodyless POST or PUT a 0.
+                if (req.body) |b| {
+                    ordered[n] = .{ .name = "Content-Length", .value = try std.fmt.allocPrint(arena, "{d}", .{b.len}) };
+                    n += 1;
+                } else if (req.method == .POST or req.method == .PUT) {
+                    ordered[n] = .{ .name = "Content-Length", .value = "0" };
+                    n += 1;
+                }
+            }
+            if (navigation == false and self.findRequestHeader("accept") == null) {
+                // Fetch's default, which libcurl would put right after Host.
+                ordered[n] = .{ .name = "Accept", .value = "*/*" };
+                n += 1;
+            }
+            if (self.findRequestHeader("priority") == null) {
+                if (self.chromeH2Priority()) |value| {
+                    ordered[n] = .{ .name = ChromeHeaderOrder.h2_priority, .value = value };
+                    n += 1;
+                }
             }
             if (self.findRequestHeader("accept-encoding") == null) {
                 ordered[n] = .{ .name = "Accept-Encoding", .value = ChromeHeaderOrder.accept_encoding };
@@ -4034,7 +4281,11 @@ pub const Transfer = struct {
                 ordered[n] = .{ .name = "Cookie", .value = c };
                 n += 1;
             }
-            ChromeHeaderOrder.sort(ordered[0..n]);
+            if (navigation) {
+                ChromeHeaderOrder.sort(ordered[0..n], .{ .critical_ch_restart = self._critical_ch_restarted });
+            } else {
+                ChromeHeaderOrder.sortSubresource(ordered[0..n]);
+            }
             for (ordered[0..n]) |hdr| {
                 try conn.addHeader(arena, hdr.name, hdr.value);
             }
@@ -4042,12 +4293,6 @@ pub const Transfer = struct {
         if (req.body != null and self.findRequestHeader("content-type") == null) {
             // Prevent libcurl from always setting application/x-www-form-urlencoded
             try conn.addRawHeader("Content-Type:");
-        }
-        if (req.body == null and (req.method == .POST or req.method == .PUT) and
-            self.findRequestHeader("content-length") == null)
-        {
-            // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch step 10
-            try conn.addRawHeader("Content-Length: 0");
         }
         if (req.body != null) {
             // Browsers never send Expect: 100-continue; libcurl generates it

@@ -1,6 +1,6 @@
 # Handoff: Chrome parity for Cloudflare's challenge
 
-Branch: `experimental-chrome-parity`. State as of 2026-12-28.
+Branch: `experimental-chrome-parity`. State as of 2026-12-29.
 
 ## Goal and status
 
@@ -20,7 +20,7 @@ The goal is a Lightpanda load of https://www.topps.com/ that gets past Cloudflar
 
 Ruled out (they match Chrome exactly, so they are not the deciding signal):
 
-- **Network:** TLS / JA4, the HTTP/2 "Akamai" fingerprint (`build_tools/patch_http2.zig`), and the request headers.
+- **Network:** TLS / JA4, the HTTP/2 "Akamai" fingerprint (`build_tools/patch_http2.zig`), and the request headers. Since 2026-12-29 that includes the Critical-CH retry, subresource header order and HTTP/2 `priority` (see the last section). Not ruled out: HTTP/3, which Chrome uses and Lightpanda can't (lead 1).
 - **Layout:** the new layout engine.
 - **Eval:** Trusted Types / code-like eval.
 - **Canvas:** fills, shadows and the grayscale filter.
@@ -99,7 +99,8 @@ Chrome reference tips:
 
 | Step | Chrome 155 | Lightpanda |
 |---|---|---|
-| Orchestrate script, topps `flow` POST #0 | yes (953 / 961 B) | yes (945 B in round 1, 953 in rounds 2-3) |
+| Critical-CH retry of the 403 (high-entropy hints, `__cf_bm`) | yes, 258 ms later | yes since 2026-12-29 (before: none) |
+| Orchestrate script, topps `flow` POST #0 | yes (953 / 961 B) | yes (953 B in every round since the Critical-CH retry; 945 B in round 1 before) |
 | Turnstile iframe, `flow` #1 (~1.6 MB reply) | 2745 / 2737 B | 2737-2753 B |
 | `pat` (401) and `brunhild` (IPv6-only, fails in both) | yes | yes |
 | `/h/g/di/` image preload, then `<img>` | yes | yes (now via a real preload; see below) |
@@ -110,19 +111,22 @@ Chrome reference tips:
 
 Open leads, in the order I'd chase them:
 
-1. **No WebSocket in round 1.**
+1. **HTTP/3.** Chrome reaches www.topps.com and challenges.cloudflare.com over h3 (QUIC) from the first subresource on, having learned Alt-Svc from the first response. Lightpanda has HTTP/2 over TCP only (libcurl has no QUIC backend in this build).
+   - The challenge reads it twice: `PerformanceResourceTiming.nextHopProtocol` (@1652) and, for the `/h/g/di/` image, `PerformanceServerTiming.description` (@2040). That is Cloudflare's `cfL4` server timing, which carries `proto=TCP` or `proto=QUIC` and the server's RTT measurements.
+   - Next, cheap and decisive: one headed Chrome load of topps with `--disable-quic` and a fresh profile. If Chrome still passes without a click, the protocol isn't the deciding signal. If it gets the checkbox, Lightpanda needs HTTP/3 with Chrome's QUIC fingerprint: libcurl's ngtcp2 + nghttp3 backend over BoringSSL, plus Chrome's transport parameters. That is a big job.
+2. **No WebSocket in round 1.**
    - In round 2 the only new trace labels are `Location.host?` and the WebSocket members, so round 1's program never ran its WebSocket module.
    - That suggests the server sends a different program, chosen from what round 1's first POST reported.
    - That POST is 8 bytes shorter than Chrome's (945 vs 953), and the same POST is 953 in rounds 2-3. The link is unverified.
    - Next: diff the `API-ENC` lines before the first `XMLHttpRequest.send(obj:view[945])` against a later round's.
-2. **Final topps `flow` is ~800 bytes smaller** than Chrome's (4.5 KB vs 5.3 KB). Not yet examined.
-3. **Payload differences already known but not closed:**
+   - Update, 2026-12-29: since the Critical-CH retry, round 1's POST is 953 bytes like Chrome's, and still no round-1 WebSocket. In topps48 no round decoded the WebSocket module at all (topps45 had it in rounds 2-3, topps47 in round 2). So the 945-byte theory is out; the module looks like a per-round server variant.
+3. **Final topps `flow` is ~800 bytes smaller** than Chrome's (4.5 KB vs 5.3 KB). Not yet examined.
+4. **Payload differences already known but not closed:**
    - **Glyph rasterization:** canvas text pixels. Chrome uses FreeType's v40 TrueType hinting. Exact output needs FreeType itself, a C dependency.
-   - **`nextHopProtocol`:** Chrome uses h3 and Lightpanda h2.
    - **Version:** the claimed version is 155.0.8059.84, a real Linux stable build; this machine's Chrome is .79.
    - **Hardware values:** `hardwareConcurrency` / `deviceMemory` are 8 / 8, while this machine's Chrome reports 12 / 16. The challenge sorts numeric properties, so the order leaks values.
    - **WebGL renderer string:** Lightpanda claims UHD 630; this machine's Chrome reports RPL-P.
-4. **WebSocket ping payloads** in Lightpanda look like `1758.7750000003725` and `2150.375`.
+5. **WebSocket ping payloads** in Lightpanda look like `1758.7750000003725` and `2150.375`.
    - The timer step itself matches Chrome (0.1 ms, checked with `timeres.html` in a page and a worker).
    - `.775` fits an average of 0.1 ms values, so this may not be a difference.
    - Chrome's 11 ping payloads were 16-18 characters long. Not yet compared value by value.
@@ -133,7 +137,24 @@ Experiment on 2026-12-28: Chrome's clearance cookie doesn't carry over.
 - The first request was still answered with the challenge.
 - The clearance is evidently bound to something about the client beyond the cookie. What that is was not checked; the `__cf_bm` cookie had also expired.
 
-## Changes in the last session (all Chrome-verified, all from the trace)
+## Changes on 2026-12-29 (from Chrome's NetLog and local Chrome captures)
+
+The challenge's verdict is server-side, so these come from what Chrome sends rather than from the trace. topps48 (all of them) was still challenged, in the same 3-round pattern.
+
+- **Critical-CH retry** (`HttpClient.zig` `wantsCriticalHintsRestart`): topps's 403 sends `Critical-CH`/`Accept-CH` for high-entropy hints plus a `__cf_bm` cookie. Chrome re-requests 258 ms later with the hints and the cookie, and runs the challenge from that second response. Lightpanda now does the same, once, for a top-level GET over a trustworthy URL. The retry puts the hints after `accept`, as Chrome's NetLog shows. Test: `tests/net/critical_ch.html`.
+- **Subresource header order** (`network/blink_header_order.zig`, `ChromeHeaderOrder.sortSubresource`): Chrome's XHR/fetch/script/image order is the iteration order of Blink's `HTTPHeaderMap`, a WTF::HashMap keyed by a case-folded rapidhash. The model:
+  - The map takes, in order: the script's headers in the script's own map order (plus Content-Type), then the client hints (low-entropy first), then User-Agent.
+  - Chrome's final order is `content-length`, the map in bucket order, then `accept`, `origin`, `sec-fetch-*`, `referer`, `accept-encoding`, `accept-language`, `cookie`, `priority`.
+  - Validated against 42 Chrome 155 captures (XHR, fetch, script, css, img, beacon, string bodies, explicit Accept, 26 custom headers). It also predicts Chrome's real topps challenge POST exactly.
+  - Lightpanda now sends `Content-Length` and the default `Accept: */*` itself. libcurl had put them last and right after Host.
+- **Navigation POST order:** `content-type` and `origin` moved to Chrome's places (after `upgrade-insecure-requests` and `user-agent`), per the NetLog of topps's form POST.
+- **HTTP/2 `priority`:** Chrome sends `priority` per load priority over h2/h3 only: XHR/fetch/beacon `u=1, i`, iframe `u=0, i`, stylesheet `u=0`, image `i`, async scripts none. Over HTTP/1.1 only the top-level page sends one.
+  - Lightpanda asks for it as `Lp-H2-Priority`. A new `lib/http.c` patch (`patch_http2.zig` `curl_http`) sends that as `priority` on HTTP/2 and drops it on HTTP/1.1.
+  - The nghttp2 patch turns the urgency into the HEADERS weight, so the XHRs now carry Chrome's 220 instead of 147.
+  - Checked with a local Node HTTP/2 server. `tests/net/header_order.html` checks the HTTP/1.1 side.
+- Ruled out on the way: the `brunhild.challenges.cloudflare.com` fetch fails in Chrome too (no A record; Chrome skips AAAA without IPv6). The `pat` request is a 401 in both.
+
+## Changes in the session before (all Chrome-verified, all from the trace)
 
 - **FontFace binary sources** (`webapi/css/FontFace.zig`):
   - `new FontFace(name, ArrayBuffer | view)` now checks the bytes with the font parser (`canvas/hint.zig`) and settles at once.

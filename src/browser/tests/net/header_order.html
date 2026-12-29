@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+
+<!-- Chrome 155 sends a subresource's headers in the order of Blink's header
+     map (see network/blink_header_order.zig). The expected orders are Chrome's
+     own, captured over HTTP/1.1, where an XHR carries no Priority (HTTP/2's
+     only). -->
+<script id=header_order type=module>
+  const state = await testing.async();
+  const names = async (method, headers, body) => {
+    const text = await new Promise((resolve) => {
+      const x = new XMLHttpRequest();
+      x.open(method, '/echo_headers');
+      for (const [k, v] of headers) x.setRequestHeader(k, v);
+      x.onload = () => resolve(x.responseText);
+      x.send(body);
+    });
+    return text.trim().split('\n').map((l) => l.slice(0, l.indexOf(': ')).toLowerCase())
+      .filter((n) => n !== 'host' && n !== 'connection' && n !== 'cookie');
+  };
+  const post = await names('POST', [['Content-Type', 'application/octet-stream'], ['cf-chl', 'abc'], ['cf-chl-ra', '0']], new Uint8Array([1, 2, 3, 4]));
+  const get = await names('GET', [], null);
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual([
+      'content-length', 'sec-ch-ua-platform', 'user-agent', 'sec-ch-ua', 'content-type', 'cf-chl', 'cf-chl-ra',
+      'sec-ch-ua-mobile', 'accept', 'origin', 'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'referer',
+      'accept-encoding', 'accept-language',
+    ].join(), post.join());
+    testing.expectEqual([
+      'sec-ch-ua-platform', 'user-agent', 'sec-ch-ua', 'sec-ch-ua-mobile', 'accept', 'sec-fetch-site',
+      'sec-fetch-mode', 'sec-fetch-dest', 'referer', 'accept-encoding', 'accept-language',
+    ].join(), get.join());
+  });
+</script>

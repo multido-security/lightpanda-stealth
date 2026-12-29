@@ -1,0 +1,28 @@
+<script src="../testing.js"></script>
+
+<!-- Served by test_routes.zig: a 403 with Critical-CH first, then this page,
+     with the second request's header names and cookie in `received` and
+     `receivedCookie`. -->
+<script id=critical_ch>
+  const names = received.split(',').filter((n) => n);
+  // The restart carries the hints and the cookie the 403 set.
+  testing.expectTrue(names.includes('sec-ch-ua-arch'));
+  testing.expectTrue(names.includes('sec-ch-ua-bitness'));
+  testing.expectTrue(names.includes('sec-ch-ua-full-version-list'));
+  testing.expectEqual('critical_ch=first', receivedCookie);
+  testing.expectTrue(document.cookie.includes('critical_ch=first'));
+
+  // In the order Chrome 155 sends a restart: the hints after Accept.
+  const at = (n) => names.indexOf(n);
+  testing.expectTrue(at('accept') < at('sec-ch-ua'));
+  testing.expectTrue(at('sec-ch-ua') < at('sec-ch-ua-mobile'));
+  testing.expectTrue(at('sec-ch-ua-arch') < at('sec-ch-ua-platform'));
+  testing.expectTrue(at('sec-ch-ua-full-version-list') < at('sec-fetch-site'));
+  testing.expectTrue(at('user-agent') < at('accept'));
+
+  // Not a redirect, and not restarted twice (the page asks again, for a
+  // hint it doesn't get).
+  const nav = performance.getEntriesByType('navigation')[0];
+  testing.expectEqual(0, nav.redirectCount);
+  testing.expectEqual(false, names.includes('sec-ch-ua-model'));
+</script>

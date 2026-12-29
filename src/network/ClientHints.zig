@@ -168,3 +168,7 @@ test "ClientHints: by origin, replaced by the latest Accept-CH" {
 test "WebApi: ClientHints Accept-CH" {
     try testing.htmlRunner("net/client_hints.html", .{ .stealth = true });
 }
+
+test "WebApi: ClientHints Critical-CH restart" {
+    try testing.htmlRunner("net/critical_ch.html", .{ .stealth = true });
+}

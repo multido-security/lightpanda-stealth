@@ -1005,7 +1005,11 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         try transfer.setHeader("Accept", lp.Config.HttpHeaders.navigation_accept, .{});
         // What Chrome adds to every navigation.
         try transfer.setHeader("Upgrade-Insecure-Requests", "1", .{});
-        try transfer.setHeader("Priority", "u=0, i", .{});
+        if (self.parent == null) {
+            // Over HTTP/1.1 too; an iframe's is HTTP/2's only, which the
+            // HTTP client adds (Transfer.chromeH2Priority).
+            try transfer.setHeader("Priority", "u=0, i", .{});
+        }
         if (opts.header) |hdr| {
             // Arrives pre-joined ("Name: Value"), e.g. from the CLI.
             if (HttpClient.Header.parse(hdr)) |parsed| {

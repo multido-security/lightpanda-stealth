@@ -388,9 +388,9 @@ fn actionDefault(action: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Applies build_tools/patch_http2.zig to libcurl's lib/http2.c or nghttp2's
-/// lib/nghttp2_submit.c.
-fn patchHttp2(b: *Build, library: enum { curl, nghttp2 }, source: Build.LazyPath) Build.LazyPath {
+/// Applies build_tools/patch_http2.zig to libcurl's lib/http2.c or lib/http.c,
+/// or nghttp2's lib/nghttp2_submit.c.
+fn patchHttp2(b: *Build, library: enum { curl, curl_http, nghttp2 }, source: Build.LazyPath) Build.LazyPath {
     const tool = b.addExecutable(.{
         .name = "patch_http2",
         .root_module = b.createModule(.{
@@ -404,6 +404,7 @@ fn patchHttp2(b: *Build, library: enum { curl, nghttp2 }, source: Build.LazyPath
     run.addFileArg(source);
     return run.addOutputFileArg2(switch (library) {
         .curl => "http2.c",
+        .curl_http => "http.c",
         .nghttp2 => "nghttp2_submit.c",
     }, .{});
 }
@@ -1029,9 +1030,19 @@ fn buildCurl(
 
     const lib = sectionize(b.addLibrary(.{ .name = "curl", .root_module = mod }), section);
     mod.addConfigHeader(curl_config);
-    // lib/http2.c, patched so the HTTP/2 connection looks like Chrome's.
+    // lib/http2.c and lib/http.c, patched so the HTTP/2 connection looks like
+    // Chrome's.
     mod.addCSourceFile(.{
         .file = patchHttp2(b, .curl, dep.path("lib/http2.c")),
+        .flags = &.{
+            "-D_GNU_SOURCE",
+            "-DHAVE_CONFIG_H",
+            "-DCURL_STATICLIB",
+            "-DBUILDING_LIBCURL",
+        },
+    });
+    mod.addCSourceFile(.{
+        .file = patchHttp2(b, .curl_http, dep.path("lib/http.c")),
         .flags = &.{
             "-D_GNU_SOURCE",
             "-DHAVE_CONFIG_H",
@@ -1069,46 +1080,46 @@ fn buildCurl(
             "escape.c",           "fake_addrinfo.c",    "file.c",              "fileinfo.c",
             "formdata.c",         "ftp.c",              "ftplistparser.c",     "getenv.c",
             "getinfo.c",          "gopher.c",           "hash.c",              "headers.c",
-            "hmac.c",                 "hsts.c",                "http1.c", // http2.c: patched, below
-            "http_aws_sigv4.c",       "http.c",                "http_chunks.c",
-            "http_digest.c",          "http_httpsig.c",        "http_negotiate.c",
-            "http_ntlm.c",            "http_proxy.c",          "idn.c",
-            "if2ip.c",                "imap.c",                "ldap.c",
-            "llist.c",                "macos.c",               "md4.c",
-            "md5.c",                  "memdebug.c",            "mime.c",
-            "mprintf.c",              "mqtt.c",                "multi.c",
-            "multi_ev.c",             "multi_ntfy.c",          "netrc.c",
-            "openldap.c",             "parsedate.c",           "peer.c",
-            "pingpong.c",             "pop3.c",                "progress.c",
-            "protocol.c",             "proxy.c",               "psl.c",
-            "ptrarray.c",             "rand.c",                "ratelimit.c",
-            "request.c",              "rtsp.c",                "select.c",
-            "sendf.c",                "setopt.c",              "sha256.c",
-            "slist.c",                "smtp.c",                "socketpair.c",
-            "socks.c",                "socks_gssapi.c",        "socks_sspi.c",
-            "splay.c",                "strcase.c",             "strequal.c",
-            "strerror.c",             "telnet.c",              "tftp.c",
-            "thrdpool.c",             "thrdqueue.c",           "transfer.c",
-            "u32_ptrset.c",           "u8_strset.c",           "uint-bset.c",
-            "uint-spbset.c",          "uint-table.c",          "urlapi.c",
-            "url.c",                  "vauth/cleartext.c",     "vauth/cram.c",
-            "vauth/digest.c",         "vauth/digest_sspi.c",   "vauth/gsasl.c",
-            "vauth/krb5_gssapi.c",    "vauth/krb5_sspi.c",     "vauth/ntlm.c",
-            "vauth/ntlm_sspi.c",      "vauth/oauth2.c",        "vauth/spnego_gssapi.c",
-            "vauth/spnego_sspi.c",    "vauth/vauth.c",         "vdns/asyn-ares.c",
-            "vdns/asyn-base.c",       "vdns/asyn-thrdd.c",     "vdns/cf-dns.c",
-            "vdns/dnscache.c",        "vdns/doh.c",            "vdns/hostip4.c",
-            "vdns/hostip6.c",         "vdns/hostip.c",         "vdns/httpsrr.c",
-            "version.c",              "vquic/capsule.c",       "vquic/cf-capsule.c",
-            "vquic/cf-ngtcp2.c",      "vquic/cf-ngtcp2-cmn.c", "vquic/cf-ngtcp2-proxy.c",
-            "vquic/cf-quiche.c",      "vquic/vquic.c",         "vquic/vquic-tls.c",
-            "vssh/libssh2.c",         "vssh/libssh.c",         "vssh/vssh.c",
-            "vtls/apple.c",           "vtls/cipher_suite.c",   "vtls/gtls.c",
-            "vtls/hostcheck.c",       "vtls/keylog.c",         "vtls/mbedtls.c",
-            "vtls/openssl.c",         "vtls/rustls.c",         "vtls/schannel.c",
-            "vtls/schannel_verify.c", "vtls/vtls.c",           "vtls/vtls_config.c",
-            "vtls/vtls_scache.c",     "vtls/vtls_spack.c",     "vtls/wolfssl.c",
-            "vtls/x509asn1.c",        "ws.c",
+            "hmac.c",                "hsts.c",                  "http1.c", // http2.c, http.c: patched, below
+            "http_aws_sigv4.c",      "http_chunks.c",           "http_digest.c",
+            "http_httpsig.c",        "http_negotiate.c",        "http_ntlm.c",
+            "http_proxy.c",          "idn.c",                   "if2ip.c",
+            "imap.c",                "ldap.c",                  "llist.c",
+            "macos.c",               "md4.c",                   "md5.c",
+            "memdebug.c",            "mime.c",                  "mprintf.c",
+            "mqtt.c",                "multi.c",                 "multi_ev.c",
+            "multi_ntfy.c",          "netrc.c",                 "openldap.c",
+            "parsedate.c",           "peer.c",                  "pingpong.c",
+            "pop3.c",                "progress.c",              "protocol.c",
+            "proxy.c",               "psl.c",                   "ptrarray.c",
+            "rand.c",                "ratelimit.c",             "request.c",
+            "rtsp.c",                "select.c",                "sendf.c",
+            "setopt.c",              "sha256.c",                "slist.c",
+            "smtp.c",                "socketpair.c",            "socks.c",
+            "socks_gssapi.c",        "socks_sspi.c",            "splay.c",
+            "strcase.c",             "strequal.c",              "strerror.c",
+            "telnet.c",              "tftp.c",                  "thrdpool.c",
+            "thrdqueue.c",           "transfer.c",              "u32_ptrset.c",
+            "u8_strset.c",           "uint-bset.c",             "uint-spbset.c",
+            "uint-table.c",          "urlapi.c",                "url.c",
+            "vauth/cleartext.c",     "vauth/cram.c",            "vauth/digest.c",
+            "vauth/digest_sspi.c",   "vauth/gsasl.c",           "vauth/krb5_gssapi.c",
+            "vauth/krb5_sspi.c",     "vauth/ntlm.c",            "vauth/ntlm_sspi.c",
+            "vauth/oauth2.c",        "vauth/spnego_gssapi.c",   "vauth/spnego_sspi.c",
+            "vauth/vauth.c",         "vdns/asyn-ares.c",        "vdns/asyn-base.c",
+            "vdns/asyn-thrdd.c",     "vdns/cf-dns.c",           "vdns/dnscache.c",
+            "vdns/doh.c",            "vdns/hostip4.c",          "vdns/hostip6.c",
+            "vdns/hostip.c",         "vdns/httpsrr.c",          "version.c",
+            "vquic/capsule.c",       "vquic/cf-capsule.c",      "vquic/cf-ngtcp2.c",
+            "vquic/cf-ngtcp2-cmn.c", "vquic/cf-ngtcp2-proxy.c", "vquic/cf-quiche.c",
+            "vquic/vquic.c",         "vquic/vquic-tls.c",       "vssh/libssh2.c",
+            "vssh/libssh.c",         "vssh/vssh.c",             "vtls/apple.c",
+            "vtls/cipher_suite.c",   "vtls/gtls.c",             "vtls/hostcheck.c",
+            "vtls/keylog.c",         "vtls/mbedtls.c",          "vtls/openssl.c",
+            "vtls/rustls.c",         "vtls/schannel.c",         "vtls/schannel_verify.c",
+            "vtls/vtls.c",           "vtls/vtls_config.c",      "vtls/vtls_scache.c",
+            "vtls/vtls_spack.c",     "vtls/wolfssl.c",          "vtls/x509asn1.c",
+            "ws.c",
         },
     });
 
