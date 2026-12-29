@@ -410,6 +410,10 @@ pub fn addResource(self: *Performance, info: ResourceInfo) !void {
     }
 
     const entry, const resource = try self.resourceTimingValues(info);
+    if (comptime lp.build_config.api_trace) {
+        // -Dapi_trace: each resource entry as its window gets it.
+        std.debug.print("API-RES @{d} start={d:.1} end={d:.1} {s} {s}\n", .{ lp.log.elapsedMs(), entry._start_time, resource._response_end, resource._initiator_type, info.name });
+    }
     const rt = try self._factory.chained(.{ entry, resource });
     rt._proto._type = .{ .resource = rt };
     // Observers see every entry; only the buffer has a cap.
@@ -2316,6 +2320,8 @@ test "WebApi: Performance" {
     try testing.htmlRunner("performance_paint.html", .{});
     try testing.htmlRunner("performance_long_animation_frame.html", .{});
     try testing.htmlRunner("performance_server_timing.html", .{});
+    try testing.htmlRunner("performance_favicon.html", .{ .load_resources = .{ .image = true, .iframe = true } });
+    try testing.htmlRunner("performance_favicon_link.html", .{ .load_resources = .{ .image = true } });
 }
 
 test "WebApi: Performance.resource_timing" {

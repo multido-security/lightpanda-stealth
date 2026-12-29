@@ -2517,6 +2517,9 @@ pub const Request = struct {
     // resource_type implies, such as "link" for a <link rel=preload> fetch.
     // A static string.
     initiator_type: ?[]const u8 = null,
+    // The Priority header over HTTP/2 and HTTP/3 when it isn't the one
+    // resource_type implies. A static string.
+    h2_priority: ?[]const u8 = null,
     redirect: RedirectMode = .follow,
     referrer_policy: ?referrer.Policy = null,
     basic_auth_credentials: ?[:0]const u8 = null,
@@ -3547,6 +3550,7 @@ pub const Transfer = struct {
     /// Default-priority (u=3) requests, such as async scripts, carry none.
     fn chromeH2Priority(self: *const Transfer) ?[]const u8 {
         if (self.req.internal) return null;
+        if (self.req.h2_priority) |priority| return priority;
         return switch (self.req.resource_type) {
             .document => if (self.isTopLevelNavigation()) null else "u=0, i",
             .xhr, .fetch, .beacon => "u=1, i",

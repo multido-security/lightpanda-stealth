@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<head>
+<link rel="stylesheet" href="data:text/css,">
+<link rel="Shortcut Icon" href="/images/small.png?icon">
+<link rel="icon" href="/images/small.png?second">
+<script src="testing.js"></script>
+</head>
+<body></body>
+
+<!--
+  Run with load_resources = .{ .image = true } (see Performance.zig's test
+  decl).
+-->
+
+<script id=declared_icon type=module>
+{
+  // Declared icons replace /favicon.ico: each <link> child of <head> whose
+  // rel has the "icon" token, fetched one after another, the last first.
+  const state = await testing.async();
+  window.addEventListener('load', () => {
+    setTimeout(() => {
+      const icons = performance.getEntriesByType('resource')
+        .filter(e => e.initiatorType === 'other')
+        .map(e => [new URL(e.name).pathname + new URL(e.name).search, e.responseStatus, e.contentType]);
+      state.resolve(JSON.stringify(icons));
+    }, 300);
+  });
+  await state.done((icons) => {
+    testing.expectEqual('[["/images/small.png?second",200,"image/png"],["/images/small.png?icon",200,"image/png"]]', icons);
+  });
+}
+</script>

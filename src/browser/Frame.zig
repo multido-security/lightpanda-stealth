@@ -1762,6 +1762,10 @@ fn _documentIsComplete(self: *Frame) !void {
         log.debug(.frame, "load", .{ .url = self.url, .type = self._type });
     }
 
+    resource_load.favicon(self) catch |err| {
+        log.debug(.frame, "favicon", .{ .err = err, .url = self.url });
+    };
+
     self.notifyParentLoadComplete();
 }
 

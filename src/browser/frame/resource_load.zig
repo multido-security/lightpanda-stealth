@@ -27,6 +27,7 @@ const URL = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
 const Element = @import("../webapi/Element.zig");
+const HTMLDocument = @import("../webapi/HTMLDocument.zig");
 const image_dimensions = @import("../image_dimensions.zig");
 const HttpClient = @import("../../network/HttpClient.zig");
 const CorsGate = @import("../../network/CorsGate.zig");
@@ -131,7 +132,7 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         // Part of mimicking the real request: origins that content-negotiate
         // (or that turn away clients which don't look like browsers) key off
         // exactly this header.
-        try transfer.setHeader("Accept", "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", .{});
+        try transfer.setHeader("Accept", image_accept, .{});
         try frame.headersForRequest(transfer, .{});
     }
 
@@ -142,6 +143,139 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         log.debug(.http, "image fetch", .{ .err = err, .url = resolved });
     };
 }
+
+// What Chrome 155 sends for an image.
+const image_accept = "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8";
+
+// The tab's icon. Once a top-level document's load event has run, Chrome's
+// FaviconDriver has the renderer download it (ImageDownloaderImpl), through
+// the document's own fetcher: the server sees an image request, with the
+// document's cookies and `priority: u=1, i`, and the page's timeline gets a
+// resource entry with initiatorType "other", a 404's too. A frame inside the
+// page has none. Nothing waits for it and nothing reads the body.
+//
+// The candidates are Blink's Document::IconURLs: the <head>'s <link> children
+// whose rel has the "icon" token, the last first, or /favicon.ico when there
+// are none (a declared icon that fails gets no fallback). Chrome's
+// FaviconHandler downloads them one after another, until one has every size
+// it wants (16 and 32 px on Linux): a single-size icon never does, so it
+// fetches them all. Not modelled: the `sizes` attribute, which it sorts
+// candidates by, and the early stop for an icon with both sizes.
+pub fn favicon(frame: *Frame) !void {
+    if (frame.parent != null or frame.isGoingAway()) {
+        return;
+    }
+    if (frame._session.load_resources.image == false or !URL.isRemoteScheme(frame.url)) {
+        return;
+    }
+
+    // In the page arena: the chain outlives this call, and its transfers'
+    // shutdown ends it when the document goes.
+    const arena = frame.page_arena;
+    var urls: std.ArrayList([:0]const u8) = .empty;
+    if (HTMLDocument.getHead(frame.document)) |head| {
+        var it = head.asNode().childrenIterator();
+        while (it.next()) |node| {
+            const link = node.is(Element.Html.Link) orelse continue;
+            const element = link.asElement();
+            const rel = element.getAttributeSafe(comptime .wrap("rel")) orelse continue;
+            if (!hasIconToken(rel)) {
+                continue;
+            }
+            const href = element.getAttributeSafe(comptime .wrap("href")) orelse continue;
+            if (href.len == 0) {
+                continue;
+            }
+            const url = URL.resolve(arena, frame.base(), href, .{ .encoding = frame.charset }) catch continue;
+            try urls.append(arena, url);
+        }
+    }
+    std.mem.reverse([:0]const u8, urls.items);
+    if (urls.items.len == 0) {
+        try urls.append(arena, try URL.resolve(arena, frame.base(), "/favicon.ico", .{}));
+    }
+
+    const load = try arena.create(FaviconLoad);
+    load.* = .{ .frame = frame, .urls = urls.items };
+    load.fetchNext();
+}
+
+fn hasIconToken(rel: []const u8) bool {
+    var tokens = std.mem.tokenizeAny(u8, rel, " \t\n\r\x0C");
+    while (tokens.next()) |token| {
+        if (std.ascii.eqlIgnoreCase(token, "icon")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The candidates still to fetch, one at a time. It holds no load slot and
+// fires no event.
+const FaviconLoad = struct {
+    frame: *Frame,
+    urls: []const [:0]const u8,
+    next: usize = 0,
+
+    fn fetchNext(self: *FaviconLoad) void {
+        while (self.next < self.urls.len) {
+            if (self.frame.isGoingAway()) {
+                return;
+            }
+            const url = self.urls[self.next];
+            self.next += 1;
+            // submit() routes its own failures through errorCallback, which
+            // moves on; an error here means nothing was sent.
+            self.fetch(url) catch |err| {
+                log.debug(.http, "favicon", .{ .err = err, .url = url });
+                continue;
+            };
+            return;
+        }
+    }
+
+    fn fetch(self: *FaviconLoad, url: [:0]const u8) !void {
+        if (!URL.isRemoteScheme(url)) {
+            return error.NotRemote;
+        }
+        const frame = self.frame;
+        const transfer = try frame._session.browser.http_client.newRequest(.{
+            .ctx = self,
+            .url = url,
+            .method = .GET,
+            .origin = frame.origin,
+            .request_mode = .no_cors,
+            .credentials_mode = .include,
+            .resource_type = .image,
+            .initiator_type = "other",
+            .h2_priority = "u=1, i",
+            .partial = 0,
+            .done_callback = doneCallback,
+            .error_callback = errorCallback,
+            .shutdown_callback = shutdownCallback,
+        }, &frame._http_owner);
+        {
+            errdefer transfer.deinit();
+            try transfer.setHeader("Accept", image_accept, .{});
+            try frame.headersForRequest(transfer, .{});
+        }
+        transfer.submit() catch {};
+    }
+
+    fn doneCallback(ctx: *anyopaque) !void {
+        const self: *FaviconLoad = @ptrCast(@alignCast(ctx));
+        self.fetchNext();
+    }
+
+    fn errorCallback(ctx: *anyopaque, err: anyerror) void {
+        const self: *FaviconLoad = @ptrCast(@alignCast(ctx));
+        log.debug(.http, "favicon", .{ .err = err });
+        self.fetchNext();
+    }
+
+    // The document is going: no more candidates.
+    fn shutdownCallback(_: *anyopaque) void {}
+};
 
 // A `<link rel=preload as=image>` fetch. Blink keeps the response in its
 // memory cache for an <img> of the same URL, so the one request is all the
@@ -204,7 +338,7 @@ pub fn imagePreload(frame: *Frame, link: *Element.Html.Link, href: []const u8) !
     }, &frame._http_owner);
     {
         errdefer transfer.deinit();
-        try transfer.setHeader("Accept", "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", .{});
+        try transfer.setHeader("Accept", image_accept, .{});
         try frame.headersForRequest(transfer, .{});
     }
 

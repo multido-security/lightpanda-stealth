@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<script src="testing.js"></script>
+<body><iframe src="support/favicon_frame.html"></iframe></body>
+
+<!--
+  Run with load_resources = .{ .image = true, .iframe = true } (see
+  Performance.zig's test decl). The expected values are Chrome 155's for the
+  same page.
+-->
+
+<script id=favicon_after_load type=module>
+{
+  // Once the top-level document's load event has run, Chrome fetches the
+  // tab's icon: /favicon.ico when the page declares none. It is a resource
+  // entry with initiatorType "other", a 404's too. A frame fetches none.
+  const state = await testing.async();
+  window.addEventListener('load', () => {
+    const during = performance.getEntriesByType('resource').filter(e => e.initiatorType === 'other').length;
+    setTimeout(() => {
+      const nav = performance.getEntriesByType('navigation')[0];
+      const icons = performance.getEntriesByType('resource')
+        .filter(e => e.initiatorType === 'other')
+        .map(e => [new URL(e.name).pathname, e.responseStatus, e.startTime >= nav.loadEventEnd]);
+      const frame = frames[0].performance.getEntriesByType('resource').length;
+      state.resolve([during, JSON.stringify(icons), frame]);
+    }, 300);
+  });
+  await state.done(([during, icons, frame]) => {
+    testing.expectEqual(0, during);
+    testing.expectEqual('[["/favicon.ico",404,true]]', icons);
+    testing.expectEqual(0, frame);
+  });
+}
+</script>
