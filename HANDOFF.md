@@ -73,6 +73,23 @@ What lands on stderr:
 
 The default `--wait-ms 5000` allows only one challenge round. Use 20000 to see all three.
 
+### Where a task's time goes
+
+- **`LP_API_TRACE_QUIET=1`** (trace build): no `API`, `API-ENC`, `API-SOURCE` or `API-CTX` lines, so the trace's own printing doesn't lengthen the tasks it measures. `API-LOAF`, `API-RES` and the rest still print.
+- **`LP_API_TRACE_PROF=1`** (trace build): each task over 50 ms prints `API-PROF @ms task=Xms callbacks=Yms calls=N URL`, then up to 12 `API-PROF   Zms xCount label` lines, the Web API callbacks, interceptors and constructors that took the most of it.
+- **`LP_ALLOC_STACK_FRAMES=0`** (any debug build): the SafeAllocator records no stack trace with each allocation. With the default of 10 every allocation does a DWARF unwind. Leak detection stays on. In microseconds per call, Chrome / Lightpanda with 10 frames / with 0:
+
+  | call | Chrome | 10 frames | 0 frames |
+  |---|---|---|---|
+  | `atob` | 0.46 | 12.8 | 2.0 |
+  | `btoa` | 0.28 | 17.5 | 1.4 |
+  | `getComputedStyle().display` | 0.6 | 20.4 | 5.0 |
+  | `createElement` | 0.45 | 5.05 | 2.45 |
+  | `querySelector` | 0.15 | 2.6 | 1.4 |
+
+  Pure JS runs at Chrome's speed in a debug build (a local benchmark of hashing, objects, strings, regexps, closures and JSON came within 0.6x-1.3x of Chrome's times).
+- **V8's sampling profiler:** run lightpanda from an empty directory with `--v8_flags_unsafe --prof`; V8 writes `isolate-*-v8.log` there, and the page's is the large one. `tools/chrome-parity/v8_ticks.py LOG BINARY [TOP] [T0_MS T1_MS]` resolves the ticks against lightpanda's own symbols (node's `--prof-process` can't place them in the non-PIE executable). Its libc names are unreliable.
+
 ### Capturing what Chrome's challenge encodes
 
 - **`tools/chrome-parity/cdp_enc.mjs URL OUT.json [seconds]`:** opens a headed Chrome with DevTools. It hooks `TextEncoder.prototype.encode` in every frame and worker, and clicks the Turnstile checkbox the way a person would if one shows. Values come back through a `__lpenc` fetch that the Fetch domain answers locally.
@@ -145,7 +162,8 @@ Open leads, in the order I'd chase them:
    - The timer step itself matches Chrome (0.1 ms, checked with `timeres.html` in a page and a worker).
    - `.775` fits an average of 0.1 ms values, so this may not be a difference.
    - Chrome's 11 ping payloads were 16-18 characters long. Not yet compared value by value.
-6. **Slow steps in the iframe** (see "Later on 2026-12-29"): the `di` preload comes about 800 ms later than Chrome's, after long Worker.onmessage tasks, and the iframe's performance list has three more LoAF entries than Chrome's. Next: find which calls those handlers spend their time in, with a plain debug build, since the trace's own printing inflates them.
+6. **Slow steps in the iframe** (see "Later on 2026-12-29"): the `di` preload comes about 800 ms later than Chrome's, after long Worker.onmessage tasks, and the iframe's performance list has three more LoAF entries than Chrome's. Profiled since (see "Workers and the proof of work"): no hotspot; a quarter of the time is the debug build's unoptimized Zig. A release build would show how much of the gap that is, but release builds ran this machine out of memory, so none was made.
+7. **The post-click proof of work** (see "Workers and the proof of work"): running it in parallel didn't pass. Its hash counts are still higher than Chrome's.
 
 Experiment on 2026-12-28: Chrome's clearance cookie doesn't carry over.
 
@@ -197,6 +215,21 @@ What the comparison shows now, Chrome's no-QUIC NetLog against topps60 (ms since
   - **The second `https://www.topps.com/` name in Chrome's capture:** not in its NetLog.
   - **The CSS cascade test:** it reads only `title` and `contains`.
 - **Not pursued:** the window and screen numbers. Chrome's capture had 1853x1048 in a 1920x1080 screen; Lightpanda reports 1944x1192 in 2560x1440. Both are plausible, and nothing shows the challenge scoring them.
+
+## Workers and the proof of work after the click (2026-12-29, later)
+
+topps62 to topps67. All were still challenged after the click.
+
+- **What the challenge does with workers.** The iframe makes one blob worker that evals what it is sent (through a Trusted Types policy). In round 1 it is sent the navigator probe (`platform`, `languages`, `hardwareConcurrency`, `deviceMemory`, `userAgent`), the `pat` and `brunhild` fetches (both made from the worker), a timer-resolution loop and a `debugger` timing probe.
+- **After the click** the iframe starts nine more such workers and sends each a 100 ms SHA-256 proof of work. Each hashes `prefix|counter|suffix` with `crypto.subtle.digest` until 100 ms have passed (a JS SHA-256 when there is no `crypto.subtle`), then posts back the best string, the hash count and the best number of leading zero bits. The best string is in the post-click `flow`.
+- **Lightpanda ran the nine one after another.** A worker shares the page's thread and V8 isolate, and the loop is one long chain of microtasks, so the results came 100 ms apart (5967 to 6772 ms in topps60) and the page and iframe were frozen for about 900 ms. Chrome runs each worker on its own thread: in a local probe its nine finish within about 102 ms, and the page's 10 ms interval ticks 10 times meanwhile (Lightpanda's: once). Chrome's digest runs synchronously on the calling thread (`WebCryptoImpl::Digest` in `components/webcrypto/webcrypto_impl.cc`).
+- **Two experiments, both still failed** (patches in `tools/chrome-parity/experiments/`):
+  - topps66: a worker's digest settles on a 0 ms task, so the workers take turns with each other and the page. Timing became Chrome's, but each worker managed only about 900 hashes.
+  - topps67: each proof-of-work message runs in a bare V8 isolate on a thread of its own. Locally this matches Chrome's timing (all nine within 108 ms against Chrome's 101, and 10 interval ticks in both). On topps the nine finished within 32 ms of each other, 360 ms after the click, and the challenge still answered "challenged again", twice.
+  - So the workers running one after another is not the deciding signal on its own. The hash counts were not matched: Lightpanda's threads hash 14,000-19,000 times per 100 ms, and Chrome's workers 5,500-9,000 when nine run together (about 20,000 when one runs alone). Why Chrome's rate drops in parallel is unknown. The machine was also busy with other jobs then, and Chrome's counts ranged from 700 to 9,000.
+- **Real threaded workers** would be a large refactor: an isolate per worker, messages through V8's ValueSerializer, and network through the page's HttpClient so that connections and cookies stay Chrome's. Not started, since topps67 says it would not be enough alone.
+- **Idle waits** (cb863f063): the solver's loop slept a fixed 20 ms when only intervals were pending, past intervals already due (the challenge sets 900 ms and 1000 ms ones). It now wakes for the next task.
+- **Round 1's slow steps** (lead 6): the V8 profile of the window between `pat` and `di` (topps65) has no hotspot. About three quarters is the challenge's own JS and V8 builtins, and a quarter is Lightpanda's Zig, which a debug build runs unoptimized.
 
 ## Pointer events (2026-12-29, from the pointer probe)
 
@@ -278,4 +311,4 @@ This branch carries several sessions of uncommitted work, by area:
 
 ## Tests
 
-`make test` passes 2319 of 2319 with everything up to 77cc56e08. Earlier, two tests failed now and then on timing (`WebApi: Frames`, and `server: HTTP command errors`, which deletes a session while page creation is still running); both pass when run alone. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.
+`make test` passes 2320 of 2320 with everything up to cb863f063. Earlier, two tests failed now and then on timing (`WebApi: Frames`, and `server: HTTP command errors`, which deletes a session while page creation is still running); both pass when run alone. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.
