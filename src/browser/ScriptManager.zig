@@ -97,7 +97,7 @@ fn tailHook(base: *ScriptManagerBase) void {
     }
 }
 
-const CorsSettings = struct {
+pub const CorsSettings = struct {
     request_mode: HttpClient.Request.RequestMode,
     credentials_mode: HttpClient.Request.CredentialsMode,
 };
@@ -105,7 +105,7 @@ const CorsSettings = struct {
 // Follows the "create a potential-CORS request"
 // (https://html.spec.whatwg.org/multipage/urls-and-fetching.html#create-a-potential-cors-request)
 // in order to properly set the request_mode and credentials_mode.
-fn corsSettings(element: ?*Element, is_module: bool) CorsSettings {
+pub fn corsSettings(element: ?*Element, is_module: bool) CorsSettings {
     const mode: enum { no_cors, anonymous, use_credentials } = blk: {
         const co = if (element) |e| e.getAttributeInterned("crossorigin") else null;
 

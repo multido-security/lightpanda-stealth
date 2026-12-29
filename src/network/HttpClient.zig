@@ -560,10 +560,10 @@ pub const ChromeHeaderOrder = struct {
     // A form POST's Content-Type and Origin as Chrome 155 sends them (NetLog of
     // a navigation POST to www.topps.com).
     const tail = [_][]const u8{
-        "upgrade-insecure-requests", "content-type",   "user-agent",      "origin",
-        "accept",                    "sec-fetch-site", "sec-fetch-mode",  "sec-fetch-user",
-        "sec-fetch-dest",            "referer",        "accept-encoding", "accept-language",
-        "cookie",                    "priority",
+        "upgrade-insecure-requests", "content-type",             "user-agent",     "origin",
+        "accept",                    "sec-fetch-site",           "sec-fetch-mode", "sec-fetch-user",
+        "sec-fetch-dest",            "sec-fetch-storage-access", "referer",        "accept-encoding",
+        "accept-language",           "cookie",                   "priority",
     };
 
     // The client hints in `order`: device-memory to sec-ch-prefers-reduced-motion.
@@ -610,7 +610,8 @@ pub const ChromeHeaderOrder = struct {
     // What the network service adds after Blink's map, in order; anything
     // else not in the map goes before Accept-Encoding (unverified).
     const subresource_tail = [_][]const u8{
-        "accept", "origin", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest", "referer",
+        "accept",                   "origin",  "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest",
+        "sec-fetch-storage-access", "referer",
     };
     const subresource_end = [_][]const u8{ "accept-encoding", "accept-language", "cookie", "priority" };
 
@@ -1517,6 +1518,18 @@ pub fn setFetchMetadataHeaders(transfer: *Transfer, dest: []const u8) !void {
         try transfer.setHeader("Sec-Fetch-User", "?1", .{});
     }
     try transfer.setHeader("Sec-Fetch-Dest", dest, .{});
+
+    if (transfer.reportsStorageAccess()) {
+        try transfer.setHeader("Sec-Fetch-Storage-Access", "active", .{});
+    } else {
+        // A redirect hop back to the site for cookies.
+        for (transfer.req_headers.items, 0..) |hdr, i| {
+            if (hdr.source == .user_agent and std.ascii.eqlIgnoreCase(hdr.name, "sec-fetch-storage-access")) {
+                _ = transfer.req_headers.orderedRemove(i);
+                break;
+            }
+        }
+    }
 }
 
 // The hints the URL's origin asked for with Accept-CH. Runs again on each
@@ -3507,6 +3520,23 @@ pub const Transfer = struct {
     fn isTopLevelNavigation(self: *const Transfer) bool {
         const owner = self.owner orelse return false;
         return self.req.resource_type == .document and owner.parent == null;
+    }
+
+    /// Whether Chrome 155 sends Sec-Fetch-Storage-Access: a third-party
+    /// request with credentials mode include (every navigation's), its URL not
+    /// same-site with the site for cookies, which is a top-level navigation's
+    /// own URL. Third-party cookies are allowed, so the access is "active".
+    /// Chrome's NetLog of www.topps.com shows it on the Turnstile frame's
+    /// navigation and image, and a 127.0.0.1 page framing localhost on each
+    /// credentialed request of the frame and on the page's cross-site ones.
+    fn reportsStorageAccess(self: *const Transfer) bool {
+        const req = &self.req;
+        if (req.credentials_mode != .include) return false;
+        if (req.request_mode == .navigate) {
+            const owner = self.owner orelse return false;
+            if (owner.parent == null) return false;
+        }
+        return Cookie.areSameSite(self.cookie_origin, URL.getHostname(req.url)) == false;
     }
 
     /// The Priority header Chrome 155 sends over HTTP/2 and HTTP/3 (net's
@@ -6495,6 +6525,7 @@ test "HttpClient: fetch metadata headers" {
         try testing.expectEqual("navigate", transfer.findRequestHeader("sec-fetch-mode").?);
         try testing.expectEqual("?1", transfer.findRequestHeader("sec-fetch-user").?);
         try testing.expectEqual("document", transfer.findRequestHeader("sec-fetch-dest").?);
+        try testing.expectEqual(null, transfer.findRequestHeader("sec-fetch-storage-access"));
 
         // none sticks across redirects
         transfer.req.url = "https://b.test/";
@@ -6528,6 +6559,8 @@ test "HttpClient: fetch metadata headers" {
         try testing.expectEqual("no-cors", transfer.findRequestHeader("sec-fetch-mode").?);
         try testing.expectEqual(null, transfer.findRequestHeader("sec-fetch-user"));
         try testing.expectEqual("image", transfer.findRequestHeader("sec-fetch-dest").?);
+        // no site for cookies: a frame with a cross-site ancestor
+        try testing.expectEqual("active", transfer.findRequestHeader("sec-fetch-storage-access").?);
 
         // an insecure hop drops them
         transfer.req.url = "http://a.test/";
@@ -6539,6 +6572,51 @@ test "HttpClient: fetch metadata headers" {
         transfer.req.url = "https://a.test/";
         try setFetchMetadataHeaders(&transfer, transfer.destination());
         try testing.expectEqual("cross-site", transfer.findRequestHeader("sec-fetch-site").?);
+        try testing.expectEqual("active", transfer.findRequestHeader("sec-fetch-storage-access").?);
+    }
+
+    {
+        // A top-level document's subresources.
+        const arena = try pool.acquire(.small, "fetch metadata test");
+        defer arena.release();
+        var transfer: Transfer = .{
+            .arena = arena,
+            .owner = null,
+            .cookie_origin = .{ .url = "https://a.test/" },
+            .req = .{
+                .method = .GET,
+                .url = "https://www.a.test/i.png",
+                .origin = "https://a.test",
+                .credentials_mode = .include,
+                .request_mode = .no_cors,
+                .resource_type = .image,
+                .shutdown_callback = noopShutdown,
+                .ctx = undefined,
+            },
+            .client = &client,
+            .id = 1,
+            .start_time = 0,
+        };
+        // same-site with the site for cookies
+        try setFetchMetadataHeaders(&transfer, transfer.destination());
+        try testing.expectEqual(null, transfer.findRequestHeader("sec-fetch-storage-access"));
+
+        // a third-party one
+        transfer.req.url = "https://b.test/i.png";
+        try setFetchMetadataHeaders(&transfer, transfer.destination());
+        try testing.expectEqual("active", transfer.findRequestHeader("sec-fetch-storage-access").?);
+
+        // and a redirect back
+        transfer.req.url = "https://a.test/i.png";
+        try setFetchMetadataHeaders(&transfer, transfer.destination());
+        try testing.expectEqual(null, transfer.findRequestHeader("sec-fetch-storage-access"));
+
+        // credentials mode same-origin (fetch's and XHR's default) never reports it
+        transfer.req.url = "https://b.test/x";
+        transfer.req.credentials_mode = .same_origin;
+        transfer.req.request_mode = .cors;
+        try setFetchMetadataHeaders(&transfer, transfer.destination());
+        try testing.expectEqual(null, transfer.findRequestHeader("sec-fetch-storage-access"));
     }
 }
 

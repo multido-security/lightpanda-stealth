@@ -2964,12 +2964,15 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     // the frame while it's registered (they'd run JS on the parser's stack)
     // and delivers them on the next tick after the sync fetch returns.
 
+    // A potential-CORS request, as a classic script's: without crossorigin,
+    // no-cors with credentials (Chrome sends cookies to a cross-site one).
+    const cors = ScriptManager.corsSettings(element, false);
     const transfer = http_client.newRequest(.{
         .url = resolved,
         .method = .GET,
         .origin = self.origin,
-        .request_mode = .no_cors,
-        .credentials_mode = .same_origin,
+        .request_mode = cors.request_mode,
+        .credentials_mode = cors.credentials_mode,
         .resource_type = .stylesheet,
         .shutdown_callback = HttpClient.noopShutdown, // syncRequest installs its own
     }, &self._http_owner) catch |err| {
