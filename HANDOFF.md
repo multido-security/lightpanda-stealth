@@ -154,13 +154,14 @@ Experiment on 2026-12-28: Chrome's clearance cookie doesn't carry over.
   - `build_tools/gen_webgl.py` emits the wrapper. `webgl_generated.zig` was transformed to match rather than regenerated from the IDL, so regenerate it once to confirm they agree.
 - **Trace tooling** (`js/Caller.zig`, trace builds only): constructor tracing, `@ms` timestamps, typed-array argument shapes, `API-BYTES`.
 
-In progress, not in the main commit: `canvas/text.zig`, tiny-font metrics and colour-bitmap advances.
+Second commit: `canvas/text.zig`, tiny-font metrics and colour-bitmap advances.
 
-- `probe/measure.html` matches Chrome on 80 of the challenge's 90 measurements.
-- The 10 that differ are all `OffscreenCanvas` emoji at `1px sans-serif`. There Chrome:
+- `probe/measure.html` matched Chrome on 80 of the challenge's 90 measurements.
+- The 10 that differed are all `OffscreenCanvas` emoji at `1px sans-serif`. There Chrome:
   - keeps Skia's unrounded ascent and descent for tiny fonts (Blink's `AscentDescentWithHacks`, when ascent < 3 or ascent + descent < 2);
   - truncates a bitmap glyph's advance to 1/65536 (😀 at 1px is 81769/65536).
-- The fix is written and is pushed as a separate commit only once the canvas tests pass with it.
+- Unit tests with Chrome's values pass, as do all 103 canvas tests.
+- Not yet done: re-running `probe/measure.html` with a rebuilt binary to confirm all 90 match.
 
 ## Everything else on this branch
 
@@ -201,4 +202,4 @@ This branch carries several sessions of uncommitted work, by area:
 
 ## Tests
 
-`make test` passed 2310 of 2310 (9 skipped) with everything in the main commit. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.
+`make test` passed 2310 of 2310 (9 skipped) with everything in the main commit; the canvas tests (103 of 103) also pass with the second commit. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.

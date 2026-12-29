@@ -571,10 +571,11 @@ pub fn layout(allocator: Allocator, io: std.Io, text: []const u8, font: Font, fa
         emBox(@floatFromInt(pf.typo_ascender), @floatFromInt(-@as(i32, pf.typo_descender)), size)
     else
         emBox(asc, desc, size);
+    const vertical = canvasAscentDescent(asc, desc, pf.units_per_em, size, keyed);
     var run: Run = .{
         .font_size = @floatCast(keyed),
-        .ascent = @round(asc * size / @as(f64, @floatFromInt(pf.units_per_em))),
-        .descent = @round(desc * size / @as(f64, @floatFromInt(pf.units_per_em))),
+        .ascent = vertical[0],
+        .descent = vertical[1],
         .em_ascent = em[0],
         .em_descent = em[1],
     };
@@ -725,6 +726,24 @@ fn applyLigature(run: *Run, cluster: []const u16, pen: f64, size: f64, keyed: f6
     return pen + advanceOf(g.font, g.id, glyph_size) - before;
 }
 
+/// A canvas font's ascent and descent, as Blink's
+/// FontMetrics::AscentDescentWithHacks makes them with subpixel ascent and
+/// descent (canvas fonts have it): rounded, except for a tiny font, which
+/// keeps Skia's unrounded metrics (the text size times the font's
+/// ascender over its em, in floats) so its baselines stay apart
+/// (crbug.com/338908).
+fn canvasAscentDescent(asc: f64, desc: f64, upem: u16, size: f64, keyed: f64) [2]f64 {
+    const em: f32 = @floatFromInt(upem);
+    const text_size: f32 = @floatCast(keyed);
+    const sk_ascent = @as(f32, @floatCast(asc)) / em * text_size;
+    const sk_descent = @as(f32, @floatCast(desc)) / em * text_size;
+    if (sk_ascent < 3 or sk_ascent + sk_descent < 2) {
+        return .{ sk_ascent, sk_descent };
+    }
+    const scale = size / @as(f64, @floatFromInt(upem));
+    return .{ @round(asc * scale), @round(desc * scale) };
+}
+
 /// The size a font's glyphs are scaled to: FreeType's 26.6 one for an
 /// outline font, and the font cache's for a color bitmap one, whose strike
 /// Skia scales by the float size (Chrome 155: 😀 at 16.01px advances
@@ -806,13 +825,17 @@ pub fn isBitmapOnly(f: *const truetype.Font) bool {
 }
 
 /// A glyph's advance at `size`. Color bitmap fonts advance by their
-/// strike's whole-pixel advance, scaled, as Skia does.
+/// strike's whole-pixel advance, scaled in floats as Skia does, which
+/// HarfBuzz takes in 16.16, truncated (Blink's SkScalarToHarfBuzzPosition):
+/// 😀 at 1px is 81769/65536 in Chrome 155.
 fn advanceOf(f: *const truetype.Font, id: u16, size: f64) f64 {
     const upem: f64 = @floatFromInt(f.units_per_em);
     const adv: f64 = @floatFromInt(f.advanceWidth(id));
     if (isBitmapOnly(f)) {
         const ppem: f64 = @floatFromInt(f.bitmap_ppem);
-        return @round(adv * ppem / upem) * size / ppem;
+        const strike: f32 = @floatCast(@round(adv * ppem / upem));
+        const scaled = strike * (@as(f32, @floatCast(size)) / @as(f32, @floatCast(ppem)));
+        return @trunc(@as(f64, scaled) * 65536) / 65536;
     }
     if (f.units_per_em == 0) return 0;
     return freeTypeAdvance(f.advanceWidth(id), size, f.units_per_em);
@@ -1062,4 +1085,14 @@ test "canvas.text: a color bitmap font's size is the font cache's" {
         const advance = advanceOf(&font, grin, sizeFor(&font, @floor(keyed * 64) / 64, keyed));
         try std.testing.expectEqual(c[1], @ceil(advance * 64 - 1e-3) / 64);
     }
+
+    // At 1px HarfBuzz's 16.16 truncation shows (Chrome 155's measureText).
+    try std.testing.expectEqual(81769.0 / 65536.0, advanceOf(&font, grin, sizeFor(&font, 1, fontCacheSize(1))));
+}
+
+test "canvas.text: a tiny font keeps unrounded ascent and descent" {
+    // Arimo's hhea ascender and descender (1854, -434 in a 2048 em), as
+    // Chrome 155's fontBoundingBoxAscent/Descent give them.
+    try std.testing.expectEqual([2]f64{ 0.9052734375, 0.2119140625 }, canvasAscentDescent(1854, 434, 2048, 1, 1));
+    try std.testing.expectEqual([2]f64{ 14, 3 }, canvasAscentDescent(1854, 434, 2048, 16, 16));
 }
