@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<head></head>
+<script src="../../../testing.js"></script>
+
+<!--
+  The order is Chrome 155's for the same page. Blink checks for the load event
+  on a task once the async script that delayed it has run, so a setTimeout(0)
+  that script queued runs first, and an async script that one inserts delays
+  the load too. Cloudflare's chl_page inserts Turnstile's api.js that way.
+  A 1 ms timer would run after the load event, in Chrome as here.
+-->
+
+<script id=load_waits_for_a_script_from_a_zero_timer>
+  testing.async().then((state) => {
+    window.loadOrder = [];
+    window.addEventListener('load', () => {
+      loadOrder.push('load:' + document.readyState);
+      state.resolve();
+    });
+    const s = document.createElement('script');
+    s.src = 'load_after_timer_a.js';
+    document.head.appendChild(s);
+
+    state.done(() => {
+      testing.expectEqual('a,timer,b:interactive,load:complete', loadOrder.join(','));
+    });
+  });
+</script>

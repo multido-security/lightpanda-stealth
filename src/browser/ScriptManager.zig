@@ -85,6 +85,8 @@ fn freePreloads(self: *ScriptManager) void {
 fn tailHook(base: *ScriptManagerBase) void {
     const self: *ScriptManager = @fieldParentPtr("base", base);
     const frame = self.frame;
+    // Past DOMContentLoaded, only an async script that has just run gets here.
+    const after_parse = frame._load_state == .load;
 
     // When all scripts (normal and deferred) are done loading, the document
     // state changes (this ultimately triggers the DOMContentLoaded event).
@@ -93,8 +95,32 @@ fn tailHook(base: *ScriptManagerBase) void {
 
     if (base.async_scripts.first == null and self.frame_notified_of_completion == false) {
         self.frame_notified_of_completion = true;
-        frame.scriptsCompletedLoading();
+        if (after_parse == false) {
+            // The end of parsing checks for the load event at once, as
+            // Blink's does: a setTimeout(0) from the parse runs after it.
+            return frame.scriptsCompletedLoading();
+        }
+        // An async script releases the load event with
+        // Document::DecrementLoadEventDelayCount, and Blink checks for it on
+        // a task (CheckLoadEventSoon). A setTimeout(0) the script queued runs
+        // first, and an async script that one inserts delays the load too.
+        // Cloudflare's chl_page inserts Turnstile's api.js that way.
+        frame.js.scheduler.add(self, checkLoadSoon, 0, .{ .name = "ScriptManager.checkLoadSoon" }) catch {
+            frame.scriptsCompletedLoading();
+        };
     }
+}
+
+fn checkLoadSoon(ctx: *anyopaque) !?u32 {
+    const self: *ScriptManager = @ptrCast(@alignCast(ctx));
+    if (self.base.async_scripts.first != null or self.base.ready_scripts.first != null) {
+        // A script queued since holds the load; tailHook comes back when it
+        // has run.
+        self.frame_notified_of_completion = false;
+        return null;
+    }
+    self.frame.scriptsCompletedLoading();
+    return null;
 }
 
 pub const CorsSettings = struct {
