@@ -1,0 +1,332 @@
+diff --git a/src/browser/webapi/Worker.zig b/src/browser/webapi/Worker.zig
+index 774b182fc..0294f75f1 100644
+--- a/src/browser/webapi/Worker.zig
++++ b/src/browser/webapi/Worker.zig
+@@ -30,6 +30,7 @@ const MessagePort = @import("MessagePort.zig");
+ const MessageEvent = @import("event/MessageEvent.zig");
+ const ErrorEvent = @import("event/ErrorEvent.zig");
+ const DedicatedWorkerGlobalScope = @import("DedicatedWorkerGlobalScope.zig");
++const ParallelPow = @import("ParallelPow.zig");
+ 
+ const log = lp.log;
+ 
+@@ -338,6 +339,12 @@ pub fn terminate(self: *Worker) void {
+ 
+ // Posts a message from the frame to the worker.
+ pub fn postMessage(self: *Worker, data: js.Value, transfer: ?js.Value) !void {
++    if (ParallelPow.enabled()) {
++        if (data.isString() != null) {
++            const src = try data.toStringSlice();
++            if (ParallelPow.looksLikePow(src) and ParallelPow.start(self, src)) return;
++        }
++    }
+     try self._worker_scope.receiveMessage(data, try MessagePort.transferList(transfer));
+ }
+ 
+diff --git a/src/browser/webapi/ParallelPow.zig b/src/browser/webapi/ParallelPow.zig
+new file mode 100644
+index 000000000..7c7eab8f4
+--- /dev/null
++++ b/src/browser/webapi/ParallelPow.zig
+@@ -0,0 +1,301 @@
++// EXPERIMENT, not for commit. LP_EXPERIMENT_PARALLEL_POW=1.
++//
++// Lightpanda runs a dedicated worker in the page's own V8 isolate, on the
++// page's thread, so workers that each hash for 100 ms run one after another
++// and freeze the page meanwhile. Chrome runs each on a thread of its own.
++// This runs a worker's proof-of-work message (code the worker would eval) in
++// a bare isolate on a new thread, with just what that code touches, and
++// posts its results back to the page as the worker would.
++
++const std = @import("std");
++const lp = @import("lightpanda");
++const js = @import("../js/js.zig");
++const crypto = @import("../../sys/libcrypto.zig");
++const Performance = @import("Performance.zig");
++const Worker = @import("Worker.zig");
++
++const v8 = js.v8;
++const page_allocator = std.heap.page_allocator;
++
++pub fn enabled() bool {
++    return std.c.getenv("LP_EXPERIMENT_PARALLEL_POW") != null;
++}
++
++pub fn looksLikePow(src: []const u8) bool {
++    const needles = [_][]const u8{ "crypto", "TextEncoder", "performance", "postMessage", "}while(" };
++    for (needles) |needle| {
++        if (std.mem.indexOf(u8, src, needle) == null) return false;
++    }
++    return true;
++}
++
++const Job = struct {
++    // One for the thread, one for the page's poll task.
++    refs: std.atomic.Value(u8) = .init(2),
++    done: std.atomic.Value(bool) = .init(false),
++    // Written by the thread until done, read by the page after.
++    messages: std.ArrayList([]u8) = .empty,
++    source: []u8,
++    perf: Performance,
++    worker: *Worker,
++    started_ms: f64,
++
++    fn release(self: *Job) void {
++        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
++        for (self.messages.items) |m| page_allocator.free(m);
++        self.messages.deinit(page_allocator);
++        page_allocator.free(self.source);
++        page_allocator.destroy(self);
++    }
++};
++
++/// Starts the job, or returns false to deliver the message as usual.
++pub fn start(worker: *Worker, src: []const u8) bool {
++    const perf = worker._worker_scope._proto._performance;
++    const job = page_allocator.create(Job) catch return false;
++    job.* = .{
++        .source = page_allocator.dupe(u8, src) catch {
++            page_allocator.destroy(job);
++            return false;
++        },
++        .perf = perf.*,
++        .worker = worker,
++        .started_ms = perf.now(),
++    };
++    const frame = worker._frame;
++    frame.js.scheduler.add(job, poll, 1, .{
++        .name = "ParallelPow.poll",
++        .finalizer = cancelled,
++    }) catch {
++        job.refs.store(1, .monotonic);
++        job.release();
++        return false;
++    };
++    const thread = std.Thread.spawn(.{}, run, .{job}) catch {
++        // The poll task holds the other reference; finish it as done.
++        job.done.store(true, .release);
++        job.release();
++        return true;
++    };
++    thread.detach();
++    return true;
++}
++
++fn cancelled(ctx: *anyopaque) void {
++    const job: *Job = @ptrCast(@alignCast(ctx));
++    job.release();
++}
++
++fn poll(ctx: *anyopaque) !?u32 {
++    const job: *Job = @ptrCast(@alignCast(ctx));
++    if (!job.done.load(.acquire)) {
++        // Queued afresh rather than repeated: a repeating task doesn't keep
++        // the page from counting as idle, and an idle page's loop sleeps.
++        job.worker._frame.js.scheduler.add(job, poll, 1, .{
++            .name = "ParallelPow.poll",
++            .finalizer = cancelled,
++        }) catch job.release();
++        return null;
++    }
++    defer job.release();
++
++    const worker = job.worker;
++    const frame = worker._frame;
++    lp.log.info(.browser, "parallel pow done", .{
++        .messages = job.messages.items.len,
++        .ms = worker._worker_scope._proto._performance.now() - job.started_ms,
++    });
++
++    var ls: js.Local.Scope = undefined;
++    frame.js.localScope(&ls);
++    defer ls.deinit();
++    for (job.messages.items) |json| {
++        const value = ls.local.parseJSON(json) catch continue;
++        worker.receiveMessage(value, &.{}) catch |err| {
++            lp.log.warn(.browser, "parallel pow deliver", .{ .err = err });
++        };
++    }
++    return null;
++}
++
++const prelude =
++    \\var self = globalThis;
++    \\globalThis.performance = { now: __now };
++    \\globalThis.postMessage = function (m) { __post(JSON.stringify(m)); };
++    \\globalThis.TextEncoder = class TextEncoder {
++    \\  get encoding() { return 'utf-8'; }
++    \\  encode(s) {
++    \\    s = String(s === undefined ? '' : s);
++    \\    var out = new Uint8Array(s.length * 3), n = 0;
++    \\    for (var i = 0; i < s.length; i++) {
++    \\      var c = s.charCodeAt(i);
++    \\      if (c < 0x80) out[n++] = c;
++    \\      else if (c < 0x800) { out[n++] = 0xc0 | (c >> 6); out[n++] = 0x80 | (c & 63); }
++    \\      else if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
++    \\        var cp = 0x10000 + ((c - 0xd800) << 10) + (s.charCodeAt(++i) - 0xdc00);
++    \\        out[n++] = 0xf0 | (cp >> 18); out[n++] = 0x80 | ((cp >> 12) & 63);
++    \\        out[n++] = 0x80 | ((cp >> 6) & 63); out[n++] = 0x80 | (cp & 63);
++    \\      } else if (c >= 0xd800 && c < 0xe000) { out[n++] = 0xef; out[n++] = 0xbf; out[n++] = 0xbd; }
++    \\      else { out[n++] = 0xe0 | (c >> 12); out[n++] = 0x80 | ((c >> 6) & 63); out[n++] = 0x80 | (c & 63); }
++    \\    }
++    \\    return out.slice(0, n);
++    \\  }
++    \\};
++    \\globalThis.crypto = { subtle: { digest: function (alg, data) {
++    \\  return Promise.resolve(__digest(typeof alg === 'string' ? alg : alg.name, data));
++    \\} } };
++    \\globalThis.atob = function (s) {
++    \\  s = String(s).replace(/[\t\n\f\r ]+/g, '');
++    \\  if (s.length % 4 === 0) s = s.replace(/==?$/, '');
++    \\  var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
++    \\  var out = '', buf = 0, bits = 0;
++    \\  for (var i = 0; i < s.length; i++) {
++    \\    var v = chars.indexOf(s[i]);
++    \\    if (v < 0) throw new Error('InvalidCharacterError');
++    \\    buf = ((buf << 6) | v) & 0xffffff; bits += 6;
++    \\    if (bits >= 8) { bits -= 8; out += String.fromCharCode((buf >> bits) & 255); }
++    \\  }
++    \\  return out;
++    \\};
++;
++
++fn run(job: *Job) void {
++    defer {
++        job.done.store(true, .release);
++        job.release();
++    }
++
++    var params: v8.CreateParams = undefined;
++    v8.v8__Isolate__CreateParams__CONSTRUCT(&params);
++    params.array_buffer_allocator = v8.v8__ArrayBuffer__Allocator__NewDefaultAllocator(1 << 30).?;
++    defer v8.v8__ArrayBuffer__Allocator__DELETE(params.array_buffer_allocator.?);
++
++    const isolate = v8.v8__Isolate__New(&params).?;
++    defer v8.v8__Isolate__Dispose(isolate);
++    v8.v8__Isolate__Enter(isolate);
++    defer v8.v8__Isolate__Exit(isolate);
++
++    var handle_scope: v8.HandleScope = undefined;
++    v8.v8__HandleScope__CONSTRUCT(&handle_scope, isolate);
++    defer v8.v8__HandleScope__DESTRUCT(&handle_scope);
++
++    const context = v8.v8__Context__New(isolate, null, null).?;
++    v8.v8__Context__Enter(context);
++    defer v8.v8__Context__Exit(context);
++
++    const global = v8.v8__Context__Global(context).?;
++    const data: *const v8.Value = @ptrCast(v8.v8__External__New(isolate, job).?);
++    setFunction(isolate, context, global, "__post", postCallback, data);
++    setFunction(isolate, context, global, "__now", nowCallback, data);
++    setFunction(isolate, context, global, "__digest", digestCallback, data);
++
++    runScript(isolate, context, prelude);
++    runScript(isolate, context, job.source);
++    v8.v8__Isolate__PerformMicrotaskCheckpoint(isolate);
++}
++
++fn setFunction(
++    isolate: *v8.Isolate,
++    context: *const v8.Context,
++    global: *const v8.Object,
++    comptime name: []const u8,
++    callback: *const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void,
++    data: *const v8.Value,
++) void {
++    const template = v8.v8__FunctionTemplate__New__DEFAULT3(isolate, callback, data).?;
++    const function = v8.v8__FunctionTemplate__GetFunction(template, context).?;
++    const key = v8.v8__String__NewFromUtf8(isolate, name.ptr, v8.kNormal, name.len).?;
++    var out: v8.MaybeBool = undefined;
++    v8.v8__Object__Set(global, context, @ptrCast(key), @ptrCast(function), &out);
++}
++
++fn runScript(isolate: *v8.Isolate, context: *const v8.Context, src: []const u8) void {
++    var try_catch: v8.TryCatch = undefined;
++    v8.v8__TryCatch__CONSTRUCT(&try_catch, isolate);
++    defer v8.v8__TryCatch__DESTRUCT(&try_catch);
++
++    const code = v8.v8__String__NewFromUtf8(isolate, src.ptr, v8.kNormal, @intCast(src.len)) orelse return;
++    const script = v8.v8__Script__Compile(context, code, null) orelse return reportException(isolate, context, &try_catch);
++    _ = v8.v8__Script__Run(script, context) orelse return reportException(isolate, context, &try_catch);
++}
++
++fn reportException(isolate: *v8.Isolate, context: *const v8.Context, try_catch: *const v8.TryCatch) void {
++    const exception = v8.v8__TryCatch__Exception(try_catch) orelse return;
++    const str = v8.v8__Value__ToString(exception, context) orelse return;
++    var buf: [512]u8 = undefined;
++    const n = v8.v8__String__WriteUtf8(str, isolate, &buf, buf.len, v8.WRITE_REPLACE_INVALID_UTF8, null);
++    std.debug.print("parallel pow exception: {s}\n", .{buf[0..n]});
++}
++
++fn jobOf(info: *const v8.FunctionCallbackInfo) *Job {
++    const data = v8.v8__FunctionCallbackInfo__Data(info).?;
++    return @ptrCast(@alignCast(v8.v8__External__Value(@ptrCast(data))));
++}
++
++fn returnValue(info: *const v8.FunctionCallbackInfo, value: *const v8.Value) void {
++    var rv: v8.ReturnValue = undefined;
++    v8.v8__FunctionCallbackInfo__GetReturnValue(info, &rv);
++    v8.v8__ReturnValue__Set(rv, value);
++}
++
++fn postCallback(raw: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
++    const info = raw.?;
++    const job = jobOf(info);
++    const isolate = v8.v8__FunctionCallbackInfo__GetIsolate(info).?;
++    const context = v8.v8__Isolate__GetCurrentContext(isolate).?;
++    const arg = v8.v8__FunctionCallbackInfo__INDEX(info, 0).?;
++    const str = v8.v8__Value__ToString(arg, context) orelse return;
++    const len: usize = @intCast(v8.v8__String__Utf8Length(str, isolate));
++    const buf = page_allocator.alloc(u8, len) catch return;
++    _ = v8.v8__String__WriteUtf8(str, isolate, buf.ptr, len, v8.WRITE_REPLACE_INVALID_UTF8, null);
++    job.messages.append(page_allocator, buf) catch page_allocator.free(buf);
++}
++
++fn nowCallback(raw: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
++    const info = raw.?;
++    const job = jobOf(info);
++    const isolate = v8.v8__FunctionCallbackInfo__GetIsolate(info).?;
++    const ms = job.perf.fromMonotonic(Performance.highResTimestamp());
++    returnValue(info, @ptrCast(v8.v8__Number__New(isolate, ms).?));
++}
++
++fn digestCallback(raw: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
++    const info = raw.?;
++    const isolate = v8.v8__FunctionCallbackInfo__GetIsolate(info).?;
++    const context = v8.v8__Isolate__GetCurrentContext(isolate).?;
++
++    var name_buf: [16]u8 = undefined;
++    const name_str = v8.v8__Value__ToString(v8.v8__FunctionCallbackInfo__INDEX(info, 0).?, context) orelse return;
++    const name_len = v8.v8__String__WriteUtf8(name_str, isolate, &name_buf, name_buf.len, v8.WRITE_NONE, null);
++    const name = name_buf[0..name_len];
++    const md = if (std.ascii.eqlIgnoreCase(name, "SHA-1"))
++        crypto.EVP_sha1()
++    else if (std.ascii.eqlIgnoreCase(name, "SHA-384"))
++        crypto.EVP_sha384()
++    else if (std.ascii.eqlIgnoreCase(name, "SHA-512"))
++        crypto.EVP_sha512()
++    else
++        crypto.EVP_sha256();
++
++    const arg = v8.v8__FunctionCallbackInfo__INDEX(info, 1).?;
++    if (!v8.v8__Value__IsArrayBufferView(arg)) return;
++    const view: *const v8.ArrayBufferView = @ptrCast(arg);
++    const buffer = v8.v8__ArrayBufferView__Buffer(view).?;
++    const offset = v8.v8__ArrayBufferView__ByteOffset(view);
++    const length = v8.v8__ArrayBufferView__ByteLength(view);
++    var store = v8.v8__ArrayBuffer__GetBackingStore(buffer);
++    const base: [*]const u8 = @ptrCast(v8.v8__BackingStore__Data(v8.std__shared_ptr__v8__BackingStore__get(&store).?) orelse return);
++    const bytes = base[offset .. offset + length];
++
++    var out: [crypto.EVP_MAX_MD_SIZE]u8 = undefined;
++    var out_size: c_uint = 0;
++    _ = crypto.EVP_Digest(bytes.ptr, bytes.len, &out, &out_size, md, null);
++    v8.std__shared_ptr__v8__BackingStore__reset(&store);
++
++    const result = v8.v8__ArrayBuffer__New(isolate, out_size).?;
++    var result_store = v8.v8__ArrayBuffer__GetBackingStore(result);
++    const dest: [*]u8 = @ptrCast(v8.v8__BackingStore__Data(v8.std__shared_ptr__v8__BackingStore__get(&result_store).?).?);
++    @memcpy(dest[0..out_size], out[0..out_size]);
++    v8.std__shared_ptr__v8__BackingStore__reset(&result_store);
++    returnValue(info, @ptrCast(result));
++}

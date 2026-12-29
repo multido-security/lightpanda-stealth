@@ -1,0 +1,52 @@
+diff --git a/src/browser/webapi/SubtleCrypto.zig b/src/browser/webapi/SubtleCrypto.zig
+index c569c3d5a..ecf1deede 100644
+--- a/src/browser/webapi/SubtleCrypto.zig
++++ b/src/browser/webapi/SubtleCrypto.zig
+@@ -862,9 +862,47 @@ pub fn digest(_: *const SubtleCrypto, algo: DigestInput, data: js.BufferSource,
+     const result = crypto.EVP_Digest(bytes.ptr, bytes.len, &out, &out_size, digest_type, null);
+     lp.assert(result == 1, "SubtleCrypto.digest", .{ .algo = algo });
+ 
++    // EXPERIMENT (not Chrome's behaviour, not for commit): in a worker,
++    // settle on a task, so workers that hash in a loop take turns with each
++    // other and with the page, as if they ran on threads of their own.
++    if (exec.js.global == .worker and std.c.getenv("LP_EXPERIMENT_WORKER_DIGEST_TASK") != null) {
++        const resolver = local.createPromiseResolver();
++        const arena = try exec.getArena(.tiny, "SubtleCrypto.digest");
++        errdefer arena.release();
++        const later = try arena.create(DigestLater);
++        later.* = .{ .exec = exec, .arena = arena, .resolver = try resolver.persist(), .len = @intCast(out_size) };
++        @memcpy(later.out[0..out_size], out[0..out_size]);
++        try exec.js.scheduler.add(later, DigestLater.run, 0, .{ .name = "SubtleCrypto.digest", .finalizer = DigestLater.finalize });
++        return resolver.promise();
++    }
++
+     return local.resolvePromise(js.ArrayBuffer{ .values = out[0..out_size] });
+ }
+ 
++const DigestLater = struct {
++    exec: *const Execution,
++    arena: *lp.Arena,
++    resolver: js.PromiseResolver.Global,
++    out: [crypto.EVP_MAX_MD_SIZE]u8 = undefined,
++    len: u8,
++
++    fn finalize(ctx: *anyopaque) void {
++        const self: *DigestLater = @ptrCast(@alignCast(ctx));
++        self.resolver.release();
++        self.arena.release();
++    }
++
++    fn run(ctx: *anyopaque) !?u32 {
++        const self: *DigestLater = @ptrCast(@alignCast(ctx));
++        defer finalize(ctx);
++        var ls: js.Local.Scope = undefined;
++        self.exec.js.localScope(&ls);
++        defer ls.deinit();
++        ls.toLocal(self.resolver).resolve("SubtleCrypto.digest", js.ArrayBuffer{ .values = self.out[0..self.len] });
++        return null;
++    }
++};
++
+ // === getPublicKey ===
+ 
+ /// The public half of a private key, as a new extractable key with `usages`.
