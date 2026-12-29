@@ -444,6 +444,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         self.window = try factory.eventTarget(window_template);
     }
     self.window._cross_origin_wrapper = .{ .window = self.window };
+    try self.window._performance.addVisibilityState();
 
     self._http_owner = GlobalScope.initHttpOwner(.{ .frame = self });
 
@@ -2780,18 +2781,30 @@ fn schedulePaints(self: *Frame) !void {
     if (perf._painted) return;
     if (self.hasContent()) return self.queuePaints();
 
+    // Chrome paints at the frame after the task that gave the document
+    // content, so the entries land right behind it: headless Chrome 155 put
+    // first-contentful-paint's paintTime 1 ms after the end of the task that
+    // inserted a cross-site frame's text. Turnstile builds its widget in a
+    // script, and Chrome's paints come before the challenge's first XHR.
     const Watch = struct {
         frame: *Frame,
         checks: u16 = 0,
-        // a check each frame-ish for 30s
-        const interval_ms = 50;
-        const max_checks = 600;
+        // The tree last walked: only a change can give it content.
+        seen_version: usize,
+        // a check each 60 Hz frame for 30s
+        const interval_ms = 16;
+        const max_checks = 1875;
         fn run(ctx: *anyopaque) !?u32 {
             const watch: *@This() = @ptrCast(@alignCast(ctx));
             const frame = watch.frame;
             watch.checks += 1;
             const done = frame.window._performance._painted or watch.checks >= max_checks;
-            if (!done and !frame.hasContent()) return interval_ms;
+            if (!done) {
+                const version = frame.page.style_version;
+                if (version == watch.seen_version) return interval_ms;
+                watch.seen_version = version;
+                if (!frame.hasContent()) return interval_ms;
+            }
             frame._factory.destroy(watch);
             if (!done) try frame.queuePaints();
             return null;
@@ -2801,7 +2814,7 @@ fn schedulePaints(self: *Frame) !void {
             watch.frame._factory.destroy(watch);
         }
     };
-    const watch = try self._factory.create(Watch{ .frame = self });
+    const watch = try self._factory.create(Watch{ .frame = self, .seen_version = self.page.style_version });
     errdefer self._factory.destroy(watch);
     try self.js.scheduler.add(watch, Watch.run, Watch.interval_ms, .{ .name = "frame.paintWatch", .finalizer = Watch.cancelled });
 }

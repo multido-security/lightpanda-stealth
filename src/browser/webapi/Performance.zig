@@ -38,7 +38,7 @@ const DEFAULT_RESOURCE_BUFFER_SIZE = 250;
 const BUFFER_FULL = "resourcetimingbufferfull";
 
 pub fn registerTypes() []const type {
-    return &.{ Performance, Entry, Mark, Measure, ResourceTiming, NavigationTiming, PaintTiming, ServerTiming, PerformanceTiming, PerformanceNavigation, MemoryInfo };
+    return &.{ Performance, Entry, Mark, Measure, ResourceTiming, NavigationTiming, PaintTiming, VisibilityState, ServerTiming, PerformanceTiming, PerformanceNavigation, MemoryInfo };
 }
 
 const Performance = @This();
@@ -441,8 +441,22 @@ pub fn addNavigation(self: *Performance, info: ResourceInfo) !void {
     rt._type = .{ .navigation = nt };
     rt._proto._type = .{ .navigation = rt };
     self._navigation_timing = nt;
-    try self.insertOrdered(&self._entries, rt._proto);
+    // First, as Chrome lists it: ahead of the visibility-state entry that
+    // shares its startTime of 0.
+    try self._entries.insert(self._arena, 0, rt._proto);
     try self.notifyObservers(rt._proto);
+}
+
+/// A window's visibility at its time origin: Chrome 155 records it as each
+/// document's performance timeline starts, about:blank's too, and a worker
+/// has none. A page in view starts "visible", and ours never leaves it.
+pub fn addVisibilityState(self: *Performance) !void {
+    const v = try self._factory.chained(.{
+        Entry{ ._name = "visible", ._type = undefined },
+        VisibilityState{ ._proto = undefined },
+    });
+    v._proto._type = .{ .@"visibility-state" = v };
+    try self.insertOrdered(&self._entries, v._proto);
 }
 
 /// first-paint and first-contentful-paint, as Chrome reports its first frame
@@ -1054,7 +1068,7 @@ pub const Entry = struct {
         paint: *PaintTiming,
         resource: *ResourceTiming,
         taskattribution,
-        @"visibility-state",
+        @"visibility-state": *VisibilityState,
         mark: *Mark,
 
         pub const Enum = enum(u8) {
@@ -1182,6 +1196,22 @@ const PaintTiming = struct {
         pub const toJSON = bridge.function(PaintTiming.toJSON, .{});
         pub const paintTime = bridge.accessor(PaintTiming.getPaintTime, null, .{});
         pub const presentationTime = bridge.accessor(PaintTiming.getPresentationTime, null, .{});
+    };
+};
+
+/// A change in the page's visibility, or its state at the time origin.
+const VisibilityState = struct {
+    pub const Proto = Entry;
+
+    _proto: *Entry,
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(VisibilityState);
+
+        pub const Meta = struct {
+            pub const name = "VisibilityStateEntry";
+            pub var class_id: bridge.ClassId = undefined;
+        };
     };
 };
 

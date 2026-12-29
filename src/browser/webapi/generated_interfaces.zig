@@ -47,7 +47,6 @@ pub fn registerTypes() []const type {
         WindowControlsOverlayGeometryChangeEvent,
         WebGLContextEvent,
         WaveShaperNode,
-        VisibilityStateEntry,
         VirtualKeyboardGeometryChangeEvent,
         ViewTimeline,
         TransitionEvent,
@@ -1703,21 +1702,6 @@ pub const WaveShaperNode = struct {
 
         pub const curve = bridge.stubAccessor(.{ .setter = true });
         pub const oversample = bridge.stubAccessor(.{ .setter = true });
-    };
-};
-
-pub const VisibilityStateEntry = struct {
-    _proto: *Performance.Entry,
-
-    pub const Proto = Performance.Entry;
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(VisibilityStateEntry);
-
-        pub const Meta = struct {
-            pub const name = "VisibilityStateEntry";
-            pub var class_id: bridge.ClassId = undefined;
-        };
     };
 };
 

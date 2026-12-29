@@ -1,6 +1,42 @@
 <!DOCTYPE html>
 <script src="testing.js"></script>
 <body>
+<script id=visibility_state>
+{
+  // Chrome 155 starts each window's timeline with a visibility-state entry,
+  // listed right after the navigation entry that shares its startTime of 0.
+  const entries = performance.getEntriesByType('visibility-state');
+  testing.expectEqual(1, entries.length);
+  const v = entries[0];
+  testing.expectEqual('visible', v.name);
+  testing.expectEqual(0, v.startTime);
+  testing.expectEqual(0, v.duration);
+  testing.expectEqual('[object VisibilityStateEntry]', Object.prototype.toString.call(v));
+  testing.expectEqual(PerformanceEntry.prototype, Object.getPrototypeOf(VisibilityStateEntry.prototype));
+  testing.expectEqual('constructor', Object.getOwnPropertyNames(VisibilityStateEntry.prototype).join(','));
+  testing.expectEqual(v, performance.getEntriesByName('visible')[0]);
+  testing.expectEqual('name,entryType,startTime,duration,navigationId', Object.keys(v.toJSON()).join(','));
+  const types = performance.getEntries().map((e) => e.entryType);
+  testing.expectEqual('navigation,visibility-state', types.slice(0, 2).join(','));
+  testing.expectError('TypeError', () => new VisibilityStateEntry());
+
+  // about:blank has one too.
+  const blank = document.createElement('iframe');
+  document.body.appendChild(blank);
+  testing.expectEqual('visible', blank.contentWindow.performance.getEntriesByType('visibility-state')[0].name);
+  blank.remove();
+}
+</script>
+
+<script id=visibility_state_observed type=module>
+{
+  const state = await testing.async();
+  new PerformanceObserver((list) => state.resolve(list.getEntries().map((e) => e.entryType + ':' + e.name).join(',')))
+    .observe({ type: 'visibility-state', buffered: true });
+  await state.done((seen) => testing.expectEqual('visibility-state:visible', seen));
+}
+</script>
+
 <script id=paint_after_late_shadow_content type=module>
 {
   // Chrome 155 paints once a document has content, though a script adds it
