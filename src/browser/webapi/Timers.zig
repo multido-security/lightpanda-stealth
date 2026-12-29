@@ -323,6 +323,12 @@ const ScheduleCallback = struct {
         self.exec.js.localScope(&ls);
         defer ls.deinit();
 
+        if (comptime lp.build_config.api_trace) {
+            // -Dapi_trace: each callback as it runs, beside the calls that queued it.
+            const tag = @import("../js/Caller.zig").apiTraceTag(ls.local.handle);
+            std.debug.print("API-RUN {s} {d} @{d} #{x}\n", .{ @tagName(self.mode), self.timer_id, log.elapsedMs(), tag });
+        }
+
         const timers = self.timers;
         const prev_nesting = timers._nesting_level;
         timers._nesting_level = self.nesting;

@@ -1315,16 +1315,24 @@ fn isVariadic(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "js_variadic");
 }
 
-/// -Dapi_trace: prints each Web API member, by the label Snapshot gave its
-/// callback, the first time a page calls it with a given set of arguments.
-/// Primitive arguments are shown (strings cut at 80 bytes); objects only by kind.
+/// -Dapi_trace: the tag API lines give the document or worker of `context`.
+pub fn apiTraceTag(context: *const v8.Context) u32 {
+    const global = v8.v8__Context__Global(context) orelse return 0;
+    return @bitCast(v8.v8__Object__GetIdentityHash(global));
+}
+
 /// -Dapi_trace: how many of the next calls to print even when seen before,
 /// as API* lines, so a loop's every step shows.
 pub var api_trace_burst: std.atomic.Value(u32) = .init(0);
 
+/// -Dapi_trace: prints each Web API member, by the label Snapshot gave its
+/// callback, the first time each document or worker calls it with a given set
+/// of arguments. Primitive arguments are shown (strings cut at 80 bytes);
+/// objects only by kind.
 const api_trace = struct {
     var mutex: std.Io.Mutex = .init;
     var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var tags: std.AutoHashMapUnmanaged(u32, void) = .empty;
 
     fn note(isolate: *v8.Isolate, info_handle: *const v8.FunctionCallbackInfo) void {
         const data = v8.v8__FunctionCallbackInfo__Data(info_handle) orelse return;
@@ -1381,38 +1389,60 @@ const api_trace = struct {
             w.writeByte(')') catch {};
         }
         const line = w.buffered();
+        // The document or worker calling, as a tag: each one's first call of
+        // a member prints, not only the first page's.
+        const ctx = contextTag(isolate);
 
         mutex.lockUncancelable(lp.io);
         defer mutex.unlock(lp.io);
+        // A tag's document or worker, the first time it calls.
+        const tag_gop = tags.getOrPut(std.heap.page_allocator, ctx) catch return;
+        if (!tag_gop.found_existing) {
+            const url = if (Context.fromIsolate(.{ .handle = isolate })) |c| c[0].global.url() else "?";
+            std.debug.print("API-CTX #{x} {s}\n", .{ ctx, url });
+        }
         if (canvas) {
             std.debug.print("API-CANVAS {s}\n", .{line});
             return;
         }
         if (api_trace_burst.load(.monotonic) > 0) {
             _ = api_trace_burst.fetchSub(1, .monotonic);
-            std.debug.print("API* {s} @{d}\n", .{ line, log.elapsedMs() });
+            std.debug.print("API* {s} @{d} #{x}\n", .{ line, log.elapsedMs(), ctx });
             return;
         }
-        // Requests and messages print every time, so their timing shows.
+        // Requests, messages and the calls that pace a page (animation
+        // frames, idle callbacks, scheduler tasks) print every time, so
+        // their timing shows.
         const always = std.mem.endsWith(u8, label, ".send") or
             std.mem.endsWith(u8, label, ".open") or
             std.mem.endsWith(u8, label, ".fetch") or
             std.mem.endsWith(u8, label, ".postMessage") or
+            std.mem.endsWith(u8, label, "AnimationFrame") or
+            std.mem.endsWith(u8, label, "IdleCallback") or
+            std.mem.startsWith(u8, label, "Scheduler.") or
             std.mem.eql(u8, label, "MessageEvent.data?") or
             std.mem.startsWith(u8, label, "WebSocket");
         if (always) {
-            std.debug.print("API {s} @{d}\n", .{ line, log.elapsedMs() });
+            std.debug.print("API {s} @{d} #{x}\n", .{ line, log.elapsedMs(), ctx });
             return;
         }
-        const gop = seen.getOrPut(std.heap.page_allocator, line) catch return;
+        var key_buf: [600]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "{x}|{s}", .{ ctx, line }) catch return;
+        const gop = seen.getOrPut(std.heap.page_allocator, key) catch return;
         if (gop.found_existing) {
             return;
         }
-        gop.key_ptr.* = std.heap.page_allocator.dupe(u8, line) catch {
-            _ = seen.swapRemove(line);
+        gop.key_ptr.* = std.heap.page_allocator.dupe(u8, key) catch {
+            _ = seen.swapRemove(key);
             return;
         };
-        std.debug.print("API {s} @{d}\n", .{ line, log.elapsedMs() });
+        std.debug.print("API {s} @{d} #{x}\n", .{ line, log.elapsedMs(), ctx });
+    }
+
+    /// The identity hash of the calling context's global object.
+    fn contextTag(isolate: *v8.Isolate) u32 {
+        const context = v8.v8__Isolate__GetCurrentContext(isolate) orelse return 0;
+        return apiTraceTag(context);
     }
 
     fn noteEncoded(isolate: *v8.Isolate, value: *const v8.Value) void {

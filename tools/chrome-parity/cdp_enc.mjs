@@ -9,6 +9,10 @@
 //                   members real users don't have
 //      ENC_WINDOW   --window-size (default 1944,1192: a 1920x1080 viewport,
 //                   the geometry Lightpanda reports)
+//      ENC_HEADLESS set to test the tool itself on a local page
+//      ENC_ENTRIES  also record what each performance.getEntries() call
+//                   returns, as one "\u0001ENTRIES [...]" string of
+//                   [entryType, name, startTime, initiatorType] rows
 import { spawn } from 'node:child_process';
 import { writeFileSync, mkdirSync, rmSync, readdirSync, copyFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,7 +30,8 @@ if (process.env.ENC_SEED) {
 }
 const chrome = spawn('google-chrome', [
   `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
-  `--remote-debugging-port=${port}`, `--window-size=${process.env.ENC_WINDOW || '1944,1192'}`, 'about:blank',
+  `--remote-debugging-port=${port}`, `--window-size=${process.env.ENC_WINDOW || '1944,1192'}`,
+  ...(process.env.ENC_HEADLESS ? ['--headless=new'] : []), 'about:blank',
 ], { stdio: 'ignore' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -36,6 +41,24 @@ for (let i = 0; i < 60 && !wsUrl; i++) {
   try { wsUrl = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl; } catch {}
 }
 if (!wsUrl) { chrome.kill(); throw new Error('no devtools'); }
+
+const ENTRIES = process.env.ENC_ENTRIES ? `
+  const GE = self.Performance && Performance.prototype.getEntries;
+  if (GE) {
+    const PG = new Proxy(GE, { apply(t, th, args) {
+      const r = apply(t, th, args);
+      try {
+        const rows = [];
+        for (let i = 0; i < r.length; i++) {
+          const e = r[i];
+          rows.push([e.entryType, String(e.name).slice(0, 120), Math.round(e.startTime * 10) / 10, e.initiatorType]);
+        }
+        q.push('\\u0001ENTRIES ' + stringify(rows));
+      } catch {}
+      return r;
+    } });
+    Object.defineProperty(Performance.prototype, 'getEntries', { value: PG, writable: true, enumerable: true, configurable: true });
+  }` : '';
 
 const HOOK = `(() => {
   const E = TextEncoder.prototype.encode, apply = Reflect.apply, F = self.fetch, ST = self.setTimeout;
@@ -47,7 +70,7 @@ const HOOK = `(() => {
     if (n++ < 300000) q.push(args.length ? String(args[0]) : '');
     return apply(t, th, args);
   } });
-  Object.defineProperty(TextEncoder.prototype, 'encode', { value: P, writable: true, enumerable: true, configurable: true });
+  Object.defineProperty(TextEncoder.prototype, 'encode', { value: P, writable: true, enumerable: true, configurable: true });${ENTRIES}
   const flush = () => {
     if (q.length) { const body = stringify({ c: ctx, v: q.splice(0, q.length) }); try { apply(F, self, [dest, { method: 'POST', body, credentials: 'omit' }]).catch(() => {}); } catch {} }
     ST(flush, 150);
@@ -76,9 +99,18 @@ async function setup(sessionId, info) {
   sessions.set(sessionId, info);
   const worker = info.type === 'worker' || info.type === 'shared_worker' || info.type === 'service_worker';
   if (worker) {
-    await send('Runtime.evaluate', { expression: HOOK }, sessionId);
+    // A worker waiting for the debugger has no context to evaluate in yet:
+    // resume it with a breakpoint before its first script, and install the
+    // hook there (see Debugger.paused below).
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*__lpenc*' }] }, sessionId);
+    await send('Debugger.enable', {}, sessionId);
+    await send('Debugger.setInstrumentationBreakpoint', { instrumentation: 'beforeScriptExecution' }, sessionId);
+    await send('Runtime.runIfWaitingForDebugger', {}, sessionId);
+    return;
   } else {
-    await send('Page.addScriptToEvaluateOnNewDocument', { source: HOOK }, sessionId);
+    await send('Page.enable', {}, sessionId);
+    const added = await send('Page.addScriptToEvaluateOnNewDocument', { source: HOOK }, sessionId);
+    if (process.env.ENC_DEBUG) log('hook added', info.type, JSON.stringify(added).slice(0, 200));
   }
   send('Fetch.enable', { patterns: [{ urlPattern: '*__lpenc*' }] }, sessionId);
   await send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true }, sessionId);
@@ -93,14 +125,24 @@ ws.addEventListener('message', async (ev) => {
     log('attached', targetInfo.type, targetInfo.url.slice(0, 100));
     if (targetInfo.type === 'page' && !pageSession) pageSession = sessionId;
     setup(sessionId, targetInfo);
+  } else if (msg.method === 'Debugger.paused' && msg.params.reason === 'instrumentation') {
+    const sid = msg.sessionId;
+    const r = await send('Runtime.evaluate', { expression: HOOK }, sid);
+    if (process.env.ENC_DEBUG) log('worker hook', JSON.stringify(r).slice(0, 120));
+    await send('Debugger.removeInstrumentationBreakpoint', { instrumentation: 'beforeScriptExecution' }, sid);
+    await send('Debugger.resume', {}, sid);
+    send('Debugger.disable', {}, sid);
   } else if (msg.method === 'Fetch.requestPaused') {
     const { requestId, request } = msg.params;
     let body = request.postData;
+    if (body === undefined && request.postDataEntries) {
+      body = request.postDataEntries.map((e) => Buffer.from(e.bytes || '', 'base64').toString('utf8')).join('');
+    }
     if (body === undefined && request.hasPostData) {
       const r = await send('Fetch.getRequestPostData', { requestId }, msg.sessionId).catch(() => null);
       body = r && r.postData;
     }
-    try { const j = JSON.parse(body); records.push({ t: Date.now() - t0, c: j.c, v: j.v }); } catch {}
+    try { const j = JSON.parse(body); records.push({ t: Date.now() - t0, c: j.c, v: j.v }); } catch (e) { log('unreadable __lpenc body', typeof body, String(body).slice(0, 80), JSON.stringify(Object.keys(request))); }
     send('Fetch.fulfillRequest', { requestId, responseCode: 204, responseHeaders: [{ name: 'Access-Control-Allow-Origin', value: '*' }] }, msg.sessionId);
   } else if (msg.method === 'Target.targetInfoChanged') {
     for (const [sid, info] of sessions) if (info.targetId === msg.params.targetInfo.targetId) sessions.set(sid, msg.params.targetInfo);
