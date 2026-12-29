@@ -21,6 +21,35 @@
 }
 </script>
 
+<script id=chromeOnlyHandlers>
+{
+  // Chrome's non-standard handlers, which fingerprinting scripts look for.
+  const everywhere = ['onbeforexrselect', 'onmousewheel', 'onscrollsnapchange', 'onscrollsnapchanging',
+    'onwebkitanimationend', 'onwebkitanimationiteration', 'onwebkitanimationstart', 'onwebkittransitionend'];
+  const div = document.createElement('div');
+  for (const n of everywhere) {
+    testing.expectEqual([true, true, true], [n in window, n in document, n in div]);
+    testing.expectEqual(true, HTMLElement.prototype.hasOwnProperty(n));
+  }
+  // On Element in Chrome, so SVG elements have them too.
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  for (const n of ['onsearch', 'onbeforecopy', 'onbeforecut', 'onbeforepaste', 'onfullscreenchange', 'onwebkitfullscreenchange']) {
+    testing.expectEqual(true, Element.prototype.hasOwnProperty(n));
+    testing.expectEqual([true, true, true], [n in document, n in div, n in svg]);
+  }
+  for (const n of ['onfreeze', 'onresume', 'onprerenderingchange', 'onpointerlockchange', 'onpointerlockerror']) {
+    testing.expectEqual(true, Document.prototype.hasOwnProperty(n));
+  }
+  testing.expectEqual('function', typeof document.captureEvents);
+  testing.expectEqual(undefined, document.releaseEvents());
+
+  window.seenWheel = [];
+  div.setAttribute('onmousewheel', 'seenWheel.push(event.type)');
+  div.dispatchEvent(new Event('mousewheel'));
+  testing.expectEqual(['mousewheel'], seenWheel);
+}
+</script>
+
 <script id=featureDetection>
   // What libraries read once at load to decide whether change and submit bubble.
   testing.expectEqual(true, 'onchange' in window);

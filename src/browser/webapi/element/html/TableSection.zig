@@ -67,12 +67,12 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(TableSection);
-    pub const vAlign = reflect.string("valign");
-    pub const chOff = reflect.string("charoff");
-    pub const ch = reflect.string("char");
-    pub const @"align" = reflect.string("align");
 
-    pub const rows = bridge.accessor(TableSection.getRows, null, .{});
-    pub const insertRow = bridge.function(TableSection.insertRow, .{ .ce_reactions = true });
+    pub const rows = bridge.accessor(TableSection.getRows, null, .{ .cache = .{ .private = "rows" } });
+    pub const @"align" = reflect.string("align");
+    pub const ch = reflect.string("char");
+    pub const chOff = reflect.string("charoff");
+    pub const vAlign = reflect.string("valign");
     pub const deleteRow = bridge.function(TableSection.deleteRow, .{ .ce_reactions = true });
+    pub const insertRow = bridge.function(TableSection.insertRow, .{ .ce_reactions = true });
 };

@@ -106,8 +106,8 @@ pub const JsApi = struct {
     };
 
     pub const pathLength = bridge.accessor(Geometry.getPathLength, null, .{});
-    pub const getTotalLength = bridge.function(Geometry.getTotalLength, .{});
     pub const getPointAtLength = bridge.function(Geometry.getPointAtLength, .{});
+    pub const getTotalLength = bridge.function(Geometry.getTotalLength, .{});
 };
 
 fn getPathLength(self: *Geometry, frame: *Frame) !*AnimatedNumber {

@@ -395,6 +395,15 @@ pub fn toSSOWithAlloc(self: Value, allocator: Allocator) !lp.String {
 pub fn toStringSlice(self: Value) ![]u8 {
     return (try self.toString()).toSlice();
 }
+
+/// Web IDL's DOMString conversion: as toStringSlice, but a Symbol throws
+/// Chrome's TypeError, which gets the operation's prefix.
+pub fn toDomString(self: Value) ![]u8 {
+    if (self.isSymbol()) {
+        return self.local.ctx.fail(error.TypeError, "Cannot convert a Symbol value to a string", .{});
+    }
+    return self.toStringSlice();
+}
 pub fn toStringSliceZ(self: Value) ![:0]u8 {
     return (try self.toString()).toSliceZ();
 }

@@ -74,10 +74,11 @@
 
   state.resolve();
   await state.done(() => {
-    testing.expectEqual(false, document.fullscreenEnabled);
+    // as in Chrome without a user gesture
+    testing.expectEqual(true, document.fullscreenEnabled);
     testing.expectEqual(false, document.fullscreen);
     testing.expectEqual(null, document.fullscreenElement);
-    testing.expectEqual(true, requestError instanceof TypeError);
-    testing.expectEqual(true, exitError instanceof TypeError);
+    testing.expectEqual('TypeError: Permissions check failed', String(requestError));
+    testing.expectEqual("TypeError: Failed to execute 'exitFullscreen' on 'Document': Document not active", String(exitError));
   });
 </script>

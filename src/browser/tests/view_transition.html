@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="testing.js"></script>
+<div id=d></div>
+
+<script id=shape>
+  testing.expectEqual('finished,ready,updateCallbackDone,types,transitionRoot,skipTransition,waitUntil,constructor', Object.getOwnPropertyNames(ViewTransition.prototype).join());
+  testing.expectEqual('size,add,clear,delete,entries,forEach,has,keys,values,constructor', Object.getOwnPropertyNames(ViewTransitionTypeSet.prototype).join());
+  testing.expectError("Illegal constructor", () => new ViewTransition());
+  testing.expectEqual(null, document.activeViewTransition);
+  testing.expectEqual(null, document.getElementById('d').activeViewTransition);
+</script>
+
+<script id=document_transition type=module>
+  const state = await testing.async();
+  const order = [];
+  const vt = document.startViewTransition(() => { order.push('cb'); });
+  const active = document.activeViewTransition === vt;
+  const shape = [vt.types.size, typeof vt.types.add, vt.transitionRoot === document.documentElement].join();
+  vt.updateCallbackDone.then(() => order.push('ucd'));
+  vt.ready.then(() => order.push('ready'));
+  vt.finished.then(() => order.push('finished'));
+  const pending = order.join();
+  await vt.finished;
+
+  const order2 = [];
+  const vt2 = document.startViewTransition({ update: () => order2.push('cb'), types: ['a', 'b', 'a'] });
+  const types = [...vt2.types].join();
+  vt2.skipTransition();
+  vt2.ready.then(() => order2.push('ready'), (e) => order2.push('ready-rej:' + e.name + ':' + e.message));
+  vt2.finished.then(() => order2.push('finished'));
+  vt2.updateCallbackDone.then(() => order2.push('ucd'));
+  await vt2.finished;
+
+  const d = document.getElementById('d');
+  const scoped = d.startViewTransition();
+  const scopedActive = d.activeViewTransition === scoped && scoped.transitionRoot === d;
+  await scoped.finished;
+
+  // a rejected update rejects all three, with its reason
+  const failed = document.startViewTransition(() => Promise.reject(new Error('nope')));
+  const results = [];
+  await failed.updateCallbackDone.catch((e) => results.push('ucd:' + e.message));
+  await failed.ready.catch((e) => results.push('ready:' + e.message));
+  await failed.finished.catch((e) => results.push('finished:' + e.message));
+
+  // a new transition aborts the active one
+  const first = document.startViewTransition();
+  const second = document.startViewTransition();
+  let aborted = null;
+  await first.ready.catch((e) => { aborted = e.name + ': ' + e.message; });
+  await second.finished;
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('true', String(active));
+    testing.expectEqual('0,function,true', shape);
+    testing.expectEqual('', pending);
+    testing.expectEqual('cb,ucd,ready,finished', order.join());
+    testing.expectEqual(null, document.activeViewTransition);
+    testing.expectEqual('a,b', types);
+    testing.expectEqual('ready-rej:AbortError:Transition was skipped. skipTransition() called,cb,ucd,finished', order2.join());
+    testing.expectEqual('scoped:true', 'scoped:' + scopedActive);
+    testing.expectEqual(null, d.activeViewTransition);
+    testing.expectEqual('ucd:nope,ready:nope,finished:nope', results.join());
+    testing.expectEqual('AbortError: Old view transition aborted by new view transition.', aborted);
+  });
+</script>

@@ -82,8 +82,8 @@ fn setter(comptime name: []const u8) fn (*Meter, f64, *Frame) anyerror!void {
     }.set;
 }
 
-fn getLabels(self: *Meter, frame: *Frame) !js.Array {
-    return @import("Label.zig").getControlLabels(self.asElement(), frame);
+fn getLabels(self: *Meter, frame: *Frame) !js.Value {
+    return @import("Label.zig").labelsList(self.asElement(), frame);
 }
 
 pub const JsApi = struct {

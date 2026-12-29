@@ -39,12 +39,26 @@ const PromiseRejectionEventOptions = struct {
 
 const Options = Event.inheritOptions(PromiseRejectionEvent, PromiseRejectionEventOptions);
 
-pub fn init(typ: []const u8, opts_: ?Options, page: *Page) !*PromiseRejectionEvent {
+// new PromiseRejectionEvent(type, init): the dictionary is required, and so
+// is its promise.
+fn construct(typ: []const u8, opts: Options, exec: *const js.Execution) !*PromiseRejectionEvent {
+    if (opts.promise == null) {
+        if (opts.reason) |r| r.release();
+        return exec.js.fail(error.TypeError, "Failed to construct 'PromiseRejectionEvent': Failed to read the 'promise' property from 'PromiseRejectionEventInit': Required member is undefined.", .{});
+    }
+    return init(typ, opts, false, exec.page);
+}
+
+// unhandledrejection and rejectionhandled come from the browser: trusted.
+pub fn initTrusted(typ: []const u8, opts: Options, page: *Page) !*PromiseRejectionEvent {
+    return init(typ, opts, true, page);
+}
+
+fn init(typ: []const u8, opts: Options, trusted: bool, page: *Page) !*PromiseRejectionEvent {
     const arena = try page.getArena(.tiny, "PromiseRejectionEvent");
     errdefer arena.release();
     const type_string = try String.init(arena.allocator(), typ, .{});
 
-    const opts = opts_ orelse Options{};
     const event = try page.factory.event(
         arena,
         type_string,
@@ -55,7 +69,7 @@ pub fn init(typ: []const u8, opts_: ?Options, page: *Page) !*PromiseRejectionEve
         },
     );
 
-    Event.populatePrototypes(event, opts, false);
+    Event.populatePrototypes(event, opts, trusted);
     return event;
 }
 
@@ -88,9 +102,10 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const constructor = bridge.constructor(PromiseRejectionEvent.init, .{});
-    pub const reason = bridge.accessor(PromiseRejectionEvent.getReason, null, .{});
+    pub const constructor = bridge.constructor(PromiseRejectionEvent.construct, .{});
+
     pub const promise = bridge.accessor(PromiseRejectionEvent.getPromise, null, .{});
+    pub const reason = bridge.accessor(PromiseRejectionEvent.getReason, null, .{ .null_as_undefined = true });
 };
 
 const testing = @import("../../../testing.zig");

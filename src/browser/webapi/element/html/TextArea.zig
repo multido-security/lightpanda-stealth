@@ -171,6 +171,7 @@ pub const rememberValueBeforeEdit = entry.rememberValueBeforeEdit;
 pub const dispatchChangeIfEdited = entry.dispatchChangeIfEdited;
 pub const CaretMove = entry.CaretMove;
 pub const getSelectionDirection = entry.getSelectionDirection;
+pub const setSelectionDirection = entry.setSelectionDirection;
 pub const setSelectionStart = entry.setSelectionStart;
 pub const setSelectionEnd = entry.setSelectionEnd;
 pub const setSelectionRange = entry.setSelectionRange;
@@ -194,8 +195,8 @@ pub fn getForm(self: *TextArea) ?*Form {
     return Form.ownerOf(self.asElement());
 }
 
-fn getLabels(self: *TextArea, frame: *Frame) !js.Array {
-    return @import("Label.zig").getControlLabels(self.asElement(), frame);
+fn getLabels(self: *TextArea, frame: *Frame) !js.Value {
+    return @import("Label.zig").labelsList(self.asElement(), frame);
 }
 
 // Constraint validation
@@ -270,6 +271,46 @@ pub fn getRequired(self: *const TextArea) bool {
     return self.asConstElement().getAttributeInterned("required") != null;
 }
 
+// The autocomplete attribute's IDL value: "on", "off" or an autofill field
+// name, lowercased, and "" for anything else.
+fn autocompleteValue(element: *const Element) []const u8 {
+    const value = std.mem.trim(u8, element.getAttributeSafe(.wrap("autocomplete")) orelse return "", " \t\n\r\x0c");
+    var buf: [64]u8 = undefined;
+    if (value.len > buf.len) return "";
+    const lower = std.ascii.lowerString(&buf, value);
+    inline for (autofill_names) |name| {
+        if (std.mem.eql(u8, lower, name)) return name;
+    }
+    return "";
+}
+
+const autofill_names = [_][]const u8{
+    "on",              "off",                  "name",               "honorific-prefix",   "given-name",
+    "additional-name", "family-name",          "honorific-suffix",   "nickname",           "username",
+    "new-password",    "current-password",     "one-time-code",      "organization-title", "organization",
+    "street-address",  "address-line1",        "address-line2",      "address-line3",      "address-level4",
+    "address-level3",  "address-level2",       "address-level1",     "country",            "country-name",
+    "postal-code",     "cc-name",              "cc-given-name",      "cc-additional-name", "cc-family-name",
+    "cc-number",       "cc-exp",               "cc-exp-month",       "cc-exp-year",        "cc-csc",
+    "cc-type",         "transaction-currency", "transaction-amount", "language",           "bday",
+    "bday-day",        "bday-month",           "bday-year",          "sex",                "url",
+    "photo",           "tel",                  "tel-country-code",   "tel-national",       "tel-area-code",
+    "tel-local",       "tel-local-prefix",     "tel-local-suffix",   "tel-extension",      "email",
+    "impp",            "webauthn",
+};
+
+fn getAutocomplete(self: *TextArea) []const u8 {
+    return autocompleteValue(self.asElement());
+}
+
+fn setAutocomplete(self: *TextArea, value: []const u8, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(.wrap("autocomplete"), .wrap(value), frame);
+}
+
+fn createValueRange(self: *TextArea, start: u32, end: u32, frame: *Frame) !*@import("../../OpaqueRange.zig") {
+    return @import("../../OpaqueRange.zig").create(self.asElement(), self.getValue(), start, end, frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(TextArea);
 
@@ -279,21 +320,23 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(TextArea);
-    pub const rows = reflect.unsignedLong("rows", .{ .default = 2, .positive = true, .fallback = true });
-    pub const cols = reflect.unsignedLong("cols", .{ .default = 20, .positive = true, .fallback = true });
-    pub const readOnly = reflect.boolean("readonly");
-    pub const wrap = reflect.string("wrap");
-    pub const placeholder = reflect.string("placeholder");
-    pub const dirName = reflect.string("dirname");
 
-    pub const labels = bridge.accessor(TextArea.getLabels, null, .{});
-    pub const willValidate = bridge.accessor(TextArea.getWillValidate, null, .{});
-    pub const validity = bridge.accessor(TextArea.getValidity, null, .{});
-    pub const validationMessage = bridge.accessor(TextArea.getValidationMessage, null, .{});
-    pub const checkValidity = bridge.function(TextArea.checkValidity, .{});
-    pub const reportValidity = bridge.function(TextArea.reportValidity, .{});
-    pub const setCustomValidity = bridge.function(TextArea.setCustomValidity, .{});
-    pub const @"type" = bridge.property("textarea", .{ .template = false, .readonly = true });
+    pub const autocomplete = bridge.accessor(TextArea.getAutocomplete, TextArea.setAutocomplete, .{ .ce_reactions = true });
+    pub const cols = reflect.unsignedLong("cols", .{ .default = 20, .positive = true, .fallback = true });
+    pub const dirName = reflect.string("dirname");
+    pub const disabled = reflect.boolean("disabled");
+    pub const form = bridge.accessor(TextArea.getForm, null, .{});
+    pub const maxLength = reflect.limitedLong("maxlength");
+    pub const minLength = reflect.limitedLong("minlength");
+    pub const name = reflect.string("name");
+    pub const placeholder = reflect.string("placeholder");
+    pub const readOnly = reflect.boolean("readonly");
+    pub const required = reflect.boolean("required");
+    pub const rows = reflect.unsignedLong("rows", .{ .default = 2, .positive = true, .fallback = true });
+    pub const wrap = reflect.string("wrap");
+    pub const @"type" = bridge.fixed("textarea", .{});
+    pub const defaultValue = bridge.accessor(TextArea.getDefaultValue, TextArea.setDefaultValue, .{ .ce_reactions = true });
+
     pub const value = bridge.accessor(_getApiValue, TextArea.setValue, .{});
     // _value is already normalized; the default value (text content) may not be.
     fn _getApiValue(self: *const TextArea, frame: *Frame) ![]const u8 {
@@ -309,20 +352,20 @@ pub const JsApi = struct {
         }
     }.wrap, null, .{});
 
-    pub const defaultValue = bridge.accessor(TextArea.getDefaultValue, TextArea.setDefaultValue, .{ .ce_reactions = true });
-    pub const disabled = reflect.boolean("disabled");
-    pub const name = reflect.string("name");
-    pub const required = reflect.boolean("required");
-    pub const maxLength = reflect.limitedLong("maxlength");
-    pub const minLength = reflect.limitedLong("minlength");
-    pub const form = bridge.accessor(TextArea.getForm, null, .{});
-    pub const select = bridge.function(TextArea.select, .{});
-
+    pub const willValidate = bridge.accessor(TextArea.getWillValidate, null, .{});
+    pub const validity = bridge.accessor(TextArea.getValidity, null, .{});
+    pub const validationMessage = bridge.accessor(TextArea.getValidationMessage, null, .{});
+    pub const labels = bridge.accessor(TextArea.getLabels, null, .{});
     pub const selectionStart = bridge.accessor(TextArea.getSelectionStart, TextArea.setSelectionStart, .{});
     pub const selectionEnd = bridge.accessor(TextArea.getSelectionEnd, TextArea.setSelectionEnd, .{});
-    pub const selectionDirection = bridge.accessor(TextArea.getSelectionDirection, null, .{});
-    pub const setSelectionRange = bridge.function(TextArea.setSelectionRange, .{});
+    pub const selectionDirection = bridge.accessor(TextArea.getSelectionDirection, TextArea.setSelectionDirection, .{});
+    pub const checkValidity = bridge.function(TextArea.checkValidity, .{});
+    pub const reportValidity = bridge.function(TextArea.reportValidity, .{});
+    pub const select = bridge.function(TextArea.select, .{});
+    pub const setCustomValidity = bridge.function(TextArea.setCustomValidity, .{});
     pub const setRangeText = bridge.function(TextArea.setRangeText, .{});
+    pub const setSelectionRange = bridge.function(TextArea.setSelectionRange, .{});
+    pub const createValueRange = bridge.function(TextArea.createValueRange, .{});
 };
 
 pub const Build = struct {

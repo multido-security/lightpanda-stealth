@@ -48,21 +48,23 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Body);
-    pub const vLink = reflect.stringNullToEmpty("vlink");
+
     pub const text = reflect.stringNullToEmpty("text");
     pub const link = reflect.stringNullToEmpty("link");
+    pub const vLink = reflect.stringNullToEmpty("vlink");
+    pub const aLink = reflect.stringNullToEmpty("alink");
     pub const bgColor = reflect.stringNullToEmpty("bgcolor");
     pub const background = reflect.string("background");
-    pub const aLink = reflect.stringNullToEmpty("alink");
-
     pub const onblur = Window.reflectingHandlerAccessor(Body, "blur");
     pub const onerror = Window.reflectingHandlerAccessor(Body, "error");
     pub const onfocus = Window.reflectingHandlerAccessor(Body, "focus");
     pub const onload = Window.reflectingHandlerAccessor(Body, "load");
     pub const onresize = Window.reflectingHandlerAccessor(Body, "resize");
     pub const onscroll = Window.reflectingHandlerAccessor(Body, "scroll");
+
     // WindowEventHandlers
     pub const onafterprint = Window.reflectingHandlerAccessor(Body, "afterprint");
+
     pub const onbeforeprint = Window.reflectingHandlerAccessor(Body, "beforeprint");
     pub const onbeforeunload = Window.reflectingHandlerAccessor(Body, "beforeunload");
     pub const onhashchange = Window.reflectingHandlerAccessor(Body, "hashchange");

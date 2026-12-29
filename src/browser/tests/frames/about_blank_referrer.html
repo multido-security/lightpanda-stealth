@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<body>
+<script id=initial_about_blank_referrer>
+{
+  // Chrome 155: a frame's first about:blank takes its creator's URL, as is
+  // (fragment kept), for document.referrer, whatever the referrer policy.
+  history.replaceState(null, '', location.pathname + '?q=1#frag');
+  const frame = (setup) => {
+    const f = document.createElement('iframe');
+    setup(f);
+    document.body.appendChild(f);
+    return f;
+  };
+  testing.expectEqual(location.href, frame(() => {}).contentDocument.referrer);
+  testing.expectEqual(location.href, frame((f) => f.src = 'about:blank').contentDocument.referrer);
+  testing.expectEqual(location.href, frame((f) => f.referrerPolicy = 'no-referrer').contentDocument.referrer);
+
+  // nested in another about:blank: that frame's URL
+  const outer = frame(() => {}).contentDocument;
+  const nested = outer.body.appendChild(outer.createElement('iframe'));
+  testing.expectEqual('about:blank', nested.contentDocument.referrer);
+}
+</script>
+
+<script id=later_about_blank_referrer type=module>
+{
+  // A later navigation to about:blank takes that navigation's referrer: from
+  // an http page to about:blank, the origin only.
+  const state = await testing.async();
+  const f = document.createElement('iframe');
+  f.src = 'support/page.html';
+  f.onload = () => {
+    f.onload = () => state.resolve(f.contentDocument.referrer);
+    f.src = 'about:blank';
+  };
+  document.body.appendChild(f);
+  await state.done((ref) => {
+    testing.expectEqual(location.origin + '/', ref);
+  });
+}
+</script>
+</body>

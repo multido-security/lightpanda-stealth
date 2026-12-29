@@ -28,6 +28,7 @@ const Element = @import("../../Element.zig");
 const HtmlElement = @import("../Html.zig");
 const TreeWalker = @import("../../TreeWalker.zig");
 const Select = @import("Select.zig");
+const Form = @import("Form.zig");
 
 const String = lp.String;
 
@@ -177,6 +178,13 @@ fn getIndex(self: *Option) u32 {
     return select.optionIndex(self) orelse 0;
 }
 
+// https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-form:
+// the form owner of the option's select, if it has one.
+fn getForm(self: *Option) ?*Form {
+    const select = self.ownerSelect() orelse return null;
+    return select.getForm();
+}
+
 // https://html.spec.whatwg.org/multipage/form-elements.html#dom-option-label
 // On getting, return the `label` content attribute if present (verbatim, even
 // when empty), otherwise the value of the `text` IDL attribute. On setting,
@@ -201,12 +209,14 @@ pub const JsApi = struct {
     const reflect = Element.Reflect(Option);
 
     pub const constructor = bridge.constructor(Option.constructor, .{});
+
+    pub const disabled = reflect.boolean("disabled");
+    pub const form = bridge.accessor(Option.getForm, null, .{});
+    pub const label = bridge.accessor(Option.getLabel, Option.setLabel, .{ .ce_reactions = true });
+    pub const defaultSelected = bridge.accessor(Option.getDefaultSelected, Option.setDefaultSelected, .{ .ce_reactions = true });
+    pub const selected = bridge.accessor(Option.getSelected, Option.setSelected, .{});
     pub const value = bridge.accessor(Option.getValue, Option.setValue, .{ .ce_reactions = true });
     pub const text = bridge.accessor(Option.getText, Option.setText, .{ .ce_reactions = true });
-    pub const label = bridge.accessor(Option.getLabel, Option.setLabel, .{ .ce_reactions = true });
-    pub const selected = bridge.accessor(Option.getSelected, Option.setSelected, .{});
-    pub const defaultSelected = bridge.accessor(Option.getDefaultSelected, Option.setDefaultSelected, .{ .ce_reactions = true });
-    pub const disabled = reflect.boolean("disabled");
     pub const index = bridge.accessor(Option.getIndex, null, .{});
 };
 

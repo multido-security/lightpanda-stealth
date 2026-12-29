@@ -327,7 +327,7 @@
       testing.expectEqual('prompt', r.permission_state);
       testing.expectEqual(true, r.permission_is_target);
 
-      // StorageManager (transitive: StorageManager -> StorageEstimate)
+      // StorageManager
       testing.expectEqual(0, r.storage_usage);
       testing.expectTrue(r.storage_quota > 0);
 

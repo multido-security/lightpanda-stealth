@@ -17,8 +17,9 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 //! `<supports-condition>` evaluation, for CSS.supports(). A declaration is
-//! supported when we know its property; its value isn't validated, we don't
-//! have a grammar for most properties.
+//! supported when we know its property and its value parses as far as we
+//! check one: shorthands, colors, the box longhands and keyword properties.
+//! Other grammars aren't checked.
 
 const std = @import("std");
 
@@ -27,11 +28,15 @@ const SelectorParser = @import("../webapi/selector/Parser.zig");
 const Tokenizer = @import("Tokenizer.zig");
 const CssParser = @import("Parser.zig");
 const properties = @import("properties.zig");
+const shorthands = @import("shorthands.zig");
+const keywords = @import("keywords.zig");
+const font_family = @import("font_family.zig");
+const color = @import("../color.zig");
 
 const Allocator = std.mem.Allocator;
 
 /// CSS.supports(property, value)
-pub fn declaration(name: []const u8, value: []const u8) bool {
+pub fn declaration(arena: Allocator, name: []const u8, value: []const u8) bool {
     if (std.mem.trim(u8, value, &std.ascii.whitespace).len == 0) {
         return false;
     }
@@ -42,7 +47,36 @@ pub fn declaration(name: []const u8, value: []const u8) bool {
     if (name.len > buf.len) {
         return false;
     }
-    return properties.isKnown(std.ascii.lowerString(&buf, name));
+    const lower = std.ascii.lowerString(&buf, name);
+    if (shorthands.find(lower)) |shorthand| {
+        return (shorthands.expand(arena, shorthand, value, .{}) catch return false) != null;
+    }
+    if (!properties.isKnown(lower)) {
+        return false;
+    }
+    return validLonghand(arena, lower, value);
+}
+
+/// Whether `value` parses for the known longhand `name` (lowercase), as far
+/// as we check one.
+pub fn validLonghand(arena: Allocator, name: []const u8, value: []const u8) bool {
+    if (shorthands.usesSubstitution(value)) {
+        return true;
+    }
+    if (shorthands.cssWideKeyword(std.mem.trim(u8, value, &std.ascii.whitespace)) != null) {
+        return true;
+    }
+    if (std.mem.endsWith(u8, name, "color") and color.parse(value) == .invalid) {
+        return false;
+    }
+    if (keywords.check(name, value) == false) {
+        return false;
+    }
+    if (std.mem.eql(u8, name, "font-family")) {
+        return (font_family.serialize(arena, value) catch return false) != null;
+    }
+    const parsed = shorthands.parseLonghand(arena, name, value, .{}) catch return false;
+    return parsed != .invalid;
 }
 
 /// CSS.supports(conditionText).
@@ -110,7 +144,7 @@ const Evaluator = struct {
                 if (evaluate(self.arena, inner)) |result| {
                     return result;
                 }
-                return supportsDeclaration(inner);
+                return supportsDeclaration(self.arena, inner);
             },
             .function => |name| {
                 const args = std.mem.trim(u8, self.block() orelse return null, &std.ascii.whitespace);
@@ -154,7 +188,7 @@ const Evaluator = struct {
     }
 
     fn supportsSelector(self: *Evaluator, text: []const u8) bool {
-        const selectors = SelectorParser.parseList(self.arena, text) catch return false;
+        const selectors = SelectorParser.parseSupportsList(self.arena, text) catch return false;
         // A single complex selector, not a list.
         return selectors.len == 1;
     }
@@ -172,13 +206,13 @@ const Evaluator = struct {
 };
 
 // <supports-decl> = ( <declaration> )
-fn supportsDeclaration(text: []const u8) bool {
+fn supportsDeclaration(arena: Allocator, text: []const u8) bool {
     var it = CssParser.parseDeclarationsList(text);
     const decl = it.next() orelse return false;
     if (it.next() != null) {
         return false;
     }
-    return declaration(decl.name, decl.value);
+    return declaration(arena, decl.name, decl.value);
 }
 
 fn isIdent(token: Tokenizer.Token, comptime word: []const u8) bool {
@@ -309,6 +343,14 @@ test "supports: condition" {
         .{ "unknownproperty: blah", false },
         .{ "unicode-range: U+0-7F", false },
         .{ "(color: red; display: block)", false },
+        .{ "(display: invalid)", false },
+        .{ "(display: block flex)", true },
+        .{ "(color: bogus)", false },
+        .{ "(position: inherit)", true },
+        .{ "(position: var(--p))", true },
+        .{ "(float: 10px)", false },
+        .{ "(margin: 10px auto)", true },
+        .{ "(margin: red)", false },
         .{ "(color:)", false },
         .{ "func(x)", false },
         .{ "(color: red", false },

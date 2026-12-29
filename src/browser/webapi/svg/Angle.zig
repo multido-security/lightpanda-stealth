@@ -240,16 +240,15 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const unitType = bridge.accessor(Angle.getUnitType, null, .{});
+    pub const value = bridge.accessor(Angle.getValue, Angle.setValue, .{});
+    pub const valueInSpecifiedUnits = bridge.accessor(Angle.getValueInSpecifiedUnits, Angle.setValueInSpecifiedUnits, .{});
+    pub const valueAsString = bridge.accessor(Angle.getValueAsString, Angle.setValueAsString, .{});
     pub const SVG_ANGLETYPE_UNKNOWN = bridge.property(0, .{ .template = true });
     pub const SVG_ANGLETYPE_UNSPECIFIED = bridge.property(1, .{ .template = true });
     pub const SVG_ANGLETYPE_DEG = bridge.property(2, .{ .template = true });
     pub const SVG_ANGLETYPE_RAD = bridge.property(3, .{ .template = true });
     pub const SVG_ANGLETYPE_GRAD = bridge.property(4, .{ .template = true });
-
-    pub const unitType = bridge.accessor(Angle.getUnitType, null, .{});
-    pub const value = bridge.accessor(Angle.getValue, Angle.setValue, .{});
-    pub const valueInSpecifiedUnits = bridge.accessor(Angle.getValueInSpecifiedUnits, Angle.setValueInSpecifiedUnits, .{});
-    pub const valueAsString = bridge.accessor(Angle.getValueAsString, Angle.setValueAsString, .{});
-    pub const newValueSpecifiedUnits = bridge.function(Angle.newValueSpecifiedUnits, .{});
     pub const convertToSpecifiedUnits = bridge.function(Angle.convertToSpecifiedUnits, .{});
+    pub const newValueSpecifiedUnits = bridge.function(Angle.newValueSpecifiedUnits, .{});
 };

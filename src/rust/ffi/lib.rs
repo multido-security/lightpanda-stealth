@@ -20,5 +20,7 @@
 //! entry points; `extern crate` is what pulls an otherwise-unreferenced crate
 //! into the archive (edition 2018+ drops unused `--extern` deps).
 
+extern crate lightpanda_hint;
 extern crate lightpanda_html5ever;
 extern crate lightpanda_render;
+extern crate lightpanda_webaudio;

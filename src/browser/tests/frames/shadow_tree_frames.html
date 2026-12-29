@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<body>
+<script id=shadow_tree_frames>
+{
+  // Chrome 155: window.length and window[i] list only the frames whose iframe
+  // is in the document tree, not one in a shadow tree, open or closed.
+  const snap = () => JSON.stringify([window.length, window[0] === undefined ? 'undefined' : 'window', window.frames.length]);
+  const start = window.length;
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = host.attachShadow({ mode: 'closed' });
+  const inShadow = root.appendChild(document.createElement('iframe'));
+  testing.expectEqual(JSON.stringify([start, 'undefined', start]), snap());
+  // the frame itself still sees its parent
+  testing.expectEqual(true, inShadow.contentWindow.parent === window);
+  testing.expectEqual(true, inShadow.contentWindow.frameElement === inShadow);
+
+  document.body.appendChild(document.createElement('div')).attachShadow({ mode: 'open' }).appendChild(document.createElement('iframe'));
+  const light = document.body.appendChild(document.createElement('iframe'));
+  testing.expectEqual(JSON.stringify([start + 1, 'window', start + 1]), snap());
+  testing.expectEqual(true, window[start] === light.contentWindow);
+  testing.expectEqual(undefined, window[start + 1]);
+
+  // moved into the document tree, it counts; back into a shadow tree, it doesn't
+  root.appendChild(light);
+  testing.expectEqual(start, window.length);
+}
+</script>
+</body>

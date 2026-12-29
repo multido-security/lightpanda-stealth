@@ -2,18 +2,27 @@
 <body></body>
 <script src="../testing.js"></script>
 
-<script id="service_worker_absent_without_the_flag">
-  // Without --experimental-features serviceworker the accessor is deleted from
-  // this context's Navigator.prototype. It has to be absent rather than null:
-  // `'serviceWorker' in navigator` is the standard feature check, and Firefox
-  // with dom.serviceWorkers.enabled=false makes it undefined for the same reason.
+<script id="service_worker_refused_without_the_flag" type=module>
+  // Chrome always has navigator.serviceWorker in a secure context, so it stays
+  // without --experimental-features serviceworker. No worker runs, though:
+  // register() is refused the way Chrome refuses it when its settings block
+  // ServiceWorkers.
   {
-    testing.expectFalse('serviceWorker' in navigator);
-    testing.expectEqual(undefined, navigator.serviceWorker);
-    testing.expectEqual(undefined, Object.getOwnPropertyDescriptor(Navigator.prototype, 'serviceWorker'));
-    // Only the way in is removed. The interfaces are in the snapshot and stay on
-    // the global, which is what keeps this a one-property delete.
-    testing.expectTrue(typeof ServiceWorkerContainer === 'function');
-    testing.expectTrue(typeof ServiceWorkerRegistration === 'function');
+    testing.expectTrue('serviceWorker' in navigator);
+    testing.expectTrue(navigator.serviceWorker instanceof ServiceWorkerContainer);
+    testing.expectEqual(null, navigator.serviceWorker.controller);
+
+    const state = await testing.async();
+    let error = null;
+    try {
+      await navigator.serviceWorker.register('./lifecycle-worker.js');
+    } catch (e) {
+      error = e;
+    }
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('SecurityError', error.name);
+      testing.expectEqual('Failed to register a ServiceWorker: The user denied permission to use Service Worker.', error.message);
+    });
   }
 </script>

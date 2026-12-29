@@ -957,26 +957,22 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(WebSocket.init, .{});
 
+    pub const url = bridge.accessor(WebSocket.getUrl, null, .{});
+    pub const readyState = bridge.accessor(WebSocket.getReadyState, null, .{});
+    pub const bufferedAmount = bridge.accessor(WebSocket.getBufferedAmount, null, .{});
+    pub const onopen = EventTarget.handlerAccessor(WebSocket, "open");
+    pub const onerror = EventTarget.handlerAccessor(WebSocket, "error");
+    pub const onclose = EventTarget.handlerAccessor(WebSocket, "close");
+    pub const extensions = bridge.fixed("", .{});
+    pub const protocol = bridge.accessor(WebSocket.getProtocol, null, .{});
+    pub const onmessage = EventTarget.handlerAccessor(WebSocket, "message");
+    pub const binaryType = bridge.accessor(WebSocket.getBinaryType, WebSocket.setBinaryType, .{});
     pub const CONNECTING = bridge.property(@backingInt(ReadyState.connecting), .{ .template = true });
     pub const OPEN = bridge.property(@backingInt(ReadyState.open), .{ .template = true });
     pub const CLOSING = bridge.property(@backingInt(ReadyState.closing), .{ .template = true });
     pub const CLOSED = bridge.property(@backingInt(ReadyState.closed), .{ .template = true });
-
-    pub const url = bridge.accessor(WebSocket.getUrl, null, .{});
-    pub const readyState = bridge.accessor(WebSocket.getReadyState, null, .{});
-    pub const bufferedAmount = bridge.accessor(WebSocket.getBufferedAmount, null, .{});
-    pub const binaryType = bridge.accessor(WebSocket.getBinaryType, WebSocket.setBinaryType, .{});
-
-    pub const protocol = bridge.accessor(WebSocket.getProtocol, null, .{});
-    pub const extensions = bridge.property("", .{ .template = false });
-
-    pub const onopen = EventTarget.handlerAccessor(WebSocket, "open");
-    pub const onmessage = EventTarget.handlerAccessor(WebSocket, "message");
-    pub const onerror = EventTarget.handlerAccessor(WebSocket, "error");
-    pub const onclose = EventTarget.handlerAccessor(WebSocket, "close");
-
-    pub const send = bridge.function(WebSocket.send, .{});
     pub const close = bridge.function(WebSocket.close, .{});
+    pub const send = bridge.function(WebSocket.send, .{});
 };
 
 const testing = @import("../../../testing.zig");

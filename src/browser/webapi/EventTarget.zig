@@ -38,10 +38,20 @@ const Permissions = @import("Permissions.zig");
 const Notification = @import("Notification.zig");
 const PaymentRequest = @import("payment/PaymentRequest.zig");
 const PaymentResponse = @import("payment/PaymentResponse.zig");
+const Observable = @import("generated_interfaces.zig").Observable;
 const RTCDataChannel = @import("webrtc/RTCDataChannel.zig");
 const RTCPeerConnection = @import("webrtc/RTCPeerConnection.zig");
 const MediaDevices = @import("media/MediaDevices.zig");
 const BatteryManager = @import("BatteryManager.zig");
+const OffscreenCanvas = @import("canvas/OffscreenCanvas.zig");
+const NetworkInformation = @import("NetworkInformation.zig");
+const SpeechSynthesis = @import("SpeechSynthesis.zig");
+const WindowMembers = @import("WindowMembers.zig");
+const MediaSource = @import("media/MediaSource.zig");
+const MediaStream = @import("MediaStream.zig");
+const MediaStreamTrack = @import("MediaStreamTrack.zig");
+const RemotePlayback = @import("media/RemotePlayback.zig");
+const NavigatorFeatures = @import("NavigatorFeatures.zig");
 const SharedWorker = @import("SharedWorker.zig");
 const ServiceWorker = @import("ServiceWorker.zig");
 const ServiceWorkerContainer = @import("ServiceWorkerContainer.zig");
@@ -104,6 +114,26 @@ pub const Type = enum(u8) {
     idb_transaction,
     media_devices,
     battery_manager,
+    offscreen_canvas,
+    network_information,
+    speech_synthesis,
+    speech_synthesis_utterance,
+    document_picture_in_picture,
+    media_source,
+    media_stream,
+    media_stream_track,
+    remote_playback,
+    source_buffer_list,
+    clipboard,
+    device_posture,
+    hid,
+    navigator_managed_data,
+    serial,
+    usb,
+    virtual_keyboard,
+    wake_lock_sentinel,
+    window_controls_overlay,
+    xr_system,
     media_query_list,
     message_port,
     navigation,
@@ -115,6 +145,7 @@ pub const Type = enum(u8) {
     performance,
     permission_status,
     rtc_data_channel,
+    rtc_dtmf_sender,
     rtc_peer_connection,
     screen,
     screen_orientation,
@@ -156,6 +187,26 @@ pub fn Subtype(comptime tag: Type) type {
         .idb_transaction => IDBTransaction,
         .media_devices => MediaDevices,
         .battery_manager => BatteryManager,
+        .offscreen_canvas => OffscreenCanvas,
+        .network_information => NetworkInformation,
+        .speech_synthesis => SpeechSynthesis,
+        .speech_synthesis_utterance => SpeechSynthesis.SpeechSynthesisUtterance,
+        .document_picture_in_picture => WindowMembers.DocumentPictureInPicture,
+        .media_source => MediaSource,
+        .media_stream => MediaStream,
+        .media_stream_track => MediaStreamTrack,
+        .remote_playback => RemotePlayback,
+        .source_buffer_list => MediaSource.SourceBufferList,
+        .clipboard => NavigatorFeatures.Clipboard,
+        .device_posture => NavigatorFeatures.DevicePosture,
+        .hid => NavigatorFeatures.HID,
+        .navigator_managed_data => NavigatorFeatures.NavigatorManagedData,
+        .serial => NavigatorFeatures.Serial,
+        .usb => NavigatorFeatures.USB,
+        .virtual_keyboard => NavigatorFeatures.VirtualKeyboard,
+        .wake_lock_sentinel => NavigatorFeatures.WakeLockSentinel,
+        .window_controls_overlay => NavigatorFeatures.WindowControlsOverlay,
+        .xr_system => NavigatorFeatures.XRSystem,
         .media_query_list => MediaQueryList,
         .message_port => MessagePort,
         .navigation => Navigation,
@@ -167,6 +218,7 @@ pub fn Subtype(comptime tag: Type) type {
         .performance => Performance,
         .permission_status => Permissions.PermissionStatus,
         .rtc_data_channel => RTCDataChannel,
+        .rtc_dtmf_sender => @import("webrtc/RTCRtp.zig").RTCDTMFSender,
         .rtc_peer_connection => RTCPeerConnection,
         .screen => Screen,
         .screen_orientation => Screen.Orientation,
@@ -225,11 +277,11 @@ pub fn init(page: *Page) !*EventTarget {
 
 pub fn dispatchEvent(self: *EventTarget, event: *Event, exec: *js.Execution) !bool {
     if (event._event_phase != .none) {
-        return error.InvalidStateError;
+        return exec.js.fail(error.InvalidStateError, "The event is already being dispatched.", .{});
     }
 
     if (!event._initialized) {
-        return error.InvalidStateError;
+        return exec.js.fail(error.InvalidStateError, "The event provided is uninitialized.", .{});
     }
     event._is_trusted = false;
 
@@ -373,6 +425,15 @@ const RemoveEventListenerOptions = union(enum) {
         capture: bool = false,
     };
 };
+/// The Observable API's EventTarget.when, which Chrome 155 has on every event
+/// target. It returns an Observable as Chrome's does; LP's Observable is a
+/// stub whose subscribe and operators do nothing, so no listener is added.
+pub fn when(_: *EventTarget, typ: []const u8, opts: ?js.Value, exec: *js.Execution) !*Observable {
+    _ = typ;
+    _ = opts;
+    return exec._factory.create(Observable{});
+}
+
 pub fn removeEventListener(self: *EventTarget, typ: []const u8, callback_: js.Nullable(EventListenerCallback), opts_: ?RemoveEventListenerOptions, exec: *js.Execution) !void {
     const callback = callback_.value orelse return;
 
@@ -443,7 +504,28 @@ pub fn format(self: *EventTarget, writer: *std.Io.Writer) !void {
         .permission_status => writer.writeAll("<PermissionStatus>"),
         .media_devices => writer.writeAll("<MediaDevices>"),
         .battery_manager => writer.writeAll("<BatteryManager>"),
+        .offscreen_canvas => writer.writeAll("<OffscreenCanvas>"),
+        .network_information => writer.writeAll("<NetworkInformation>"),
+        .speech_synthesis => writer.writeAll("<SpeechSynthesis>"),
+        .speech_synthesis_utterance => writer.writeAll("<SpeechSynthesisUtterance>"),
+        .document_picture_in_picture => writer.writeAll("<DocumentPictureInPicture>"),
+        .media_source => writer.writeAll("<MediaSource>"),
+        .media_stream => writer.writeAll("<MediaStream>"),
+        .media_stream_track => writer.writeAll("<MediaStreamTrack>"),
+        .remote_playback => writer.writeAll("<RemotePlayback>"),
+        .source_buffer_list => writer.writeAll("<SourceBufferList>"),
+        .clipboard => writer.writeAll("<Clipboard>"),
+        .device_posture => writer.writeAll("<DevicePosture>"),
+        .hid => writer.writeAll("<HID>"),
+        .navigator_managed_data => writer.writeAll("<NavigatorManagedData>"),
+        .serial => writer.writeAll("<Serial>"),
+        .usb => writer.writeAll("<USB>"),
+        .virtual_keyboard => writer.writeAll("<VirtualKeyboard>"),
+        .wake_lock_sentinel => writer.writeAll("<WakeLockSentinel>"),
+        .window_controls_overlay => writer.writeAll("<WindowControlsOverlay>"),
+        .xr_system => writer.writeAll("<XRSystem>"),
         .rtc_data_channel => writer.writeAll("<RTCDataChannel>"),
+        .rtc_dtmf_sender => writer.writeAll("<RTCDTMFSender>"),
         .rtc_peer_connection => writer.writeAll("<RTCPeerConnection>"),
         .navigation_history_entry => writer.writeAll("<NavigationHistoryEntry>"),
     };
@@ -478,7 +560,28 @@ pub fn toString(self: *EventTarget) []const u8 {
         .permission_status => return "[object PermissionStatus]",
         .media_devices => return "[object MediaDevices]",
         .battery_manager => return "[object BatteryManager]",
+        .offscreen_canvas => return "[object OffscreenCanvas]",
+        .network_information => return "[object NetworkInformation]",
+        .speech_synthesis => return "[object SpeechSynthesis]",
+        .speech_synthesis_utterance => return "[object SpeechSynthesisUtterance]",
+        .document_picture_in_picture => return "[object DocumentPictureInPicture]",
+        .media_source => return "[object MediaSource]",
+        .media_stream => return "[object MediaStream]",
+        .media_stream_track => return "[object MediaStreamTrack]",
+        .remote_playback => return "[object RemotePlayback]",
+        .source_buffer_list => return "[object SourceBufferList]",
+        .clipboard => return "[object Clipboard]",
+        .device_posture => return "[object DevicePosture]",
+        .hid => return "[object HID]",
+        .navigator_managed_data => return "[object NavigatorManagedData]",
+        .serial => return "[object Serial]",
+        .usb => return "[object USB]",
+        .virtual_keyboard => return "[object VirtualKeyboard]",
+        .wake_lock_sentinel => return "[object WakeLockSentinel]",
+        .window_controls_overlay => return "[object WindowControlsOverlay]",
+        .xr_system => return "[object XRSystem]",
         .rtc_data_channel => return "[object RTCDataChannel]",
+        .rtc_dtmf_sender => return "[object RTCDTMFSender]",
         .rtc_peer_connection => return "[object RTCPeerConnection]",
         .screen => return "[object Screen]",
         .screen_orientation => return "[object ScreenOrientation]",
@@ -510,9 +613,10 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(EventTarget.init, .{});
-    pub const dispatchEvent = bridge.function(EventTarget.dispatchEvent, .{});
     pub const addEventListener = bridge.function(EventTarget.addEventListener, .{});
+    pub const dispatchEvent = bridge.function(EventTarget.dispatchEvent, .{});
     pub const removeEventListener = bridge.function(EventTarget.removeEventListener, .{});
+    pub const when = bridge.function(EventTarget.when, .{});
 };
 
 const testing = @import("../../testing.zig");

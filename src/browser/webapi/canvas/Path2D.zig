@@ -17,9 +17,15 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const js = @import("../../js/js.zig");
+const geom = @import("geom.zig");
+const context2d = @import("context2d.zig");
+const DOMMatrixReadOnly = @import("../DOMMatrixReadOnly.zig");
+
+const Path = @import("Path.zig");
 
 const Execution = js.Execution;
 
+/// https://html.spec.whatwg.org/multipage/canvas.html#path2d-objects
 const Path2D = @This();
 
 const Source = union(enum) {
@@ -27,24 +33,70 @@ const Source = union(enum) {
     svg: []const u8,
 };
 
-// Padding to avoid zero-size struct, which causes identity_map pointer collisions.
-_pad: bool = false,
+_path: Path = .{},
 
-fn init(_: ?Source, exec: *const Execution) !*Path2D {
-    return exec._factory.create(Path2D{});
+fn init(source: ?Source, exec: *const Execution) !*Path2D {
+    const self = try exec._factory.create(Path2D{});
+    const allocator = exec._factory.storageAllocator();
+    if (source) |s| switch (s) {
+        .path => |other| try self._path.copyFrom(allocator, &other._path),
+        .svg => |data| try self._path.parseSvg(allocator, data),
+    };
+    return self;
 }
 
-fn addPath(_: *Path2D, _: *Path2D, _: ?js.Value) void {}
-fn closePath(_: *Path2D) void {}
-fn moveTo(_: *Path2D, _: f64, _: f64) void {}
-fn lineTo(_: *Path2D, _: f64, _: f64) void {}
-fn quadraticCurveTo(_: *Path2D, _: f64, _: f64, _: f64, _: f64) void {}
-fn bezierCurveTo(_: *Path2D, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64) void {}
-fn arc(_: *Path2D, _: f64, _: f64, _: f64, _: f64, _: f64, _: ?bool) void {}
-fn arcTo(_: *Path2D, _: f64, _: f64, _: f64, _: f64, _: f64) void {}
-fn ellipse(_: *Path2D, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: f64, _: ?bool) void {}
-fn rect(_: *Path2D, _: f64, _: f64, _: f64, _: f64) void {}
-fn roundRect(_: *Path2D, _: f64, _: f64, _: f64, _: f64, _: ?js.Value) void {}
+pub fn path(self: *const Path2D) *const Path {
+    return &self._path;
+}
+
+fn addPath(self: *Path2D, other: *Path2D, transform: ?DOMMatrixReadOnly.DOMMatrixInit, exec: *const Execution) !void {
+    const parsed = try DOMMatrixReadOnly.fixupDict(transform orelse .{});
+    const m = parsed.m;
+    const t: geom.Transform = .{ .a = m[0], .b = m[1], .c = m[4], .d = m[5], .e = m[12], .f = m[13] };
+    if (!t.isFinite()) return;
+    if (other == self) {
+        var copy: Path = .{};
+        const allocator = exec.local_arena;
+        try copy.copyFrom(allocator, &other._path);
+        return self._path.append(exec._factory.storageAllocator(), &copy, t);
+    }
+    try self._path.append(exec._factory.storageAllocator(), &other._path, t);
+}
+
+fn builder(self: *Path2D, exec: *const Execution) context2d.PathBuilder {
+    return .{ .path = &self._path, .allocator = exec._factory.storageAllocator(), .transform = .{} };
+}
+
+fn closePath(self: *Path2D, exec: *const Execution) !void {
+    return self.builder(exec).closePath();
+}
+fn moveTo(self: *Path2D, x: f64, y: f64, exec: *const Execution) !void {
+    return self.builder(exec).moveTo(x, y);
+}
+fn lineTo(self: *Path2D, x: f64, y: f64, exec: *const Execution) !void {
+    return self.builder(exec).lineTo(x, y);
+}
+fn quadraticCurveTo(self: *Path2D, cpx: f64, cpy: f64, x: f64, y: f64, exec: *const Execution) !void {
+    return self.builder(exec).quadraticCurveTo(cpx, cpy, x, y);
+}
+fn bezierCurveTo(self: *Path2D, cp1x: f64, cp1y: f64, cp2x: f64, cp2y: f64, x: f64, y: f64, exec: *const Execution) !void {
+    return self.builder(exec).bezierCurveTo(cp1x, cp1y, cp2x, cp2y, x, y);
+}
+fn arc(self: *Path2D, x: f64, y: f64, radius: f64, start: f64, end: f64, ccw: ?bool, exec: *const Execution) !void {
+    return self.builder(exec).arc(x, y, radius, start, end, ccw orelse false);
+}
+fn arcTo(self: *Path2D, x1: f64, y1: f64, x2: f64, y2: f64, radius: f64, exec: *const Execution) !void {
+    return self.builder(exec).arcTo(x1, y1, x2, y2, radius);
+}
+fn ellipse(self: *Path2D, x: f64, y: f64, rx: f64, ry: f64, rotation: f64, start: f64, end: f64, ccw: ?bool, exec: *const Execution) !void {
+    return self.builder(exec).ellipse(x, y, rx, ry, rotation, start, end, ccw orelse false);
+}
+fn rect(self: *Path2D, x: f64, y: f64, w: f64, h: f64, exec: *const Execution) !void {
+    return self.builder(exec).rect(x, y, w, h);
+}
+fn roundRect(self: *Path2D, x: f64, y: f64, w: f64, h: f64, radii: ?js.Value, exec: *const Execution) !void {
+    return self.builder(exec).roundRect(x, y, w, h, radii);
+}
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Path2D);
@@ -55,17 +107,18 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(Path2D.init, .{});
+
     pub const addPath = bridge.function(Path2D.addPath, .{});
-    pub const closePath = bridge.function(Path2D.closePath, .{ .noop = true });
-    pub const moveTo = bridge.function(Path2D.moveTo, .{ .noop = true });
-    pub const lineTo = bridge.function(Path2D.lineTo, .{ .noop = true });
-    pub const quadraticCurveTo = bridge.function(Path2D.quadraticCurveTo, .{ .noop = true });
-    pub const bezierCurveTo = bridge.function(Path2D.bezierCurveTo, .{ .noop = true });
-    pub const arc = bridge.function(Path2D.arc, .{ .noop = true });
-    pub const arcTo = bridge.function(Path2D.arcTo, .{ .noop = true });
-    pub const ellipse = bridge.function(Path2D.ellipse, .{ .noop = true });
-    pub const rect = bridge.function(Path2D.rect, .{ .noop = true });
-    pub const roundRect = bridge.function(Path2D.roundRect, .{ .noop = true });
+    pub const roundRect = bridge.function(Path2D.roundRect, .{});
+    pub const arc = bridge.function(Path2D.arc, .{});
+    pub const arcTo = bridge.function(Path2D.arcTo, .{});
+    pub const bezierCurveTo = bridge.function(Path2D.bezierCurveTo, .{});
+    pub const closePath = bridge.function(Path2D.closePath, .{});
+    pub const ellipse = bridge.function(Path2D.ellipse, .{});
+    pub const lineTo = bridge.function(Path2D.lineTo, .{});
+    pub const moveTo = bridge.function(Path2D.moveTo, .{});
+    pub const quadraticCurveTo = bridge.function(Path2D.quadraticCurveTo, .{});
+    pub const rect = bridge.function(Path2D.rect, .{});
 };
 
 const testing = @import("../../../testing.zig");

@@ -309,6 +309,8 @@ pub fn forEach(self: *Headers, cb_: js.Function, js_this_: ?js.Object, exec: *co
 // needlessly doing this but (a) headers tend to be small and (b) not iterated
 // that much..PLUS, we'd have to persist the view, and what memory would own that?
 pub const Iterator = struct {
+    pub const iterator_tag = "Headers Iterator";
+
     index: u32 = 0,
     headers: *Headers,
 
@@ -417,17 +419,18 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(Headers.init, .{});
+
     pub const append = bridge.function(Headers.append, .{});
     pub const delete = bridge.function(Headers.delete, .{});
     pub const get = bridge.function(Headers.get, .{});
     pub const getSetCookie = bridge.function(Headers.getSetCookie, .{});
     pub const has = bridge.function(Headers.has, .{});
     pub const set = bridge.function(Headers.set, .{});
-    pub const keys = bridge.function(Headers.keys, .{});
-    pub const values = bridge.function(Headers.values, .{});
     pub const entries = bridge.function(Headers.entries, .{});
     pub const symbol_iterator = bridge.iterator(Headers.entries, .{});
     pub const forEach = bridge.function(Headers.forEach, .{});
+    pub const keys = bridge.function(Headers.keys, .{});
+    pub const values = bridge.function(Headers.values, .{});
 };
 
 const testing = @import("../../../testing.zig");

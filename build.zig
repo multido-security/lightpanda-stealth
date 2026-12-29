@@ -88,6 +88,7 @@ pub fn build(b: *Build) !void {
     const prebuilt_v8_path = prebuilt_v8_path_option orelse if (enable_tsan or enable_asan) null else findPrebuiltV8(b, target, dev_fast);
     const snapshot_path = b.option([]const u8, "snapshot_path", "Path to v8 snapshot");
     const wpt_extensions = b.option(bool, "wpt_extensions", "Extend WebAPI with WPT driver behavior") orelse false;
+    const api_trace = b.option(bool, "api_trace", "Print each Web API member to stderr the first time a page calls it (diagnostics)") orelse false;
     const shared_v8 = b.option(bool, "shared_v8", "Link V8 as a shared library") orelse (dev_fast or (prebuilt_v8_path != null and std.mem.endsWith(u8, prebuilt_v8_path.?, ".so")));
     const use_llvm = b.option(bool, "use_llvm", "Use the LLVM backend") orelse !dev_fast;
     // Hot-code layout for the Linux release artifacts, see orderfile/README.md.
@@ -105,6 +106,9 @@ pub fn build(b: *Build) !void {
     opts.addOption([]const u8, "version_encoded", version_encoded);
     opts.addOption(?[]const u8, "snapshot_path", snapshot_path);
     opts.addOption(bool, "wpt_extensions", wpt_extensions);
+    opts.addOption(bool, "api_trace", api_trace);
+    // Snapshot.setCodeLike: a shared V8 may not export the C++ API it calls.
+    opts.addOption(bool, "shared_v8", shared_v8);
 
     const lightpanda_module = b.addModule("lightpanda", .{
         .root_source_file = b.path("src/lightpanda.zig"),
@@ -331,10 +335,14 @@ fn findPrebuiltV8(b: *Build, target: Build.ResolvedTarget, dev_fast: bool) ?[]co
 
     const cache_dir = ".lp-cache";
     // The .so must keep the name the exe's DT_NEEDED records; the archive
-    // name encodes V8 version, os and arch.
-    const path = if (dev_fast)
-        b.pathJoin(&.{ cache_dir, "prebuilt-v8", tag, "libc_v8.so" })
-    else blk: {
+    // name encodes V8 version, os and arch. `make relink-v8` puts one that
+    // also exports ObjectTemplate::SetCodeLike in code-like/; it wins.
+    const relinked = b.pathJoin(&.{ cache_dir, "prebuilt-v8", tag, "code-like", "libc_v8.so" });
+    const path = if (dev_fast) blk: {
+        std.Io.Dir.cwd().access(io, rootPath(b, relinked), .{}) catch
+            break :blk b.pathJoin(&.{ cache_dir, "prebuilt-v8", tag, "libc_v8.so" });
+        break :blk relinked;
+    } else blk: {
         const version = actionDefault(action, "v8:") orelse return null;
         break :blk b.pathJoin(&.{ cache_dir, "prebuilt-v8", tag, b.fmt("libc_v8_{s}_{s}_{s}.a", .{
             version,
@@ -380,19 +388,24 @@ fn actionDefault(action: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Applies build_tools/patch_curl_http2.zig to libcurl's lib/http2.c.
-fn patchCurlHttp2(b: *Build, source: Build.LazyPath) Build.LazyPath {
+/// Applies build_tools/patch_http2.zig to libcurl's lib/http2.c or nghttp2's
+/// lib/nghttp2_submit.c.
+fn patchHttp2(b: *Build, library: enum { curl, nghttp2 }, source: Build.LazyPath) Build.LazyPath {
     const tool = b.addExecutable(.{
-        .name = "patch_curl_http2",
+        .name = "patch_http2",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("build_tools/patch_curl_http2.zig"),
+            .root_source_file = b.path("build_tools/patch_http2.zig"),
             .target = b.graph.host,
             .optimize = .safe,
         }),
     });
     const run = b.addRunArtifact(tool);
+    run.addArg(@tagName(library));
     run.addFileArg(source);
-    return run.addOutputFileArg2("http2.c", .{});
+    return run.addOutputFileArg2(switch (library) {
+        .curl => "http2.c",
+        .nghttp2 => "nghttp2_submit.c",
+    }, .{});
 }
 
 /// Renames the hot V8 functions' sections (`.text` -> `.text.hot.<sym>`, see
@@ -755,14 +768,21 @@ fn buildNghttp2(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Opti
 
     lib.installConfigHeader(config);
     lib.installHeadersDirectory(dep.path("lib/includes/nghttp2"), "nghttp2", .{});
+    const flags: []const []const u8 = &.{
+        "-DNGHTTP2_STATICLIB",
+        "-DHAVE_TIME_H",
+        "-DHAVE_ARPA_INET_H",
+        "-DHAVE_NETINET_IN_H",
+    };
+    // Patched so requests carry Chrome's priority.
+    mod.addIncludePath(dep.path("lib"));
+    mod.addCSourceFile(.{
+        .file = patchHttp2(b, .nghttp2, dep.path("lib/nghttp2_submit.c")),
+        .flags = flags,
+    });
     mod.addCSourceFiles(.{
         .root = dep.path("lib"),
-        .flags = &.{
-            "-DNGHTTP2_STATICLIB",
-            "-DHAVE_TIME_H",
-            "-DHAVE_ARPA_INET_H",
-            "-DHAVE_NETINET_IN_H",
-        },
+        .flags = flags,
         .files = &.{
             "sfparse.c",                 "nghttp2_alpn.c",   "nghttp2_buf.c",
             "nghttp2_callbacks.c",       "nghttp2_debug.c",  "nghttp2_extpri.c",
@@ -771,8 +791,8 @@ fn buildNghttp2(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Opti
             "nghttp2_map.c",             "nghttp2_mem.c",    "nghttp2_option.c",
             "nghttp2_outbound_item.c",   "nghttp2_pq.c",     "nghttp2_priority_spec.c",
             "nghttp2_queue.c",           "nghttp2_rcbuf.c",  "nghttp2_session.c",
-            "nghttp2_stream.c",          "nghttp2_submit.c", "nghttp2_version.c",
-            "nghttp2_ratelim.c",         "nghttp2_time.c",
+            "nghttp2_stream.c",  "nghttp2_version.c", // nghttp2_submit.c: patched, above
+            "nghttp2_ratelim.c", "nghttp2_time.c",
         },
     });
 
@@ -1011,7 +1031,7 @@ fn buildCurl(
     mod.addConfigHeader(curl_config);
     // lib/http2.c, patched so the HTTP/2 connection looks like Chrome's.
     mod.addCSourceFile(.{
-        .file = patchCurlHttp2(b, dep.path("lib/http2.c")),
+        .file = patchHttp2(b, .curl, dep.path("lib/http2.c")),
         .flags = &.{
             "-D_GNU_SOURCE",
             "-DHAVE_CONFIG_H",

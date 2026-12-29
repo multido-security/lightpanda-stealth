@@ -163,7 +163,8 @@ pub const Bucket = struct {
         entry.deinit();
     }
 
-    fn indexOf(self: *const Bucket, url: []const u8, ignore_search: bool, start: usize) ?usize {
+    // The next entry at or after start matching url.
+    pub fn indexOf(self: *const Bucket, url: []const u8, ignore_search: bool, start: usize) ?usize {
         if (ignore_search == false) {
             return self.entries.getIndex(URL.stripFragment(url));
         }

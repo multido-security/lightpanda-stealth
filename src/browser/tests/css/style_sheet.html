@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<head>
+  <meta charset="utf-8">
+  <script src="../testing.js"></script>
+  <style title="t1" media="screen and (min-width: 1px), print">p{color:red}</style>
+  <style>b{color:blue}</style>
+</head>
+
+<!-- StyleSheet and MediaList as Chrome 155 has them. Each value is Chrome's. -->
+
+<body>
+<script id=styleSheet>
+{
+  const inline = document.styleSheets[0];
+  const plain = document.styleSheets[1];
+  const constructed = new CSSStyleSheet();
+  const withOptions = new CSSStyleSheet({ media: 'print', disabled: true });
+
+  testing.expectEqual(StyleSheet.prototype, Object.getPrototypeOf(CSSStyleSheet.prototype));
+  testing.expectEqual(StyleSheet, Object.getPrototypeOf(CSSStyleSheet));
+  testing.expectEqual('ownerRule,cssRules,rules,addRule,deleteRule,insertRule,removeRule,replace,replaceSync,constructor', Object.getOwnPropertyNames(CSSStyleSheet.prototype).join(','));
+  testing.expectEqual('type,href,ownerNode,parentStyleSheet,title,media,disabled,constructor', Object.getOwnPropertyNames(StyleSheet.prototype).join(','));
+  for (const s of [inline, plain, constructed, withOptions]) {
+    testing.expectEqual(true, s instanceof StyleSheet);
+    testing.expectEqual('text/css', s.type);
+    testing.expectEqual(null, s.href);
+    testing.expectEqual(null, s.parentStyleSheet);
+    testing.expectEqual(null, s.ownerRule);
+    testing.expectEqual('[object MediaList]', Object.prototype.toString.call(s.media));
+    testing.expectEqual(true, s.media === s.media);
+  }
+  testing.expectEqual('[object HTMLStyleElement]', String(inline.ownerNode));
+  testing.expectEqual(null, constructed.ownerNode);
+  testing.expectEqual('t1', inline.title);
+  testing.expectEqual(null, plain.title);
+  testing.expectEqual(null, constructed.title);
+  testing.expectEqual('screen and (min-width: 1px), print', inline.media.mediaText);
+  testing.expectEqual(2, inline.media.length);
+  testing.expectEqual('', plain.media.mediaText);
+  testing.expectEqual(0, constructed.media.length);
+  testing.expectEqual('print', withOptions.media.mediaText);
+  testing.expectEqual(true, withOptions.disabled);
+  testing.expectEqual(false, constructed.disabled);
+
+  const s = new CSSStyleSheet();
+  s.media = 'print';
+  testing.expectEqual('print', s.media.mediaText);
+  inline.disabled = true;
+  testing.expectEqual(true, inline.disabled);
+  inline.disabled = false;
+
+  testing.expectEqual('length,item,constructor', Object.getOwnPropertyNames(StyleSheetList.prototype).join(','));
+  testing.expectEqual(inline, document.styleSheets.item(0));
+  testing.expectEqual(null, document.styleSheets.item(9));
+  testing.expectEqual('length,item,constructor', Object.getOwnPropertyNames(CSSRuleList.prototype).join(','));
+  testing.expectEqual(inline.cssRules[0], inline.cssRules.item(0));
+  testing.expectEqual(null, inline.cssRules.item(9));
+}
+</script>
+
+<script id=mediaText>
+{
+  const text = (t) => {
+    const m = new CSSStyleSheet({ media: t }).media;
+    return JSON.stringify(m.mediaText) + ' n=' + m.length;
+  };
+  testing.expectEqual('"screen" n=1', text('SCREEN'));
+  testing.expectEqual('"screen, print" n=2', text('screen,print'));
+  testing.expectEqual('"(min-width: 100px)" n=1', text('(MIN-WIDTH :  100PX)'));
+  testing.expectEqual('"screen and (max-width: 2em) and (orientation: landscape)" n=1', text('screen AND (max-width:2em) and (orientation:landscape)'));
+  testing.expectEqual('"" n=0', text(' '));
+  testing.expectEqual('"bogus" n=1', text('bogus'));
+  testing.expectEqual('"not all" n=1', text('screen and'));
+  testing.expectEqual('"(400px < width < 700px)" n=1', text('(400px<width<700px)'));
+  testing.expectEqual('"(aspect-ratio: 16 / 9)" n=1', text('(aspect-ratio: 16/9)'));
+  testing.expectEqual('"screen, not all, print" n=3', text('screen, , print'));
+  testing.expectEqual('"not all" n=1', text('@foo'));
+  testing.expectEqual('"screen and (color)" n=1', text('screen /* c */ and (color)'));
+  testing.expectEqual('"(min-width: 1.5px)" n=1', text('(min-width: 1.50px)'));
+  testing.expectEqual('"(min-width: 100px)" n=1', text('(min-width: 1e2px)'));
+}
+</script>
+
+<script id=mediaListEdits>
+{
+  const m = new CSSStyleSheet().media;
+  testing.expectEqual('length,mediaText,appendMedium,deleteMedium,item,toString,constructor', Object.getOwnPropertyNames(MediaList.prototype).join(','));
+  const steps = [];
+  const step = (f, label) => {
+    try {
+      f();
+      steps.push(label + '=>' + JSON.stringify(m.mediaText));
+    } catch (e) {
+      steps.push(label + ' THROW ' + e.name + ': ' + e.message);
+    }
+  };
+  step(() => m.appendMedium('screen'), 'append screen');
+  step(() => m.appendMedium('screen'), 'append screen again');
+  step(() => m.appendMedium('PRINT'), 'append PRINT');
+  step(() => m.appendMedium('(min-width:1px)'), 'append feature');
+  step(() => m.appendMedium('bogus'), 'append bogus');
+  step(() => m.appendMedium(''), 'append empty');
+  step(() => m.appendMedium('a, b'), 'append list');
+  step(() => m.deleteMedium('print'), 'delete print');
+  step(() => m.deleteMedium('nothere'), 'delete absent');
+  step(() => m.deleteMedium('(MIN-WIDTH: 1px)'), 'delete feature');
+  step(() => { m.mediaText = 'tv, print'; }, 'set text');
+  step(() => { m.mediaText = null; }, 'set null');
+  testing.expectEqual('append screen=>"screen" | append screen again=>"screen" | append PRINT=>"screen, print" | append feature=>"screen, print, (min-width: 1px)" | append bogus=>"screen, print, (min-width: 1px), bogus" | append empty=>"screen, print, (min-width: 1px), bogus" | append list=>"screen, print, (min-width: 1px), bogus" | delete print=>"screen, (min-width: 1px), bogus" | delete absent THROW NotFoundError: Failed to execute \'deleteMedium\' on \'MediaList\': Failed to delete \'nothere\'. | delete feature=>"screen, bogus" | set text=>"tv, print" | set null=>""',
+    steps.join(' | '));
+  testing.expectEqual(undefined, m[0]);
+  testing.expectEqual(null, m.item(9));
+  testing.expectEqual('', String(m));
+
+  const two = new CSSStyleSheet({ media: 'tv, print' }).media;
+  testing.expectEqual('tv,print', Array.from(two).join(','));
+  testing.expectEqual('print', two[1]);
+}
+</script>
+
+<script id=ownerElement>
+{
+  const st = document.createElement('style');
+  st.media = 'Screen , PRINT';
+  document.head.appendChild(st);
+  testing.expectEqual('screen, print', st.sheet.media.mediaText);
+  st.sheet.media.mediaText = 'tv';
+  testing.expectEqual('Screen , PRINT', st.getAttribute('media'));
+  st.setAttribute('media', 'print');
+  testing.expectEqual('print', st.sheet.media.mediaText);
+  st.title = 'x';
+  testing.expectEqual('x', st.sheet.title);
+
+  const early = document.createElement('style');
+  early.title = 'early';
+  document.head.appendChild(early);
+  testing.expectEqual('early', early.sheet.title);
+}
+</script>
+</body>

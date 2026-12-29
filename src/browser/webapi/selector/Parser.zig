@@ -32,6 +32,9 @@ const Allocator = std.mem.Allocator;
 const Parser = @This();
 
 input: []const u8,
+// CSS.supports(selector()): no forgiving parse, and an unknown -webkit-
+// pseudo-element isn't supported.
+strict: bool = false,
 
 // need an explicit error set because the function is recursive
 const ParseError = error{
@@ -73,6 +76,15 @@ fn preprocessInput(arena: Allocator, input: []const u8) ![]const u8 {
 }
 
 pub fn parseList(arena: Allocator, input: []const u8) ParseError![]const Selector.Selector {
+    return parseListWith(arena, input, false);
+}
+
+/// The list as CSS.supports(selector()) takes it: strictly.
+pub fn parseSupportsList(arena: Allocator, input: []const u8) ParseError![]const Selector.Selector {
+    return parseListWith(arena, input, true);
+}
+
+fn parseListWith(arena: Allocator, input: []const u8, strict: bool) ParseError![]const Selector.Selector {
     // Preprocess input to normalize line endings
     const preprocessed = try preprocessInput(arena, input);
 
@@ -145,7 +157,7 @@ pub fn parseList(arena: Allocator, input: []const u8) ParseError![]const Selecto
             // An empty segment between commas (",div") is a parse error.
             return error.InvalidSelector;
         }
-        const selector = try parse(arena, selector_input);
+        const selector = try parseWith(arena, selector_input, strict);
         try selectors.append(arena, selector);
 
         if (comma_pos >= trimmed.len) break;
@@ -160,7 +172,11 @@ pub fn parseList(arena: Allocator, input: []const u8) ParseError![]const Selecto
 }
 
 fn parse(arena: Allocator, input: []const u8) ParseError!Selector.Selector {
-    var parser = Parser{ .input = input };
+    return parseWith(arena, input, false);
+}
+
+fn parseWith(arena: Allocator, input: []const u8, strict: bool) ParseError!Selector.Selector {
+    var parser = Parser{ .input = input, .strict = strict };
     const first = try parser.parseCompound(arena);
 
     var segments: std.ArrayList(Segment) = .empty;
@@ -222,36 +238,69 @@ fn parsePart(self: *Parser, arena: Allocator) !Part {
         '.' => .{ .class = try self.class(arena) },
         '*' => blk: {
             self.input = self.input[1..];
+            // *|E, *|*: any namespace, as an unprefixed name is here
+            if (self.peek() == '|' and !std.mem.startsWith(u8, self.input, "|=")) {
+                self.input = self.input[1..];
+                if (self.peek() == '*') {
+                    self.input = self.input[1..];
+                    break :blk .universal;
+                }
+                break :blk try self.typeSelector(arena);
+            }
             break :blk .universal;
+        },
+        // |E, |*: no namespace, which no element in an HTML document is in
+        '|' => blk: {
+            self.input = self.input[1..];
+            if (self.peek() == '*') {
+                self.input = self.input[1..];
+            } else {
+                _ = try self.typeSelector(arena);
+            }
+            break :blk .{ .pseudo_class = .never };
+        },
+        // The nesting selector, outside a style rule: :scope.
+        '&' => blk: {
+            self.input = self.input[1..];
+            break :blk .{ .pseudo_class = .scope };
         },
         '[' => .{ .attribute = try self.attribute(arena) },
         ':' => if (self.isPseudoElementStart()) blk: {
             try self.pseudoElement();
             break :blk .pseudo_element;
         } else .{ .pseudo_class = try self.pseudoClass(arena) },
-        'a'...'z', 'A'...'Z', '_', '\\', 0x80...0xFF => blk: {
-            // Use parseIdentifier for full escape support
-            const tag_name = try self.parseIdentifier(arena, error.InvalidTagSelector);
-            if (tag_name.len > 256) {
-                return error.InvalidTagSelector;
-            }
-            var buf: [256]u8 = undefined;
-            // Try to match as a known tag enum for optimization
-            const lower = std.ascii.lowerString(&buf, tag_name);
-            if (Node.Element.Tag.parseForMatch(lower)) |known_tag| {
-                break :blk .{ .tag = known_tag };
-            }
-            // Store lowercased for fast comparison
-            const lower_tag = try arena.dupe(u8, lower);
-            break :blk .{ .tag_name = lower_tag };
-        },
+        'a'...'z', 'A'...'Z', '_', '\\', 0x80...0xFF => try self.typeSelector(arena),
         else => error.InvalidSelector,
     };
 }
 
+fn typeSelector(self: *Parser, arena: Allocator) !Part {
+    switch (self.peek()) {
+        'a'...'z', 'A'...'Z', '_', '\\', 0x80...0xFF => {},
+        else => return error.InvalidTagSelector,
+    }
+    // Use parseIdentifier for full escape support
+    const tag_name = try self.parseIdentifier(arena, error.InvalidTagSelector);
+    // ns|E needs a declared namespace, and querySelector has none.
+    if (self.peek() == '|' and !std.mem.startsWith(u8, self.input, "|=")) {
+        return error.InvalidSelector;
+    }
+    if (tag_name.len > 256) {
+        return error.InvalidTagSelector;
+    }
+    var buf: [256]u8 = undefined;
+    // Try to match as a known tag enum for optimization
+    const lower = std.ascii.lowerString(&buf, tag_name);
+    if (Node.Element.Tag.parseForMatch(lower)) |known_tag| {
+        return .{ .tag = known_tag };
+    }
+    // Store lowercased for fast comparison
+    return .{ .tag_name = try arena.dupe(u8, lower) };
+}
+
 fn isStartOfPart(c: u8) bool {
     return switch (c) {
-        '#', '.', '*', '[', ':', 'a'...'z', 'A'...'Z', '_' => true,
+        '#', '.', '*', '[', ':', '&', 'a'...'z', 'A'...'Z', '_' => true,
         else => false,
     };
 }
@@ -313,10 +362,10 @@ const pseudo_elements = [_][]const u8{
     "selection",     "spelling-error",      "target-text",     "view-transition",
 };
 const functional_pseudo_elements = [_][]const u8{
-    "cue",                            "highlight",                  "part",
-    "picker",                         "slotted",                    "view-transition-group",
-    "view-transition-group-children", "view-transition-image-pair", "view-transition-new",
-    "view-transition-old",
+    "cue",                   "highlight",                      "part",
+    "picker",                "scroll-button",                  "slotted",
+    "view-transition-group", "view-transition-group-children", "view-transition-image-pair",
+    "view-transition-new",   "view-transition-old",
 };
 // Any other -webkit- name is an unknown, valid pseudo-element.
 const webkit_pseudo_classes = [_][]const u8{
@@ -505,8 +554,36 @@ fn onePseudoElement(self: *Parser) !PseudoElement {
     if (!inList(name, &pseudo_elements) and !isUnknownWebkit(name)) {
         return error.InvalidSelector;
     }
+    // An unknown -webkit- pseudo-element parses, but isn't supported.
+    if (self.strict and isUnknownWebkit(name) and !inList(name[8..], &known_webkit_pseudo_elements)) {
+        return error.InvalidSelector;
+    }
     return .{ .name = name, .functional = false };
 }
+
+// The -webkit- pseudo-elements Chrome 155 supports (without the prefix).
+const known_webkit_pseudo_elements = [_][]const u8{
+    "calendar-picker-indicator",           "clear-button",                                 "color-swatch",
+    "color-swatch-wrapper",                "date-and-time-value",                          "datetime-edit",
+    "datetime-edit-ampm-field",            "datetime-edit-day-field",                      "datetime-edit-fields-wrapper",
+    "datetime-edit-hour-field",            "datetime-edit-millisecond-field",              "datetime-edit-minute-field",
+    "datetime-edit-month-field",           "datetime-edit-second-field",                   "datetime-edit-text",
+    "datetime-edit-week-field",            "datetime-edit-year-field",                     "file-upload-button",
+    "inner-spin-button",                   "input-placeholder",                            "media-controls",
+    "media-controls-current-time-display", "media-controls-enclosure",                     "media-controls-fullscreen-button",
+    "media-controls-mute-button",          "media-controls-overlay-enclosure",             "media-controls-overlay-play-button",
+    "media-controls-panel",                "media-controls-play-button",                   "media-controls-time-remaining-display",
+    "media-controls-timeline",             "media-controls-toggle-closed-captions-button", "media-controls-volume-slider",
+    "media-slider-container",              "media-slider-thumb",                           "media-text-track-container",
+    "media-text-track-display",            "media-text-track-region",                      "media-text-track-region-container",
+    "meter-bar",                           "meter-even-less-good-value",                   "meter-inner-element",
+    "meter-optimum-value",                 "meter-suboptimum-value",                       "progress-bar",
+    "progress-inner-element",              "progress-value",                               "resizer",
+    "scrollbar",                           "scrollbar-button",                             "scrollbar-corner",
+    "scrollbar-thumb",                     "scrollbar-track",                              "scrollbar-track-piece",
+    "search-cancel-button",                "slider-container",                             "slider-runnable-track",
+    "slider-thumb",                        "textfield-decoration-container",
+};
 
 fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
     if (comptime lp.IS_DEBUG) {
@@ -577,7 +654,7 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 if (self.peek() == 0) return error.InvalidPseudoClass;
 
                 // Parse a full selector (with potential combinators and compounds)
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
+                const selector = try parseWith(arena, self.consumeUntilCommaOrParen(), self.strict);
                 if (selector.hasPseudoElement()) return error.InvalidPseudoClass;
                 try selectors.append(arena, selector);
 
@@ -605,9 +682,11 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 if (self.peek() == ')') break;
                 if (self.peek() == 0) return error.InvalidPseudoClass;
 
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
+                const selector = try parseWith(arena, self.consumeUntilCommaOrParen(), self.strict);
                 // Invalid here, so the forgiving list drops it.
-                if (!selector.hasPseudoElement()) try selectors.append(arena, selector);
+                if (selector.hasPseudoElement()) {
+                    if (self.strict) return error.InvalidPseudoClass;
+                } else try selectors.append(arena, selector);
 
                 _ = self.skipSpaces();
                 if (self.peek() == ',') {
@@ -621,7 +700,9 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
             if (self.peek() != ')') return error.InvalidPseudoClass;
             self.input = self.input[1..];
 
-            // Empty :is() is valid per spec - matches nothing
+            // Empty :is() is valid per spec - matches nothing; it isn't a
+            // supported selector.
+            if (self.strict and selectors.items.len == 0) return error.InvalidPseudoClass;
             return .{ .is = selectors.items };
         }
 
@@ -633,8 +714,10 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 if (self.peek() == ')') break;
                 if (self.peek() == 0) return error.InvalidPseudoClass;
 
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
-                if (!selector.hasPseudoElement()) try selectors.append(arena, selector);
+                const selector = try parseWith(arena, self.consumeUntilCommaOrParen(), self.strict);
+                if (selector.hasPseudoElement()) {
+                    if (self.strict) return error.InvalidPseudoClass;
+                } else try selectors.append(arena, selector);
 
                 _ = self.skipSpaces();
                 if (self.peek() == ',') {
@@ -649,6 +732,7 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
             self.input = self.input[1..];
 
             // Empty :where() is valid per spec - matches nothing
+            if (self.strict and selectors.items.len == 0) return error.InvalidPseudoClass;
             return .{ .where = selectors.items };
         }
 
@@ -667,8 +751,9 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
                 // https://drafts.csswg.org/selectors-4/#relational
                 const combinator = self.parseCombinator();
 
-                const selector = try parse(arena, self.consumeUntilCommaOrParen());
-                if (selector.hasPseudoElement()) return error.InvalidPseudoClass;
+                const selector = try parseWith(arena, self.consumeUntilCommaOrParen(), self.strict);
+                // :has() doesn't nest, even inside :is() or :not()
+                if (selector.hasPseudoElement() or selector.hasHas()) return error.InvalidPseudoClass;
                 try selectors.append(arena, try absolutize(arena, selector, combinator));
 
                 _ = self.skipSpaces();
@@ -688,19 +773,64 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
         }
 
         if (std.mem.eql(u8, name, "lang")) {
-            _ = self.skipSpaces();
-            const lang_start = self.input;
-            var lang_i: usize = 0;
-            while (lang_i < lang_start.len and lang_start[lang_i] != ')') : (lang_i += 1) {}
-            if (lang_i == 0 or self.peek() == 0) return error.InvalidPseudoClass;
+            // One identifier, as Blink takes it: not a string, not a list.
+            return .{ .lang = try self.identArgument(arena) };
+        }
 
-            const lang = try arena.dupe(u8, std.mem.trim(u8, lang_start[0..lang_i], &std.ascii.whitespace));
-            self.input = lang_start[lang_i..];
+        if (std.ascii.eqlIgnoreCase(name, "dir")) {
+            const value = try self.identArgument(arena);
+            const dir: Selector.Direction = if (std.ascii.eqlIgnoreCase(value, "ltr")) .ltr else if (std.ascii.eqlIgnoreCase(value, "rtl")) .rtl else .other;
+            return .{ .dir = dir };
+        }
 
+        if (std.ascii.eqlIgnoreCase(name, "state")) {
+            return .{ .state = try self.identArgument(arena) };
+        }
+
+        if (std.ascii.eqlIgnoreCase(name, "active-view-transition-type")) {
+            // a list of identifiers; there is never an active transition
+            while (true) {
+                _ = self.skipSpaces();
+                const ident = pseudoName(self.input);
+                if (ident.len == 0) return error.InvalidPseudoClass;
+                self.input = self.input[ident.len..];
+                _ = self.skipSpaces();
+                if (self.peek() != ',') break;
+                self.input = self.input[1..];
+            }
             if (self.peek() != ')') return error.InvalidPseudoClass;
             self.input = self.input[1..];
+            return .never;
+        }
 
-            return .{ .lang = lang };
+        if (std.ascii.eqlIgnoreCase(name, "host") or std.ascii.eqlIgnoreCase(name, "host-context")) {
+            // A compound selector about the shadow host, which a query never
+            // matches: the host is outside the tree it searches.
+            _ = self.skipSpaces();
+            const selector = try parseWith(arena, std.mem.trim(u8, self.consumeUntilCommaOrParen(), &std.ascii.whitespace), self.strict);
+            if (selector.segments.len != 0 or selector.hasPseudoElement()) return error.InvalidPseudoClass;
+            if (self.peek() != ')') return error.InvalidPseudoClass;
+            self.input = self.input[1..];
+            return .never;
+        }
+
+        if (std.ascii.eqlIgnoreCase(name, "-webkit-any")) {
+            // :is() of compound selectors
+            var selectors: std.ArrayList(Selector.Selector) = .empty;
+            _ = self.skipSpaces();
+            while (true) {
+                if (self.peek() == ')' or self.peek() == 0) return error.InvalidPseudoClass;
+                const selector = try parseWith(arena, std.mem.trim(u8, self.consumeUntilCommaOrParen(), &std.ascii.whitespace), self.strict);
+                if (selector.segments.len != 0 or selector.hasPseudoElement()) return error.InvalidPseudoClass;
+                try selectors.append(arena, selector);
+                _ = self.skipSpaces();
+                if (self.peek() != ',') break;
+                self.input = self.input[1..];
+                _ = self.skipSpaces();
+            }
+            if (self.peek() != ')') return error.InvalidPseudoClass;
+            self.input = self.input[1..];
+            return .{ .is = selectors.items };
         }
 
         return error.UnknownPseudoClass;
@@ -777,8 +907,37 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
         },
         else => {},
     }
+    if (std.ascii.eqlIgnoreCase(name, "open")) return .open;
+    if (std.ascii.eqlIgnoreCase(name, "-webkit-any-link")) return .any_link;
+    if (inList(name, &never_pseudo_classes)) return .never;
 
     return error.UnknownPseudoClass;
+}
+
+// Pseudo-classes Chrome knows for states Lightpanda never enters:
+// autofill, fullscreen, user interaction with a form control, a view
+// transition, media and WebVTT timing, interest invokers, scroll markers,
+// the scrollbar's own. And :host, which a query never matches.
+const never_pseudo_classes = [_][]const u8{
+    "active-view-transition",  "autofill",            "-webkit-autofill",
+    "current",                 "future",              "past",
+    "fullscreen",              "-webkit-full-screen", "-webkit-full-screen-ancestor",
+    "-webkit-full-page-media", "granted",             "interest-source",
+    "interest-target",         "picture-in-picture",  "target-current",
+    "target-before",           "target-after",        "user-invalid",
+    "user-valid",              "xr-overlay",          "-webkit-drag",
+    "window-inactive",         "horizontal",          "corner-present",
+    "unbounded",               "host",
+};
+
+// A functional pseudo-class's single identifier argument, and its ')'.
+fn identArgument(self: *Parser, arena: Allocator) ![]const u8 {
+    _ = self.skipSpaces();
+    const ident = try self.parseIdentifier(arena, error.InvalidPseudoClass);
+    _ = self.skipSpaces();
+    if (self.peek() != ')') return error.InvalidPseudoClass;
+    self.input = self.input[1..];
+    return ident;
 }
 
 // Parses the optional "of S" part of :nth-child() and :nth-last-child()
@@ -804,7 +963,7 @@ fn parseNthOf(self: *Parser, arena: Allocator) !?[]const Selector.Selector {
     while (true) {
         if (self.peek() == ')' or self.peek() == 0) return error.InvalidPseudoClass;
 
-        const selector = try parse(arena, self.consumeUntilCommaOrParen());
+        const selector = try parseWith(arena, self.consumeUntilCommaOrParen(), self.strict);
         if (selector.hasPseudoElement()) return error.InvalidPseudoClass;
         try selectors.append(arena, selector);
 
@@ -1150,14 +1309,10 @@ fn attribute(self: *Parser, arena: Allocator) !Selector.Attribute {
 
     // Parse optional case-sensitivity flag
     var value_case: Selector.AttributeValueCase = if (case_insensitive_html_attributes.has(name.str())) .html_legacy else .sensitive;
+    // Blink has the i flag only: [a=b s] doesn't parse.
     if (std.ascii.toLower(self.peek()) == 'i') {
         self.input = self.input[1..];
         value_case = .insensitive;
-        _ = self.skipSpaces();
-    } else if (std.ascii.toLower(self.peek()) == 's') {
-        // 's' flag means case-sensitive (explicit)
-        self.input = self.input[1..];
-        value_case = .sensitive;
         _ = self.skipSpaces();
     }
 

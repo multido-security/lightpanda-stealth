@@ -58,13 +58,32 @@ pub fn availHeight(self: *const Viewport) u32 {
     return self.screen().availHeight();
 }
 
+/// window.outerWidth: the viewport plus the sides of Chrome's frame. Under
+/// screen emulation Chrome reports the emulated size, frame included.
+pub fn outerWidth(self: *const Viewport) u32 {
+    if (self.isScreenEmulated()) {
+        return self.width;
+    }
+    return self.width + Fingerprint.window_frame_width;
+}
+
 /// window.outerHeight: the viewport plus Chrome's tab strip and toolbar.
-/// Under screen emulation Chrome reports the emulated size, frame included.
 pub fn outerHeight(self: *const Viewport) u32 {
     if (self.isScreenEmulated()) {
         return self.height;
     }
     return self.height + Fingerprint.window_chrome_height;
+}
+
+/// How far a top-level viewport point is from its screen point, for mouse
+/// events' screenX/screenY: the window's screen position (0, 0, as Chrome on
+/// Wayland reports it) plus the frame around the viewport. An emulated
+/// screen has no frame.
+pub fn screenInset(self: *const Viewport) struct { x: f64, y: f64 } {
+    if (self.isScreenEmulated()) {
+        return .{ .x = 0, .y = 0 };
+    }
+    return .{ .x = Fingerprint.viewport_inset_left, .y = Fingerprint.viewport_inset_top };
 }
 
 fn isScreenEmulated(self: *const Viewport) bool {

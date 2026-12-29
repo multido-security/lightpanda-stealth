@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<script src="../../testing.js"></script>
+<body></body>
+
+<!--
+  Run with load_resources = .{ .image = true } (see Link.zig's test decl).
+  Each case uses its own query string, so its own request. The expected
+  values are what Chrome gives for the same page.
+-->
+
+<script id="preload_then_img_in_flight" type=module>
+  // An <img> created while the preload is in flight waits for its response:
+  // one request, timed as the link's.
+  const state = await testing.async();
+  const url = "/images/small.png?inflight";
+  const link = document.createElement("link");
+  link.rel = "preload";
+  link.as = "image";
+  link.href = url;
+  const linkEvent = new Promise(r => { link.onload = () => r("load"); link.onerror = () => r("error"); });
+  document.head.appendChild(link);
+
+  const img = new Image();
+  const imgEvent = new Promise(r => { img.onload = () => r("load"); img.onerror = () => r("error"); });
+  img.src = url;
+  const syncComplete = img.complete;
+  const results = [await linkEvent, await imgEvent];
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(false, syncComplete);
+    testing.expectEqual(["load", "load"], results);
+    testing.expectEqual(320, img.naturalWidth);
+    const entries = performance.getEntriesByName(new URL(url, location.href).href);
+    testing.expectEqual(1, entries.length);
+    testing.expectEqual("link", entries[0].initiatorType);
+  });
+</script>
+
+<script id="img_after_preload" type=module>
+  // Once the preload is done, an <img> of its URL is complete at once, with
+  // its size; the load event still waits for a task.
+  const state = await testing.async();
+  const url = "/images/small.png?after";
+  const link = document.createElement("link");
+  link.rel = "preload";
+  link.as = "image";
+  link.href = url;
+  const linkResult = await new Promise(r => { link.onload = () => r("load"); link.onerror = () => r("error"); document.head.appendChild(link); });
+
+  const img = new Image();
+  let fired = false;
+  const imgEvent = new Promise(r => { img.onload = () => { fired = true; r("load"); }; img.onerror = () => r("error"); });
+  img.src = url;
+  const sync = [img.complete, img.naturalWidth, fired];
+  const imgResult = await imgEvent;
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual("load", linkResult);
+    testing.expectEqual([true, 320, false], sync);
+    testing.expectEqual("load", imgResult);
+    testing.expectEqual(1, performance.getEntriesByName(new URL(url, location.href).href).length);
+  });
+</script>
+
+<script id="preload_404" type=module>
+  const state = await testing.async();
+  const link = document.createElement("link");
+  link.rel = "preload";
+  link.as = "image";
+  link.href = "/images/404.png";
+  const result = await new Promise(r => { link.onload = () => r("load"); link.onerror = () => r("error"); document.head.appendChild(link); });
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual("error", result);
+  });
+</script>

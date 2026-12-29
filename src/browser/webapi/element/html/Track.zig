@@ -315,20 +315,18 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Track);
-    pub const src = reflect.url("src");
-    pub const default = reflect.boolean("default");
-    pub const srclang = reflect.string("srclang");
-    pub const label = reflect.string("label");
 
     pub const kind = reflect.enumerated("kind", &.{ "subtitles", "captions", "descriptions", "chapters", "metadata" }, .{ .missing = "subtitles", .invalid = "metadata" });
-
+    pub const src = reflect.url("src");
+    pub const srclang = reflect.string("srclang");
+    pub const label = reflect.string("label");
+    pub const default = reflect.boolean("default");
+    pub const readyState = bridge.accessor(Track.getReadyState, null, .{});
+    pub const track = bridge.accessor(Track.getTrack, null, .{});
     pub const NONE = bridge.property(@as(u16, @backingInt(ReadyState.none)), .{ .template = true });
     pub const LOADING = bridge.property(@as(u16, @backingInt(ReadyState.loading)), .{ .template = true });
     pub const LOADED = bridge.property(@as(u16, @backingInt(ReadyState.loaded)), .{ .template = true });
     pub const ERROR = bridge.property(@as(u16, @backingInt(ReadyState.@"error")), .{ .template = true });
-
-    pub const readyState = bridge.accessor(Track.getReadyState, null, .{});
-    pub const track = bridge.accessor(Track.getTrack, null, .{});
 };
 
 const testing = @import("../../../../testing.zig");

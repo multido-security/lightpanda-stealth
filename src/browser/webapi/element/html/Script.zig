@@ -24,6 +24,7 @@ const Frame = @import("../../../Frame.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const DOMTokenList = @import("../../collections.zig").DOMTokenList;
 const HtmlElement = @import("../Html.zig");
 
 const String = lp.String;
@@ -86,6 +87,26 @@ pub fn supports(value: []const u8) bool {
     return false;
 }
 
+fn getBlocking(self: *Script, frame: *Frame) !*DOMTokenList {
+    return self.asElement().getTokenList(.blocking, frame);
+}
+
+fn setBlocking(self: *Script, value: String, frame: *Frame) !void {
+    try (try self.getBlocking(frame)).setValue(value, frame);
+}
+
+// Chrome gives HTMLScriptElement its own textContent (for Trusted Types); it
+// behaves as Node's.
+fn getTextContent(self: *Script, frame: *Frame) ![]const u8 {
+    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+    try self.asNode().getTextContent(&buf.writer);
+    return buf.written();
+}
+
+fn setTextContent(self: *Script, value: ?[]const u8, frame: *Frame) !void {
+    try self.asNode().setTextContent(value orelse "", frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Script);
 
@@ -95,29 +116,35 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Script);
-    pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
-    pub const integrity = reflect.string("integrity");
-    pub const htmlFor = reflect.string("for");
-    pub const event = reflect.string("event");
 
     pub const src = bridge.accessor(Script.getSrc, Script.setSrc, .{ .ce_reactions = true });
-    pub const @"defer" = reflect.boolean("defer");
-    pub const async = bridge.accessor(Script.getAsync, Script.setAsync, .{ .ce_reactions = true });
     pub const @"type" = reflect.string("type");
-    pub const nonce = reflect.string("nonce");
-    pub const charset = reflect.string("charset");
     pub const noModule = reflect.boolean("nomodule");
     pub const supports = bridge.function(Script.supports, .{ .static = true });
-    pub const innerText = bridge.accessor(_innerText, Script.setInnerText, .{ .ce_reactions = true });
-    fn _innerText(self: *Script, frame: *const Frame) ![]const u8 {
-        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-        try self.asNode().getTextContent(&buf.writer);
-        return buf.written();
-    }
+    pub const charset = reflect.string("charset");
+    pub const async = bridge.accessor(Script.getAsync, Script.setAsync, .{ .ce_reactions = true });
+    pub const @"defer" = reflect.boolean("defer");
+    pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
+
     pub const text = bridge.accessor(_text, Script.setInnerText, .{ .ce_reactions = true });
     fn _text(self: *Script, frame: *const Frame) ![]const u8 {
         var buf = std.Io.Writer.Allocating.init(frame.local_arena);
         try self.asNode().getChildTextContent(&buf.writer);
+        return buf.written();
+    }
+
+    pub const referrerPolicy = reflect.referrerPolicy();
+    pub const fetchPriority = reflect.enumerated("fetchpriority", &.{ "high", "low", "auto" }, .{ .missing = "auto" });
+    pub const event = reflect.string("event");
+    pub const htmlFor = reflect.string("for");
+    pub const integrity = reflect.string("integrity");
+    pub const blocking = bridge.accessor(Script.getBlocking, Script.setBlocking, .{ .ce_reactions = true });
+    pub const textContent = bridge.accessor(Script.getTextContent, Script.setTextContent, .{ .ce_reactions = true });
+
+    pub const innerText = bridge.accessor(_innerText, Script.setInnerText, .{ .ce_reactions = true });
+    fn _innerText(self: *Script, frame: *const Frame) ![]const u8 {
+        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+        try self.asNode().getTextContent(&buf.writer);
         return buf.written();
     }
 };

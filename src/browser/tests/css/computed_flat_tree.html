@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<head>
+  <script src="../testing.js"></script>
+</head>
+<body>
+<script id=computed_style_outside_flat_tree>
+{
+  // Chrome 155 computes no style for an element outside the flat tree: every
+  // value is empty, though the style still lists every property.
+  const read = (el) => { const cs = getComputedStyle(el); return [cs.display, cs.color, cs.length > 0]; };
+  const host = (slot, mode) => {
+    const h = document.documentElement.appendChild(document.createElement('div'));
+    const root = h.attachShadow({ mode });
+    root.appendChild(document.createElement('b'));
+    if (slot) root.appendChild(document.createElement('slot'));
+    return h;
+  };
+
+  // a host's unslotted child, its descendants, and a shadow tree inside it
+  const h1 = host(false, 'closed');
+  const unslotted = h1.appendChild(document.createElement('span'));
+  unslotted.style.color = 'Highlight';
+  testing.expectEqual(['', '', true], read(unslotted));
+  testing.expectEqual(['', '', true], read(unslotted.appendChild(document.createElement('i'))));
+  const inner = h1.appendChild(document.createElement('div'));
+  const innerSpan = inner.attachShadow({ mode: 'closed' }).appendChild(document.createElement('span'));
+  innerSpan.style.color = 'Highlight';
+  testing.expectEqual(['', '', true], read(innerSpan));
+
+  // the host itself, and a slotted child, compute
+  testing.expectEqual(['block', 'rgb(0, 0, 0)', true], read(h1));
+  const h2 = host(true, 'open');
+  const slotted = h2.appendChild(document.createElement('span'));
+  slotted.style.color = 'Highlight';
+  testing.expectEqual(['inline', 'rgba(0, 65, 198, 0.8)', true], read(slotted));
+
+  // a child no slot takes: a named slot for another name, or none named
+  const h3 = document.documentElement.appendChild(document.createElement('div'));
+  h3.attachShadow({ mode: 'open' }).appendChild(document.createElement('slot')).name = 'a';
+  testing.expectEqual(['', '', true], read(h3.appendChild(document.createElement('span'))));
+  const named = host(false, 'open').appendChild(document.createElement('span'));
+  named.slot = 'nope';
+  testing.expectEqual(['', '', true], read(named));
+
+  // taken by a slot again, it computes
+  h3.lastChild.slot = 'a';
+  testing.expectEqual(['inline', 'rgb(0, 0, 0)', true], read(h3.lastChild));
+}
+</script>
+</body>

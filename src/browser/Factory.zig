@@ -38,6 +38,7 @@ const EventTarget = @import("webapi/EventTarget.zig");
 const AbortSignal = @import("webapi/AbortSignal.zig");
 const MouseEvent = @import("webapi/event/MouseEvent.zig");
 const AbstractRange = @import("webapi/AbstractRange.zig");
+const NodeRange = @import("webapi/NodeRange.zig");
 const DOMRectReadOnly = @import("webapi/DOMRectReadOnly.zig");
 const IDBRequest = @import("webapi/storage/idb/IDBRequest.zig");
 const XMLHttpRequestEventTarget = @import("webapi/net/XMLHttpRequestEventTarget.zig");
@@ -304,7 +305,12 @@ pub fn blob(_: *const Factory, arena: Allocator, child: anytype) !*@TypeOf(child
 }
 
 pub fn abstractRange(_: *const Factory, arena: *lp.Arena, child: anytype, frame: *Frame) !*@TypeOf(child) {
-    const chain = try PrototypeChain(&.{ AbstractRange, @TypeOf(child) }).allocate(arena.allocator());
+    // Range and StaticRange have a NodeRange between them and AbstractRange;
+    // AbstractRange's _type still names the leaf.
+    const Child = @TypeOf(child);
+    const types: []const type = comptime if (Child.Proto == NodeRange) &.{ AbstractRange, NodeRange, Child } else &.{ AbstractRange, Child };
+    const leaf = types.len - 1;
+    const chain = try PrototypeChain(types).allocate(arena.allocator());
 
     const doc = frame.document.asNode();
     const abstract_range = chain.get(0);
@@ -316,17 +322,21 @@ pub fn abstractRange(_: *const Factory, arena: *lp.Arena, child: anytype, frame:
         ._end_container = doc,
         ._start_container = doc,
         ._frame_loader_id = frame._loader_id,
-        ._type = unionInit(AbstractRange.Type, chain.get(1)),
+        ._type = unionInit(AbstractRange.Type, chain.get(leaf)),
     };
-    chain.setLeaf(1, child);
+    if (comptime leaf == 2) {
+        chain.set(1, .{ ._proto = undefined });
+        setProto(chain.get(1), chain.get(0));
+    }
+    chain.setLeaf(leaf, child);
 
-    if (abstract_range._type != .static_range) {
-        // StaticRanges are not live, so they don't get added to the frame's
-        // live_ranges list.
+    if (abstract_range._type == .range) {
+        // Static and opaque ranges don't follow DOM mutations, so they
+        // don't get added to the frame's live_ranges list.
         frame._live_ranges.append(&abstract_range._range_link);
     }
 
-    return chain.get(1);
+    return chain.get(leaf);
 }
 
 pub fn domRect(self: *Factory, rect: DOMRectReadOnly.Data) !*DOMRect {

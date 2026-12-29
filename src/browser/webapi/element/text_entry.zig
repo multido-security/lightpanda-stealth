@@ -275,6 +275,16 @@ pub fn TextEntry(comptime T: type) type {
             return @tagName(self._selection_direction);
         }
 
+        // Setting the direction keeps the range: setSelectionRange with the
+        // current offsets.
+        pub fn setSelectionDirection(self: *T, value: []const u8, frame: *Frame) !void {
+            if (self.selectionAvailable() == false) {
+                return error.InvalidStateError;
+            }
+            const direction = std.meta.stringToEnum(Selection.SelectionDirection, value) orelse .none;
+            return applySelectionRange(self, self._selection_start, self._selection_end, direction, frame);
+        }
+
         // Selection offsets are kept as byte offsets into the UTF-8 value, while
         // the JS API counts UTF-16 code units.
         pub fn selectionOffsetToJs(self: *const T, offset: u32) u32 {

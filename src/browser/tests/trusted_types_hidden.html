@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="testing.js"></script>
+
+<script id=hidden>
+  {
+    // A V8 that can't make TrustedScript code-like (TrustedTypes.exposed()):
+    // eval() couldn't compile one, so trustedTypes stays hidden.
+    testing.expectFalse('trustedTypes' in window);
+    testing.expectEqual(undefined, window.trustedTypes);
+    // The interfaces stay, as in Chrome, and can't be constructed.
+    for (const name of ['TrustedHTML', 'TrustedScript', 'TrustedScriptURL', 'TrustedTypePolicy', 'TrustedTypePolicyFactory']) {
+      testing.expectEqual('function', typeof window[name]);
+      testing.expectError('TypeError', () => new window[name]());
+    }
+  }
+</script>
+
+<script id=evalWrapper>
+  {
+    // Cloudflare's pattern: wrap eval input through a policy only when
+    // trustedTypes exists; otherwise the wrapper returns the string.
+    let wrap = function(s) { return s; };
+    if (window.trustedTypes && window.trustedTypes.createPolicy) {
+      const p = window.trustedTypes.createPolicy('probe', { createScript: (s) => s });
+      wrap = function(s) { return p.createScript(s); };
+    }
+    const fn = (0, eval)(wrap('(function(x) { return x * 2; })'));
+    testing.expectEqual('function', typeof fn);
+    testing.expectEqual(8, fn(4));
+  }
+</script>

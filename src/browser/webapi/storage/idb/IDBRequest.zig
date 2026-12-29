@@ -467,11 +467,11 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const readyState = bridge.accessor(IDBRequest.getReadyState, null, .{});
     pub const result = bridge.accessor(IDBRequest.getResult, null, .{});
+    pub const @"error" = bridge.accessor(IDBRequest.getError, null, .{});
     pub const source = bridge.accessor(IDBRequest.getSource, null, .{});
     pub const transaction = bridge.accessor(IDBRequest.getTransaction, null, .{});
-    pub const @"error" = bridge.accessor(IDBRequest.getError, null, .{});
+    pub const readyState = bridge.accessor(IDBRequest.getReadyState, null, .{});
     pub const onsuccess = EventTarget.handlerAccessor(IDBRequest, "success");
     pub const onerror = EventTarget.handlerAccessor(IDBRequest, "error");
 };

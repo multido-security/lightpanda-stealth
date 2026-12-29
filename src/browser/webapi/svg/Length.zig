@@ -381,6 +381,10 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const unitType = bridge.accessor(Length.getUnitType, null, .{});
+    pub const value = bridge.accessor(Length.getValue, Length.setValue, .{});
+    pub const valueInSpecifiedUnits = bridge.accessor(Length.getValueInSpecifiedUnits, Length.setValueInSpecifiedUnits, .{});
+    pub const valueAsString = bridge.accessor(Length.getValueAsString, Length.setValueAsString, .{});
     pub const SVG_LENGTHTYPE_UNKNOWN = bridge.property(0, .{ .template = true });
     pub const SVG_LENGTHTYPE_NUMBER = bridge.property(1, .{ .template = true });
     pub const SVG_LENGTHTYPE_PERCENTAGE = bridge.property(2, .{ .template = true });
@@ -392,11 +396,6 @@ pub const JsApi = struct {
     pub const SVG_LENGTHTYPE_IN = bridge.property(8, .{ .template = true });
     pub const SVG_LENGTHTYPE_PT = bridge.property(9, .{ .template = true });
     pub const SVG_LENGTHTYPE_PC = bridge.property(10, .{ .template = true });
-
-    pub const unitType = bridge.accessor(Length.getUnitType, null, .{});
-    pub const value = bridge.accessor(Length.getValue, Length.setValue, .{});
-    pub const valueInSpecifiedUnits = bridge.accessor(Length.getValueInSpecifiedUnits, Length.setValueInSpecifiedUnits, .{});
-    pub const valueAsString = bridge.accessor(Length.getValueAsString, Length.setValueAsString, .{});
-    pub const newValueSpecifiedUnits = bridge.function(Length.newValueSpecifiedUnits, .{});
     pub const convertToSpecifiedUnits = bridge.function(Length.convertToSpecifiedUnits, .{});
+    pub const newValueSpecifiedUnits = bridge.function(Length.newValueSpecifiedUnits, .{});
 };

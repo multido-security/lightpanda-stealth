@@ -151,6 +151,34 @@ pub const Build = struct {
     }
 };
 
+// closedBy: what may close the dialog. Without a valid attribute it is
+// "closerequest" for an open modal dialog and "none" otherwise.
+fn getClosedBy(self: *Dialog, frame: *Frame) []const u8 {
+    if (self.asElement().getAttributeSafe(.wrap("closedby"))) |value| {
+        inline for (.{ "any", "closerequest", "none" }) |keyword| {
+            if (std.ascii.eqlIgnoreCase(value, keyword)) return keyword;
+        }
+    }
+    for (frame.document._modal_dialogs.items) |modal| {
+        if (modal == self) return "closerequest";
+    }
+    return "none";
+}
+
+fn setClosedBy(self: *Dialog, value: []const u8, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(.wrap("closedby"), .wrap(value), frame);
+}
+
+// As a close request would: `cancel` first, which a listener may cancel.
+fn requestClose(self: *Dialog, return_value: ?[]const u8, frame: *Frame) !void {
+    if (!self.getOpen()) return;
+    const event = try Event.init("cancel", .{ .bubbles = false, .cancelable = true }, frame.page);
+    if (try frame._event_manager.dispatchCancelable(self.asElement().asEventTarget(), event)) {
+        return;
+    }
+    try self.close(return_value, frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Dialog);
 
@@ -163,10 +191,11 @@ pub const JsApi = struct {
 
     pub const open = reflect.boolean("open");
     pub const returnValue = bridge.accessor(Dialog.getReturnValue, Dialog.setReturnValue, .{});
-
+    pub const closedBy = bridge.accessor(Dialog.getClosedBy, Dialog.setClosedBy, .{ .ce_reactions = true });
+    pub const close = bridge.function(Dialog.close, .{});
+    pub const requestClose = bridge.function(Dialog.requestClose, .{});
     pub const show = bridge.function(Dialog.show, .{});
     pub const showModal = bridge.function(Dialog.showModal, .{});
-    pub const close = bridge.function(Dialog.close, .{});
 };
 
 const testing = @import("../../../../testing.zig");

@@ -126,9 +126,7 @@ pub const JsApi = struct {
         return self.item(@intCast(index));
     }
 
-    pub const keys = bridge.function(DOMStringList.keys, .{});
-    pub const values = bridge.function(DOMStringList.values, .{});
-    pub const entries = bridge.function(DOMStringList.entries, .{});
+    // No keys/values/entries: Chrome's DOMStringList has only @@iterator.
     pub const symbol_iterator = bridge.iterator(DOMStringList.values, .{});
     pub const @"[]" = bridge.indexed(DOMStringList.item, null, .{ .null_as_undefined = true });
 };

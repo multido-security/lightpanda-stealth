@@ -77,6 +77,16 @@ pub fn getNamespaceURI(_: *const Attribute) ?[]const u8 {
     return null;
 }
 
+// Attributes carry no namespace here (see getNamespaceURI), so no prefix.
+fn getPrefix(_: *const Attribute) ?[]const u8 {
+    return null;
+}
+
+// https://dom.spec.whatwg.org/#dom-attr-specified: always true.
+fn getSpecified(_: *const Attribute) bool {
+    return true;
+}
+
 pub fn getOwnerElement(self: *const Attribute) ?*Element {
     return self._element;
 }
@@ -101,11 +111,13 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const name = bridge.accessor(Attribute.getName, null, .{});
-    pub const localName = bridge.accessor(Attribute.getName, null, .{});
-    pub const value = bridge.accessor(Attribute.getValue, Attribute.setValue, .{ .ce_reactions = true });
     pub const namespaceURI = bridge.accessor(Attribute.getNamespaceURI, null, .{});
+    pub const prefix = bridge.accessor(Attribute.getPrefix, null, .{});
+    pub const localName = bridge.accessor(Attribute.getName, null, .{});
+    pub const name = bridge.accessor(Attribute.getName, null, .{});
+    pub const value = bridge.accessor(Attribute.getValue, Attribute.setValue, .{ .ce_reactions = true });
     pub const ownerElement = bridge.accessor(Attribute.getOwnerElement, null, .{});
+    pub const specified = bridge.accessor(Attribute.getSpecified, null, .{});
 };
 
 // This is what an Element references. It isn't exposed to JavaScript. In
@@ -679,6 +691,7 @@ pub const NamedNodeMap = struct {
         };
 
         pub const length = bridge.accessor(NamedNodeMap.length, null, .{});
+
         pub const @"[int]" = bridge.indexed(NamedNodeMap.getAtIndex, struct {
             fn wrap(self: *const NamedNodeMap, frame: *Frame) !js.Array {
                 const len = self.length();
@@ -710,12 +723,8 @@ pub const NamedNodeMap = struct {
         }.wrap, .{ .null_as_undefined = true });
 
         pub const getNamedItem = bridge.function(NamedNodeMap.getByName, .{});
-        pub const getNamedItemNS = bridge.function(NamedNodeMap.getByNameNS, .{});
-        pub const setNamedItem = bridge.function(NamedNodeMap.set, .{ .ce_reactions = true });
-        // Attributes don't carry a namespace, so this is setNamedItem.
-        pub const setNamedItemNS = bridge.function(NamedNodeMap.set, .{ .ce_reactions = true });
-        pub const removeNamedItem = bridge.function(NamedNodeMap.removeByName, .{ .ce_reactions = true });
-        pub const removeNamedItemNS = bridge.function(NamedNodeMap.removeByNameNS, .{ .ce_reactions = true });
+        pub const getNamedItemNS = bridge.function(NamedNodeMap.getByNameNS, .{ .length = 2 });
+
         pub const item = bridge.function(_item, .{});
         fn _item(self: *const NamedNodeMap, index: i32, frame: *Frame) !?*Attribute {
             // the bridge.indexed handles this, so if we want
@@ -727,7 +736,14 @@ pub const NamedNodeMap = struct {
             }
             return self.getAtIndex(@intCast(index), frame);
         }
+
         pub const symbol_iterator = bridge.iterator(NamedNodeMap.iterator, .{});
+        pub const removeNamedItem = bridge.function(NamedNodeMap.removeByName, .{ .ce_reactions = true });
+        pub const removeNamedItemNS = bridge.function(NamedNodeMap.removeByNameNS, .{ .ce_reactions = true, .length = 2 });
+        pub const setNamedItem = bridge.function(NamedNodeMap.set, .{ .ce_reactions = true });
+
+        // Attributes don't carry a namespace, so this is setNamedItem.
+        pub const setNamedItemNS = bridge.function(NamedNodeMap.set, .{ .ce_reactions = true });
     };
 };
 

@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
@@ -135,6 +136,8 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "VTTRegion";
         pub var class_id: bridge.ClassId = undefined;
+        // In the spec, WPT and Firefox, but Chrome doesn't expose it.
+        pub const no_interface_object = !lp.build_config.wpt_extensions;
     };
 
     pub const constructor = bridge.constructor(VTTRegion.init, .{});
@@ -150,5 +153,6 @@ pub const JsApi = struct {
 
 const testing = @import("../../../testing.zig");
 test "WebApi: VTTRegion" {
+    if (comptime !lp.build_config.wpt_extensions) return error.SkipZigTest;
     try testing.htmlRunner("media/vttregion.html", .{});
 }

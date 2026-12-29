@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const idna = @import("../../sys/idna.zig");
 const public_suffix_list = @import("../../data/public_suffix_list.zig");
 
+const Layout = @import("../layout/Layout.zig");
 const EventTarget = @import("EventTarget.zig");
 const URL = @import("../URL.zig");
 const IdMap = @import("../IdMap.zig");
@@ -34,6 +35,13 @@ const Node = @import("Node.zig");
 const Window = @import("Window.zig");
 const Element = @import("Element.zig");
 const Location = @import("Location.zig");
+const ViewTransition = @import("ViewTransition.zig");
+const PermissionsPolicy = @import("PermissionsPolicy.zig");
+const CaretPosition = @import("CaretPosition.zig");
+const FragmentDirective = @import("FragmentDirective.zig");
+const DOMException = @import("DOMException.zig");
+const DocumentTimeline = @import("animation/DocumentTimeline.zig").DocumentTimeline;
+const CustomElementRegistry = @import("CustomElementRegistry.zig");
 const collections = @import("collections.zig");
 const Selector = @import("selector/Selector.zig");
 const DOMTreeWalker = @import("DOMTreeWalker.zig");
@@ -84,6 +92,8 @@ _current_script: ?*Element.Html.Script = null,
 _ids: IdMap = .{},
 _active_element: ?*Element = null,
 _style_sheets: ?*StyleSheetList = null,
+// document.styleSheets: the document tree's part of `_style_sheets`
+_style_sheets_view: ?*StyleSheetList = null,
 _implementation: ?*DOMImplementation = null,
 _fonts: ?*FontFaceSet = null,
 _write_insertion_point: ?*Node = null,
@@ -92,6 +102,15 @@ _close_requested: bool = false,
 // an execCommand is running: a nested one is refused
 _exec_command_running: bool = false,
 _adopted_style_sheets: ?js.Object.Global = null,
+// document.activeViewTransition
+_active_view_transition: ?*ViewTransition = null,
+// document.featurePolicy, document.timeline, document.fragmentDirective: made
+// on first use, then the same object each time
+_permissions_policy: ?*PermissionsPolicy = null,
+_timeline: ?*DocumentTimeline = null,
+_fragment_directive: ?*FragmentDirective = null,
+// document.designMode
+_design_mode: bool = false,
 _selection: Selection = .{ ._rc = .init(1) },
 // extent() cache, keyed on style version and viewport.
 _extent: ?struct {
@@ -361,7 +380,7 @@ const CreateElementOptions = struct {
 };
 
 pub fn createElement(self: *Document, name: []const u8, options_: ?CreateElementOptions, frame: *Frame) !*Element {
-    try validateElementName(name);
+    validateElementName(name) catch |err| return frame.js.fail(err, "The tag name provided ('{s}') is not a valid name.", .{name});
     const ns: Element.Namespace, const normalized_name = blk: {
         if (self._type == .html) {
             const lower = if (Element.Attribute.needsLowerCasing(name))
@@ -408,7 +427,9 @@ fn createElementNode(self: *Document, ns: Element.Namespace, name: []const u8) !
 }
 
 fn createAttribute(self: *const Document, name: String.Global, frame: *Frame) !?*Element.Attribute {
-    try Element.Attribute.validateAttributeName(name.str);
+    Element.Attribute.validateAttributeName(name.str) catch |err| {
+        return frame.js.fail(err, "The localName provided ('{s}') contains an invalid character.", .{name.str.str()});
+    };
     return frame._factory.node(self, Element.Attribute{
         ._name = name.str,
         ._value = String.empty,
@@ -471,78 +492,19 @@ pub fn getDocumentElement(self: *Document) ?*Element {
 
 pub const Extent = struct { width: f64, height: f64 };
 
-/// The document's size. Height: enough for every synthetic position (5px per
-/// node), the bottom of every element with an inline height, and body's
-/// stacked children. Width: body's widest child. An inline size on body
-/// stretches both. A document without a frame isn't rendered, so it has no
+/// What the viewport scrolls over: the laid out document, at least
+/// viewport-sized. A document without a frame isn't rendered, so it has no
 /// size.
 pub fn extent(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
-    const version = frame.page.style_version;
-    const viewport = frame.page.getViewport();
-    if (self._extent) |cached| {
-        if (cached.version == version and cached.viewport_width == viewport.width and cached.viewport_height == viewport.height) {
-            return cached.extent;
-        }
-    }
-
-    const style_manager = &frame._style_manager;
-    var size: Extent = .{ .width = 0, .height = 0 };
-
-    // A nested spacer (virtualized lists) must extend the document even when
-    // its auto-height ancestors count as 5px each. Body's own children are
-    // stacked below instead. Only inline heights: virtualizers set theirs
-    // inline, and the cascade per element is too slow on every mutation.
-    // Walks the flat tree, the order Element positions are numbered in.
-    var index: f64 = 0;
-    var tw: TreeWalker.Flat = .init(self.asNode(), .{ .frame = frame });
-    while (tw.next()) |node| : (index += 1) {
-        const el = node.is(Element) orelse continue;
-        const parent = el.asNode().flatTreeParentElement(frame) orelse continue;
-        if (parent.isRootContainer()) {
-            continue;
-        }
-        if (style_manager.inlineSize(el, .height)) |height| {
-            size.height = @max(size.height, index * 5.0 + height);
-        }
-    }
-    size.height = @max(size.height, index * 5.0);
-
-    if (self.is(HTMLDocument)) |html_doc| {
-        if (html_doc.getBody()) |html_body| {
-            const body = html_body.asElement();
-            size.height = @max(size.height, body.contentAxis(frame, .height), style_manager.inlineSize(body, .height) orelse 0);
-            size.width = style_manager.inlineSize(body, .width) orelse 0;
-            var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
-            while (children.next()) |node| {
-                const el = node.is(Element) orelse continue;
-                if (!style_manager.hasDisplayNone(el)) {
-                    size.width = @max(size.width, el.getElementAxis(frame, .width).value);
-                }
-            }
-        }
-    }
-
+    const l = Layout.of(frame) orelse return .{ .width = 0, .height = 0 };
     // Whole pixels, like scroll offsets
-    size = .{ .width = @ceil(size.width), .height = @ceil(size.height) };
-    self._extent = .{
-        .version = version,
-        .viewport_width = viewport.width,
-        .viewport_height = viewport.height,
-        .extent = size,
-    };
-    return size;
+    return .{ .width = @round(l.doc_w), .height = @round(l.doc_h) };
 }
 
-/// What the viewport scrolls over: the document, at least viewport-sized.
+/// What the viewport scrolls over.
 pub fn scrollSize(self: *Document) Extent {
-    const frame = self._frame orelse return .{ .width = 0, .height = 0 };
-    const size = self.extent();
-    const viewport = frame.page.getViewport();
-    return .{
-        .width = @max(size.width, @as(f64, @floatFromInt(viewport.width))),
-        .height = @max(size.height, @as(f64, @floatFromInt(viewport.height))),
-    };
+    return self.extent();
 }
 
 fn getSelection(self: *Document) *Selection {
@@ -550,11 +512,11 @@ fn getSelection(self: *Document) *Selection {
 }
 
 pub fn querySelector(self: *Document, input: String, frame: *Frame) !?*Element {
-    return Selector.querySelector(self.asNode(), input.str(), frame) catch |err| Selector.mapErrorToDOM(err);
+    return Selector.querySelector(self.asNode(), input.str(), frame) catch |err| Selector.mapErrorToDOM(err, input.str(), frame);
 }
 
 pub fn querySelectorAll(self: *Document, input: String, frame: *Frame) !*Selector.List {
-    return Selector.querySelectorAll(self.asNode(), input.str(), frame) catch |err| Selector.mapErrorToDOM(err);
+    return Selector.querySelectorAll(self.asNode(), input.str(), frame) catch |err| Selector.mapErrorToDOM(err, input.str(), frame);
 }
 
 fn getImplementation(self: *Document, frame: *Frame) !*DOMImplementation {
@@ -602,9 +564,9 @@ pub fn createTextNode(self: *Document, data: []const u8) !*Node {
     return Frame.node_factory.createTextNode(self, data);
 }
 
-pub fn createCDATASection(self: *Document, data: []const u8) !*Node {
+pub fn createCDATASection(self: *Document, data: []const u8, frame: *Frame) !*Node {
     return switch (self._type) {
-        .html => error.NotSupported, // cannot create a CDataSection in an HTMLDocument
+        .html => frame.js.fail(error.NotSupported, "This operation is not supported for HTML documents.", .{}),
         .xml, .generic => Frame.node_factory.createCDATASection(self, data),
     };
 }
@@ -621,7 +583,7 @@ fn createRange(self: *Document, frame: *Frame) !*Range {
 fn createEvent(_: *const Document, event_type: []const u8, frame: *Frame) !*@import("Event.zig") {
     const Event = @import("Event.zig");
     if (event_type.len > 100) {
-        return error.NotSupported;
+        return frame.js.fail(error.NotSupported, "The provided event type ('{s}') is invalid.", .{event_type});
     }
     const normalized = try std.ascii.allocLowerString(frame.local_arena, event_type);
 
@@ -710,7 +672,7 @@ fn createEvent(_: *const Document, event_type: []const u8, frame: *Frame) !*@imp
             break :blk (try TouchEvent.init("", null, frame)).asEvent();
         }
 
-        return error.NotSupported;
+        return frame.js.fail(error.NotSupported, "The provided event type ('{s}') is invalid.", .{event_type});
     };
 
     // createEvent returns an uninitialized event: dispatching it before one
@@ -798,7 +760,7 @@ pub fn getActiveElement(self: *Document) ?*Element {
 
     // Default to body if it exists
     if (self.is(HTMLDocument)) |html_doc| {
-        if (html_doc.getBody()) |body| {
+        if (HTMLDocument.getBody(html_doc.asDocument())) |body| {
             return body.asElement();
         }
     }
@@ -824,6 +786,15 @@ pub fn getStyleSheets(self: *Document, frame: *Frame) !*StyleSheetList {
     const sheets = try StyleSheetList.init(frame);
     self._style_sheets = sheets;
     return sheets;
+}
+
+fn getStyleSheetsView(self: *Document, frame: *Frame) !*StyleSheetList {
+    if (self._style_sheets_view) |view| {
+        return view;
+    }
+    const view = try StyleSheetList.initView(self, frame);
+    self._style_sheets_view = view;
+    return view;
 }
 
 fn getFonts(self: *Document, frame: *Frame) !*FontFaceSet {
@@ -954,8 +925,8 @@ fn elementFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) !?*Element {
 /// DocumentOrShadowRoot.elementFromPoint for `scope`, this document or one of
 /// its shadow roots.
 pub fn elementFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: *Frame) !?*Element {
-    const point = viewportPoint(x, y, frame) orelse return null;
-    const hit = (try self.hitTest(point.x, point.y, frame)) orelse return null;
+    const point = viewportPoint(x, y, self._frame orelse frame) orelse return null;
+    const hit = (try self.hitTest(point.x, point.y, frame)) orelse self.blankHit() orelse return null;
     return retarget(hit, scope);
 }
 
@@ -963,12 +934,10 @@ const ViewportPoint = struct { x: f64, y: f64 };
 
 // elementFromPoint/elementsFromPoint find nothing outside the viewport
 fn viewportPoint(x: f64, y: f64, frame: *Frame) ?ViewportPoint {
-    const viewport = frame.page.getViewport();
+    const viewport = Layout.frameViewport(frame);
     const rx = @round(x);
     const ry = @round(y);
-    const inside = rx >= 0 and ry >= 0 and
-        rx < @as(f64, @floatFromInt(viewport.width)) and
-        ry < @as(f64, @floatFromInt(viewport.height));
+    const inside = rx >= 0 and ry >= 0 and rx < viewport[0] and ry < viewport[1];
     if (inside == false) {
         return null;
     }
@@ -989,84 +958,27 @@ fn retarget(element: *Element, scope: *Node) *Element {
     return current;
 }
 
-// The faux layout gives most elements no useful horizontal extent, so
-// viewport-relative hit-testing (WebDriver scroll actions) matches on the
-// vertical axis only.
+// Viewport-relative hit-testing by height only (WebDriver scroll actions).
 pub fn hitTestVertical(self: *Document, y: f64, frame: *Frame) !?*Element {
     return self.hitTestImpl(0, y, true, frame);
 }
 
 fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool, frame: *Frame) !?*Element {
-    // DFS in flat-tree order (shadow content inside its host, slotted nodes
-    // inside their slot, as Element.calculateDocumentPosition lays them out);
-    // topmost = last visited element whose rect contains (x, y).
-    //
-    // Faux-layout shortcut: rect.top is calculateDocumentPosition × 5, which is
-    // monotonically increasing in document order. So we maintain a running
-    // preorder counter instead of calling calculateDocumentPosition per node
-    // (which itself is O(N)). Once the counter's y passes the query y, no
-    // later element can contain the point, and we can return.
-    //
-    // Hidden subtrees still count towards the index so positions agree with
-    // getBoundingClientRect; the hidden verdict just rides down the stack.
-    var topmost: ?*Element = null;
+    _ = frame;
+    const owner = self._frame orelse return null;
+    const l = Layout.of(owner) orelse return null;
+    // Across the middle of the viewport when only the height matters.
+    const x = if (ignore_x) l.icb_w / 2 else viewport_x;
+    return l.hitTest(owner, x, viewport_y);
+}
 
-    const root = self.asNode();
-    const owner = root.ownerFrame(frame) orelse return null;
+/// What a blank point of the viewport hits: the root, unless it can't be hit.
+fn blankHit(self: *Document) ?*Element {
+    const owner = self._frame orelse return null;
+    const root = self.getDocumentElement() orelse return null;
     const style_manager = &owner._style_manager;
-
-    // (x, y) is viewport-relative; the faux layout is in document coordinates.
-    const x = viewport_x + @as(f64, @floatFromInt(owner.window.getScrollX()));
-    const y = viewport_y + @as(f64, @floatFromInt(owner.window.getScrollY()));
-
-    const Entry = struct { node: *Node, hidden: bool };
-    var stack: std.ArrayList(Entry) = .empty;
-    try stack.append(frame.local_arena, .{ .node = root, .hidden = false });
-
-    var preorder_index: f64 = 0;
-
-    while (stack.items.len > 0) {
-        const entry = stack.pop() orelse break;
-        const node = entry.node;
-        var hidden = entry.hidden;
-        const pos = preorder_index * 5.0;
-
-        if (pos > y) {
-            // Monotonic: no later element has top <= y, so none can contain (x, y).
-            return topmost;
-        }
-
-        preorder_index += 1;
-        if (node.is(Element)) |element| {
-            hidden = hidden or style_manager.hasDisplayNone(element);
-            // Unlike display:none, a child can opt back in, so the subtree is
-            // still walked.
-            if (!hidden and style_manager.isHitTestable(element)) {
-                if (y >= pos and y <= pos + element.boxAxis(frame, .height)) {
-                    if (ignore_x) {
-                        topmost = element;
-                    } else {
-                        // only bother calculating the horiziontal position for
-                        // elements contained by the vertical band
-                        const left = element.horizontalPosition(frame);
-                        if (x >= left and x <= left + element.boxAxis(frame, .width)) {
-                            topmost = element;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Push the children, then reverse them so they pop in flat-tree order
-        const first = stack.items.len;
-        var children: TreeWalker.FlatChildren = .init(node, .{ .frame = frame });
-        while (children.next()) |c| {
-            try stack.append(frame.local_arena, .{ .node = c, .hidden = hidden });
-        }
-        std.mem.reverse(Entry, stack.items[first..]);
-    }
-
-    return topmost;
+    if (style_manager.hasDisplayNone(root) or !style_manager.isHitTestable(root)) return null;
+    return root;
 }
 
 fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *Element {
@@ -1077,8 +989,8 @@ fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *E
 /// hit and its flat-tree ancestors that can be hit, each retargeted against
 /// `scope` with repeats dropped, then the root element.
 pub fn elementsFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: *Frame) ![]const *Element {
-    const point = viewportPoint(x, y, frame) orelse return &.{};
-    const hit = (try self.hitTest(point.x, point.y, frame)) orelse return &.{};
+    const point = viewportPoint(x, y, self._frame orelse frame) orelse return &.{};
+    const hit = (try self.hitTest(point.x, point.y, frame)) orelse self.blankHit() orelse return &.{};
     const style_manager = &(self.asNode().ownerFrame(frame) orelse return &.{})._style_manager;
     var result: std.ArrayList(*Element) = .empty;
     var current: ?*Element = hit;
@@ -1434,8 +1346,145 @@ fn getFullscreenElement(_: *const Document) ?*Element {
 }
 
 fn exitFullscreen(_: *Document, frame: *Frame) js.Promise {
-    return frame.js.local.?.rejectPromise(.{ .type_error = "Document not in fullscreen" });
+    return frame.js.local.?.rejectPromise(.{ .type_error = "Failed to execute 'exitFullscreen' on 'Document': Document not active" });
 }
+
+// [LegacyLenientSetter]: assigning does nothing.
+fn ignoreSet(_: *Document, _: js.Value) void {}
+
+// Whether the frame's policy allows fullscreen, as an iframe's must be
+// granted: allow="fullscreen" or allowfullscreen.
+fn getFullscreenEnabled(self: *Document, frame: *Frame) bool {
+    return PermissionsPolicy.frameAllows(self._frame orelse frame, "fullscreen");
+}
+
+// The legacy webkit names: nothing is ever fullscreen either.
+fn webkitExitFullscreen(_: *Document) void {}
+
+fn getFeaturePolicy(self: *Document, frame: *Frame) !*PermissionsPolicy {
+    if (self._permissions_policy) |policy| return policy;
+    const policy = try PermissionsPolicy.init(self._frame orelse frame, frame);
+    self._permissions_policy = policy;
+    return policy;
+}
+
+pub fn getTimeline(self: *Document, frame: *Frame) !*DocumentTimeline {
+    if (self._timeline) |timeline| return timeline;
+    const timeline = try DocumentTimeline.init(0, frame);
+    self._timeline = timeline;
+    return timeline;
+}
+
+fn getFragmentDirective(self: *Document, frame: *Frame) !*FragmentDirective {
+    if (self._fragment_directive) |directive| return directive;
+    const directive = try frame._factory.create(FragmentDirective{});
+    self._fragment_directive = directive;
+    return directive;
+}
+
+fn getDesignMode(self: *const Document) []const u8 {
+    return if (self._design_mode) "on" else "off";
+}
+
+fn setDesignMode(self: *Document, value: []const u8) void {
+    if (std.ascii.eqlIgnoreCase(value, "on")) {
+        self._design_mode = true;
+    } else if (std.ascii.eqlIgnoreCase(value, "off")) {
+        self._design_mode = false;
+    }
+}
+
+// An XML declaration's details: an HTML document has none.
+fn getXmlEncoding(_: *const Document) ?[]const u8 {
+    return null;
+}
+
+fn getXmlVersion(_: *const Document) ?[]const u8 {
+    return null;
+}
+
+fn setXmlVersion(_: *Document, _: ?[]const u8) void {}
+
+fn getXmlStandalone(_: *const Document) bool {
+    return false;
+}
+
+fn setXmlStandalone(_: *Document, _: bool) void {}
+
+// The root <svg> of an SVG document.
+fn getRootElement(self: *Document) ?*Element {
+    const root = self.getDocumentElement() orelse return null;
+    if (root._namespace != .svg or root.getTag() != .svg) return null;
+    return root;
+}
+
+// The registry of the window the document belongs to.
+fn getCustomElementRegistry(self: *Document) ?*CustomElementRegistry {
+    const owner = self._frame orelse return null;
+    return owner.window.getCustomElements();
+}
+
+fn caretPositionFromPoint(self: *Document, x: f64, y: f64, _: ?js.Value, frame: *Frame) !?*CaretPosition {
+    const point = try CaretPosition.find(self, x, y, frame) orelse return null;
+    return try CaretPosition.init(point, frame);
+}
+
+fn caretRangeFromPoint(self: *Document, x: ?f64, y: ?f64, frame: *Frame) !?*Range {
+    const point = try CaretPosition.find(self, x orelse 0, y orelse 0, frame) orelse return null;
+    const range = try Range.initIn(self.asNode(), frame);
+    try range.setStart(point.node, point.offset);
+    range.collapse(true);
+    return range;
+}
+
+// document.clear() does nothing, as the spec now says.
+fn clear(_: *Document) void {}
+
+fn exitPointerLock(_: *Document) void {}
+
+fn exitPictureInPicture(_: *Document, frame: *Frame) js.Promise {
+    const resolver = frame.js.local.?.createPromiseResolver();
+    resolver.reject("Document.exitPictureInPicture", DOMException.init("Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.", "InvalidStateError"));
+    return resolver.promise();
+}
+
+// Animations run nowhere: there are none to list.
+fn getAnimations(_: *Document, frame: *Frame) js.Array {
+    return frame.js.local.?.newArray(0);
+}
+
+// A top-level document has its cookies: access is granted at once.
+fn hasStorageAccess(_: *Document, frame: *Frame) !js.Promise {
+    return frame.js.local.?.resolvePromise(true);
+}
+
+fn hasUnpartitionedCookieAccess(_: *Document, frame: *Frame) !js.Promise {
+    return frame.js.local.?.resolvePromise(true);
+}
+
+fn requestStorageAccess(_: *Document, _: ?js.Value, frame: *Frame) !js.Promise {
+    return frame.js.local.?.resolvePromise(js.Undefined{});
+}
+
+// No issuer has ever handed this browser a Private State Token.
+fn hasPrivateToken(_: *Document, _: []const u8, frame: *Frame) !js.Promise {
+    return frame.js.local.?.resolvePromise(false);
+}
+
+fn hasRedemptionRecord(_: *Document, _: []const u8, frame: *Frame) !js.Promise {
+    return frame.js.local.?.resolvePromise(false);
+}
+
+fn getActiveViewTransition(self: *const Document) ?*ViewTransition {
+    return ViewTransition.activeForDocument(self);
+}
+
+fn startViewTransition(self: *Document, options: ?js.Value, frame: *Frame) !*ViewTransition {
+    return ViewTransition.startForDocument(self, options, frame);
+}
+
+// Nothing announces: there is no screen reader.
+fn ariaNotify(_: *Document, _: []const u8, _: ?js.Value) void {}
 
 // See frame/exec_command.zig. A null value is "" rather than "null".
 fn execCommand(self: *Document, command: []const u8, _: ?bool, value: ?[]const u8) !bool {
@@ -1719,12 +1768,17 @@ const ReadyState = enum {
     complete,
 };
 
+fn captureEvents(_: *Document) void {}
+fn releaseEvents(_: *Document) void {}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Document);
 
     pub const Meta = struct {
         pub const name = "Document";
         pub var class_id: bridge.ClassId = undefined;
+        // the members after it are installed late in Chrome
+        pub const constructor_after = "writeln";
     };
 
     pub const constructor = bridge.constructor(_constructor, .{});
@@ -1742,14 +1796,97 @@ pub const JsApi = struct {
         return Sanitizer.parseHTML(html, options, false, frame);
     }
 
+    pub const implementation = bridge.accessor(Document.getImplementation, null, .{});
+    pub const URL = bridge.accessor(Document.getURL, null, .{});
+    pub const location = bridge.accessor(Document.getLocation, Document.setLocation, .{ .unforgeable = true, .deletable = false });
+    pub const documentURI = bridge.accessor(Document.getURL, null, .{});
+    pub const compatMode = bridge.accessor(Document.getCompatMode, null, .{});
+    pub const characterSet = bridge.accessor(Document.getCharset, null, .{});
+    pub const charset = bridge.accessor(Document.getCharset, null, .{});
+    pub const inputEncoding = bridge.accessor(Document.getCharset, null, .{});
+    pub const contentType = bridge.accessor(Document.getContentType, null, .{});
+    pub const doctype = bridge.accessor(Document.getDocType, null, .{});
+    pub const documentElement = bridge.accessor(Document.getDocumentElement, null, .{});
+    pub const xmlEncoding = bridge.accessor(Document.getXmlEncoding, null, .{});
+    pub const xmlVersion = bridge.accessor(Document.getXmlVersion, Document.setXmlVersion, .{});
+    pub const xmlStandalone = bridge.accessor(Document.getXmlStandalone, Document.setXmlStandalone, .{});
+    pub const domain = bridge.accessor(Document.getDomain, Document.setDomain, .{});
+    pub const referrer = bridge.accessor(Document.getReferrer, null, .{});
+    pub const cookie = bridge.accessor(Document.getCookie, Document.setCookie, .{});
+    pub const lastModified = bridge.accessor(Document.getLastModified, null, .{});
+    pub const readyState = bridge.accessor(Document.getReadyState, null, .{});
+    pub const title = bridge.accessor(HTMLDocument.getTitle, HTMLDocument.setTitle, .{ .ce_reactions = true });
+    pub const dir = bridge.accessor(HTMLDocument.getDir, HTMLDocument.setDir, .{ .ce_reactions = true });
+    pub const body = bridge.accessor(HTMLDocument.getBody, HTMLDocument.setBody, .{ .ce_reactions = true });
+    pub const head = bridge.accessor(HTMLDocument.getHead, null, .{});
+    pub const images = bridge.accessor(HTMLDocument.getImages, null, .{ .cache = .{ .private = "doc_images" } });
+    pub const embeds = bridge.accessor(HTMLDocument.getEmbeds, null, .{ .cache = .{ .private = "doc_embeds" } });
+    pub const plugins = bridge.accessor(HTMLDocument.getEmbeds, null, .{ .cache = .{ .private = "doc_embeds" } });
+    pub const links = bridge.accessor(HTMLDocument.getLinks, null, .{ .cache = .{ .private = "doc_links" } });
+    pub const forms = bridge.accessor(HTMLDocument.getForms, null, .{ .cache = .{ .private = "doc_forms" } });
+    pub const scripts = bridge.accessor(HTMLDocument.getScripts, null, .{ .cache = .{ .private = "doc_scripts" } });
+    pub const currentScript = bridge.accessor(HTMLDocument.getCurrentScript, null, .{});
+
+    pub const defaultView = bridge.accessor(struct {
+        fn defaultView(self: *const Document) ?*@import("Window.zig") {
+            const frame = self._frame orelse return null;
+            if (frame.window._closed) {
+                return null;
+            }
+            return frame.window;
+        }
+    }.defaultView, null, .{});
+
+    pub const designMode = bridge.accessor(Document.getDesignMode, Document.setDesignMode, .{});
+    pub const onreadystatechange = EventTarget.handlerAccessor(Document, "readystatechange");
+    pub const anchors = bridge.accessor(HTMLDocument.getAnchors, null, .{ .cache = .{ .private = "doc_anchors" } });
+    pub const applets = bridge.accessor(HTMLDocument.getApplets, null, .{ .cache = .{ .private = "doc_applets" } });
+    pub const fgColor = HTMLDocument.bodyColor("text");
+    pub const linkColor = HTMLDocument.bodyColor("link");
+    pub const vlinkColor = HTMLDocument.bodyColor("vlink");
+    pub const alinkColor = HTMLDocument.bodyColor("alink");
+    pub const bgColor = HTMLDocument.bodyColor("bgcolor");
+    pub const all = bridge.accessor(HTMLDocument.getAll, null, .{ .cache = .{ .private = "doc_all" } });
+    pub const scrollingElement = bridge.accessor(Document.getDocumentElement, null, .{});
+    pub const onpointerlockchange = EventTarget.handlerAccessor(Document, "pointerlockchange");
+    pub const onpointerlockerror = EventTarget.handlerAccessor(Document, "pointerlockerror");
+    pub const hidden = bridge.fixed(false, .{});
+    pub const visibilityState = bridge.fixed("visible", .{});
+    pub const wasDiscarded = bridge.fixed(false, .{});
+    pub const prerendering = bridge.fixed(false, .{});
+    pub const featurePolicy = bridge.accessor(Document.getFeaturePolicy, null, .{});
+    pub const webkitVisibilityState = bridge.fixed("visible", .{});
+    pub const webkitHidden = bridge.fixed(false, .{});
+    pub const onbeforecopy = EventTarget.handlerAccessor(Document, "beforecopy");
+    pub const onbeforecut = EventTarget.handlerAccessor(Document, "beforecut");
+    pub const onbeforepaste = EventTarget.handlerAccessor(Document, "beforepaste");
+    pub const onfreeze = EventTarget.handlerAccessor(Document, "freeze");
+    pub const onprerenderingchange = EventTarget.handlerAccessor(Document, "prerenderingchange");
+    pub const onresume = EventTarget.handlerAccessor(Document, "resume");
+    pub const onsearch = EventTarget.handlerAccessor(Document, "search");
+    pub const onvisibilitychange = EventTarget.handlerAccessor(Document, "visibilitychange");
+    pub const timeline = bridge.accessor(Document.getTimeline, null, .{});
+
+    // Allowed, though no request ever succeeds without a user gesture.
+    pub const fullscreenEnabled = bridge.accessor(Document.getFullscreenEnabled, Document.ignoreSet, .{});
+
+    pub const fullscreen = bridge.fixed(false, .{ .lenient_setter = true });
+    pub const onfullscreenchange = EventTarget.handlerAccessor(Document, "fullscreenchange");
+    pub const onfullscreenerror = EventTarget.handlerAccessor(Document, "fullscreenerror");
+    pub const webkitIsFullScreen = bridge.fixed(false, .{});
+    pub const webkitCurrentFullScreenElement = bridge.accessor(Document.getFullscreenElement, null, .{});
+    pub const webkitFullscreenEnabled = bridge.accessor(Document.getFullscreenEnabled, null, .{});
+    pub const webkitFullscreenElement = bridge.accessor(Document.getFullscreenElement, null, .{});
+    pub const onwebkitfullscreenchange = EventTarget.handlerAccessor(Document, "webkitfullscreenchange");
+    pub const onwebkitfullscreenerror = EventTarget.handlerAccessor(Document, "webkitfullscreenerror");
+    pub const rootElement = bridge.accessor(Document.getRootElement, null, .{});
+    pub const activeViewTransition = bridge.accessor(Document.getActiveViewTransition, null, .{});
+    pub const pictureInPictureEnabled = bridge.fixed(true, .{});
+
     // GlobalEventHandlers and DocumentAndElementEventHandlers: the same on*
     // set as HTMLElement.
     pub const onabort = EventTarget.handlerAccessor(Document, "abort");
-    pub const onanimationcancel = EventTarget.handlerAccessor(Document, "animationcancel");
-    pub const onanimationend = EventTarget.handlerAccessor(Document, "animationend");
-    pub const onanimationiteration = EventTarget.handlerAccessor(Document, "animationiteration");
-    pub const onanimationstart = EventTarget.handlerAccessor(Document, "animationstart");
-    pub const onauxclick = EventTarget.handlerAccessor(Document, "auxclick");
+
     pub const onbeforeinput = EventTarget.handlerAccessor(Document, "beforeinput");
     pub const onbeforematch = EventTarget.handlerAccessor(Document, "beforematch");
     pub const onbeforetoggle = EventTarget.handlerAccessor(Document, "beforetoggle");
@@ -1765,9 +1902,7 @@ pub const JsApi = struct {
     pub const oncontextlost = EventTarget.handlerAccessor(Document, "contextlost");
     pub const oncontextmenu = EventTarget.handlerAccessor(Document, "contextmenu");
     pub const oncontextrestored = EventTarget.handlerAccessor(Document, "contextrestored");
-    pub const oncopy = EventTarget.handlerAccessor(Document, "copy");
     pub const oncuechange = EventTarget.handlerAccessor(Document, "cuechange");
-    pub const oncut = EventTarget.handlerAccessor(Document, "cut");
     pub const ondblclick = EventTarget.handlerAccessor(Document, "dblclick");
     pub const ondrag = EventTarget.handlerAccessor(Document, "drag");
     pub const ondragend = EventTarget.handlerAccessor(Document, "dragend");
@@ -1782,9 +1917,6 @@ pub const JsApi = struct {
     pub const onerror = EventTarget.handlerAccessor(Document, "error");
     pub const onfocus = EventTarget.handlerAccessor(Document, "focus");
     pub const onformdata = EventTarget.handlerAccessor(Document, "formdata");
-    pub const onfullscreenchange = EventTarget.handlerAccessor(Document, "fullscreenchange");
-    pub const onfullscreenerror = EventTarget.handlerAccessor(Document, "fullscreenerror");
-    pub const ongotpointercapture = EventTarget.handlerAccessor(Document, "gotpointercapture");
     pub const oninput = EventTarget.handlerAccessor(Document, "input");
     pub const oninvalid = EventTarget.handlerAccessor(Document, "invalid");
     pub const onkeydown = EventTarget.handlerAccessor(Document, "keydown");
@@ -1794,7 +1926,6 @@ pub const JsApi = struct {
     pub const onloadeddata = EventTarget.handlerAccessor(Document, "loadeddata");
     pub const onloadedmetadata = EventTarget.handlerAccessor(Document, "loadedmetadata");
     pub const onloadstart = EventTarget.handlerAccessor(Document, "loadstart");
-    pub const onlostpointercapture = EventTarget.handlerAccessor(Document, "lostpointercapture");
     pub const onmousedown = EventTarget.handlerAccessor(Document, "mousedown");
     pub const onmouseenter = EventTarget.handlerAccessor(Document, "mouseenter");
     pub const onmouseleave = EventTarget.handlerAccessor(Document, "mouseleave");
@@ -1802,19 +1933,10 @@ pub const JsApi = struct {
     pub const onmouseout = EventTarget.handlerAccessor(Document, "mouseout");
     pub const onmouseover = EventTarget.handlerAccessor(Document, "mouseover");
     pub const onmouseup = EventTarget.handlerAccessor(Document, "mouseup");
-    pub const onpaste = EventTarget.handlerAccessor(Document, "paste");
+    pub const onmousewheel = EventTarget.handlerAccessor(Document, "mousewheel");
     pub const onpause = EventTarget.handlerAccessor(Document, "pause");
     pub const onplay = EventTarget.handlerAccessor(Document, "play");
     pub const onplaying = EventTarget.handlerAccessor(Document, "playing");
-    pub const onpointercancel = EventTarget.handlerAccessor(Document, "pointercancel");
-    pub const onpointerdown = EventTarget.handlerAccessor(Document, "pointerdown");
-    pub const onpointerenter = EventTarget.handlerAccessor(Document, "pointerenter");
-    pub const onpointerleave = EventTarget.handlerAccessor(Document, "pointerleave");
-    pub const onpointermove = EventTarget.handlerAccessor(Document, "pointermove");
-    pub const onpointerout = EventTarget.handlerAccessor(Document, "pointerout");
-    pub const onpointerover = EventTarget.handlerAccessor(Document, "pointerover");
-    pub const onpointerrawupdate = EventTarget.handlerAccessor(Document, "pointerrawupdate");
-    pub const onpointerup = EventTarget.handlerAccessor(Document, "pointerup");
     pub const onprogress = EventTarget.handlerAccessor(Document, "progress");
     pub const onratechange = EventTarget.handlerAccessor(Document, "ratechange");
     pub const onreset = EventTarget.handlerAccessor(Document, "reset");
@@ -1825,54 +1947,94 @@ pub const JsApi = struct {
     pub const onseeked = EventTarget.handlerAccessor(Document, "seeked");
     pub const onseeking = EventTarget.handlerAccessor(Document, "seeking");
     pub const onselect = EventTarget.handlerAccessor(Document, "select");
-    pub const onselectionchange = EventTarget.handlerAccessor(Document, "selectionchange");
-    pub const onselectstart = EventTarget.handlerAccessor(Document, "selectstart");
     pub const onslotchange = EventTarget.handlerAccessor(Document, "slotchange");
     pub const onstalled = EventTarget.handlerAccessor(Document, "stalled");
     pub const onsubmit = EventTarget.handlerAccessor(Document, "submit");
     pub const onsuspend = EventTarget.handlerAccessor(Document, "suspend");
     pub const ontimeupdate = EventTarget.handlerAccessor(Document, "timeupdate");
     pub const ontoggle = EventTarget.handlerAccessor(Document, "toggle");
-    pub const ontransitioncancel = EventTarget.handlerAccessor(Document, "transitioncancel");
-    pub const ontransitionend = EventTarget.handlerAccessor(Document, "transitionend");
-    pub const ontransitionrun = EventTarget.handlerAccessor(Document, "transitionrun");
-    pub const ontransitionstart = EventTarget.handlerAccessor(Document, "transitionstart");
     pub const onvolumechange = EventTarget.handlerAccessor(Document, "volumechange");
     pub const onwaiting = EventTarget.handlerAccessor(Document, "waiting");
+    pub const onwebkitanimationend = EventTarget.handlerAccessor(Document, "webkitanimationend");
+    pub const onwebkitanimationiteration = EventTarget.handlerAccessor(Document, "webkitanimationiteration");
+    pub const onwebkitanimationstart = EventTarget.handlerAccessor(Document, "webkitanimationstart");
+    pub const onwebkittransitionend = EventTarget.handlerAccessor(Document, "webkittransitionend");
     pub const onwheel = EventTarget.handlerAccessor(Document, "wheel");
-    pub const onreadystatechange = EventTarget.handlerAccessor(Document, "readystatechange");
-    pub const onvisibilitychange = EventTarget.handlerAccessor(Document, "visibilitychange");
-    pub const URL = bridge.accessor(Document.getURL, null, .{});
-    pub const location = bridge.accessor(Document.getLocation, Document.setLocation, .{ .unforgeable = true, .deletable = false });
-    pub const documentURI = bridge.accessor(Document.getURL, null, .{});
-    pub const documentElement = bridge.accessor(Document.getDocumentElement, null, .{});
-    pub const scrollingElement = bridge.accessor(Document.getDocumentElement, null, .{});
-    pub const children = bridge.accessor(Document.getChildren, null, .{});
-    pub const readyState = bridge.accessor(Document.getReadyState, null, .{});
-    pub const implementation = bridge.accessor(Document.getImplementation, null, .{});
+    pub const onauxclick = EventTarget.handlerAccessor(Document, "auxclick");
+    pub const ongotpointercapture = EventTarget.handlerAccessor(Document, "gotpointercapture");
+    pub const onlostpointercapture = EventTarget.handlerAccessor(Document, "lostpointercapture");
+    pub const onpointerdown = EventTarget.handlerAccessor(Document, "pointerdown");
+    pub const onpointermove = EventTarget.handlerAccessor(Document, "pointermove");
+    pub const onpointerup = EventTarget.handlerAccessor(Document, "pointerup");
+    pub const onpointercancel = EventTarget.handlerAccessor(Document, "pointercancel");
+    pub const onpointerover = EventTarget.handlerAccessor(Document, "pointerover");
+    pub const onpointerout = EventTarget.handlerAccessor(Document, "pointerout");
+    pub const onpointerenter = EventTarget.handlerAccessor(Document, "pointerenter");
+    pub const onpointerleave = EventTarget.handlerAccessor(Document, "pointerleave");
+    pub const onselectstart = EventTarget.handlerAccessor(Document, "selectstart");
+    pub const onselectionchange = EventTarget.handlerAccessor(Document, "selectionchange");
+    pub const onanimationcancel = EventTarget.handlerAccessor(Document, "animationcancel");
+    pub const onanimationend = EventTarget.handlerAccessor(Document, "animationend");
+    pub const onanimationiteration = EventTarget.handlerAccessor(Document, "animationiteration");
+    pub const onanimationstart = EventTarget.handlerAccessor(Document, "animationstart");
+    pub const ontransitionrun = EventTarget.handlerAccessor(Document, "transitionrun");
+    pub const ontransitionstart = EventTarget.handlerAccessor(Document, "transitionstart");
+    pub const ontransitionend = EventTarget.handlerAccessor(Document, "transitionend");
+    pub const ontransitioncancel = EventTarget.handlerAccessor(Document, "transitioncancel");
+
+    // Chrome's non-standard GlobalEventHandlers and Document handlers.
+    pub const onbeforexrselect = EventTarget.handlerAccessor(Document, "beforexrselect");
+
+    pub const oncopy = EventTarget.handlerAccessor(Document, "copy");
+    pub const oncut = EventTarget.handlerAccessor(Document, "cut");
+    pub const onpaste = EventTarget.handlerAccessor(Document, "paste");
+    pub const children = bridge.accessor(Document.getChildren, null, .{ .cache = .{ .private = "children" } });
+    pub const firstElementChild = bridge.accessor(Document.getFirstElementChild, null, .{});
+    pub const lastElementChild = bridge.accessor(Document.getLastElementChild, null, .{});
+    pub const childElementCount = bridge.accessor(Document.getChildElementCount, null, .{});
     pub const activeElement = bridge.accessor(Document.getActiveElement, null, .{});
-    pub const styleSheets = bridge.accessor(Document.getStyleSheets, null, .{});
+    pub const styleSheets = bridge.accessor(Document.getStyleSheetsView, null, .{});
+    pub const pointerLockElement = bridge.accessor(Document.getFullscreenElement, null, .{});
+    pub const fullscreenElement = bridge.accessor(Document.getFullscreenElement, Document.ignoreSet, .{});
+    pub const adoptedStyleSheets = bridge.accessor(Document.getAdoptedStyleSheets, Document.setAdoptedStyleSheets, .{});
+    pub const pictureInPictureElement = bridge.accessor(Document.getFullscreenElement, null, .{});
+    pub const customElementRegistry = bridge.accessor(Document.getCustomElementRegistry, null, .{});
     pub const fonts = bridge.accessor(Document.getFonts, null, .{});
-    pub const contentType = bridge.accessor(Document.getContentType, null, .{});
-    pub const domain = bridge.accessor(Document.getDomain, Document.setDomain, .{});
-    pub const cookie = bridge.accessor(Document.getCookie, Document.setCookie, .{});
-    pub const createElement = bridge.function(Document.createElement, .{});
-    pub const createElementNS = bridge.function(Document.createElementNS, .{});
-    pub const createDocumentFragment = bridge.function(Document.createDocumentFragment, .{});
-    pub const createComment = bridge.function(Document.createComment, .{});
-    pub const createTextNode = bridge.function(Document.createTextNode, .{});
+    pub const adoptNode = bridge.function(Document.adoptNode, .{ .ce_reactions = true });
+    pub const append = bridge.function(Document.append, .{ .ce_reactions = true });
+
+    // Legacy no-ops (HTML's obsolete features).
+    pub const captureEvents = bridge.function(Document.captureEvents, .{ .noop = true });
+
+    pub const caretPositionFromPoint = bridge.function(Document.caretPositionFromPoint, .{});
+    pub const caretRangeFromPoint = bridge.function(Document.caretRangeFromPoint, .{});
+    pub const clear = bridge.function(Document.clear, .{});
+    pub const close = bridge.function(Document.close, .{ .ce_reactions = true });
     pub const createAttribute = bridge.function(Document.createAttribute, .{});
     pub const createAttributeNS = bridge.function(Document.createAttributeNS, .{});
     pub const createCDATASection = bridge.function(Document.createCDATASection, .{});
-    pub const createProcessingInstruction = bridge.function(Document.createProcessingInstruction, .{});
-    pub const createRange = bridge.function(Document.createRange, .{});
+    pub const createComment = bridge.function(Document.createComment, .{});
+    pub const createDocumentFragment = bridge.function(Document.createDocumentFragment, .{});
+    pub const createElement = bridge.function(Document.createElement, .{});
+    pub const createElementNS = bridge.function(Document.createElementNS, .{ .length = 2 });
     pub const createEvent = bridge.function(Document.createEvent, .{});
-    pub const createTreeWalker = bridge.function(Document.createTreeWalker, .{});
-    pub const createNodeIterator = bridge.function(Document.createNodeIterator, .{});
-    pub const evaluate = bridge.function(Document.evaluate, .{});
     pub const createExpression = bridge.function(Document.createExpression, .{});
     pub const createNSResolver = bridge.function(Document.createNSResolver, .{});
-    pub const getElementById = bridge.function(_getElementById, .{});
+    pub const createNodeIterator = bridge.function(Document.createNodeIterator, .{});
+    pub const createProcessingInstruction = bridge.function(Document.createProcessingInstruction, .{});
+    pub const createRange = bridge.function(Document.createRange, .{});
+    pub const createTextNode = bridge.function(Document.createTextNode, .{});
+    pub const createTreeWalker = bridge.function(Document.createTreeWalker, .{});
+    pub const elementFromPoint = bridge.function(Document.elementFromPoint, .{});
+    pub const elementsFromPoint = bridge.function(Document.elementsFromPoint, .{});
+    pub const evaluate = bridge.function(Document.evaluate, .{ .length = 2 });
+    pub const execCommand = bridge.function(Document.execCommand, .{});
+    pub const exitFullscreen = bridge.function(Document.exitFullscreen, .{});
+    pub const exitPictureInPicture = bridge.function(Document.exitPictureInPicture, .{});
+    pub const exitPointerLock = bridge.function(Document.exitPointerLock, .{});
+    pub const getAnimations = bridge.function(Document.getAnimations, .{});
+
+    pub const getElementById = bridge.function(_getElementById, .{ .length = 1 });
     fn _getElementById(self: *Document, value_: ?js.Value) !?*Element {
         const value = value_ orelse return null;
         if (value.isNull()) {
@@ -1883,60 +2045,58 @@ pub const JsApi = struct {
         }
         return self.getElementById(try value.toZig([]const u8));
     }
-    pub const querySelector = bridge.function(Document.querySelector, .{});
-    pub const querySelectorAll = bridge.function(Document.querySelectorAll, .{});
-    pub const getElementsByTagName = bridge.function(Document.getElementsByTagName, .{});
-    pub const getElementsByTagNameNS = bridge.function(Document.getElementsByTagNameNS, .{});
+
+    fn _getElementsByClassName(self: *Document, class_name: []const u8, frame: *Frame) !js.Value {
+        return self.asNode().cachedCollection("class", class_name, Document.getElementsByClassName, .{ self, class_name, frame }, frame);
+    }
+
+    fn _getElementsByTagName(self: *Document, tag_name: []const u8, frame: *Frame) !js.Value {
+        return self.asNode().cachedCollection("tag", tag_name, Document.getElementsByTagName, .{ self, tag_name, frame }, frame);
+    }
+
+    fn _getElementsByTagNameNS(self: *Document, namespace: ?[]const u8, local_name: []const u8, frame: *Frame) !js.Value {
+        const name = try Node.collectionNsName(namespace, local_name, frame);
+        return self.asNode().cachedCollection("tagns", name, Document.getElementsByTagNameNS, .{ self, namespace, local_name, frame }, frame);
+    }
+
+    fn _getElementsByName(self: *Document, name: []const u8, frame: *Frame) !js.Value {
+        return self.asNode().cachedCollection("name", name, Document.getElementsByName, .{ self, name, frame }, frame);
+    }
+
+    pub const getElementsByClassName = bridge.function(_getElementsByClassName, .{});
+    pub const getElementsByName = bridge.function(_getElementsByName, .{});
+    pub const getElementsByTagName = bridge.function(_getElementsByTagName, .{});
+    pub const getElementsByTagNameNS = bridge.function(_getElementsByTagNameNS, .{ .length = 2 });
     pub const getSelection = bridge.function(Document.getSelection, .{});
-    pub const getElementsByClassName = bridge.function(Document.getElementsByClassName, .{});
-    pub const getElementsByName = bridge.function(Document.getElementsByName, .{});
-    pub const adoptNode = bridge.function(Document.adoptNode, .{ .ce_reactions = true });
-    pub const importNode = bridge.function(Document.importNode, .{ .ce_reactions = true });
-    pub const append = bridge.function(Document.append, .{ .ce_reactions = true });
-    pub const prepend = bridge.function(Document.prepend, .{ .ce_reactions = true });
-    pub const moveBefore = bridge.function(Document.moveBefore, .{ .ce_reactions = true });
-    pub const replaceChildren = bridge.function(Document.replaceChildren, .{ .ce_reactions = true });
-    pub const elementFromPoint = bridge.function(Document.elementFromPoint, .{});
-    pub const elementsFromPoint = bridge.function(Document.elementsFromPoint, .{});
-    pub const write = bridge.function(Document.write, .{ .ce_reactions = true });
-    pub const writeln = bridge.function(Document.writeln, .{ .ce_reactions = true });
-    pub const open = bridge.function(Document.open, .{ .ce_reactions = true });
-    pub const close = bridge.function(Document.close, .{ .ce_reactions = true });
-    pub const doctype = bridge.accessor(Document.getDocType, null, .{});
-    pub const firstElementChild = bridge.accessor(Document.getFirstElementChild, null, .{});
-    pub const lastElementChild = bridge.accessor(Document.getLastElementChild, null, .{});
-    pub const childElementCount = bridge.accessor(Document.getChildElementCount, null, .{});
-    pub const adoptedStyleSheets = bridge.accessor(Document.getAdoptedStyleSheets, Document.setAdoptedStyleSheets, .{});
-    pub const hidden = bridge.property(false, .{ .template = false, .readonly = true });
-    pub const visibilityState = bridge.property("visible", .{ .template = false, .readonly = true });
-    pub const defaultView = bridge.accessor(struct {
-        fn defaultView(self: *const Document) ?*@import("Window.zig") {
-            const frame = self._frame orelse return null;
-            if (frame.window._closed) {
-                return null;
-            }
-            return frame.window;
-        }
-    }.defaultView, null, .{});
     pub const hasFocus = bridge.function(Document.hasFocus, .{});
-    pub const fullscreenEnabled = bridge.property(false, .{ .template = false, .readonly = true });
-    pub const fullscreen = bridge.property(false, .{ .template = false, .readonly = true });
-    pub const fullscreenElement = bridge.accessor(Document.getFullscreenElement, null, .{});
-    pub const exitFullscreen = bridge.function(Document.exitFullscreen, .{});
-    pub const execCommand = bridge.function(Document.execCommand, .{});
+    pub const hasStorageAccess = bridge.function(Document.hasStorageAccess, .{});
+    pub const hasUnpartitionedCookieAccess = bridge.function(Document.hasUnpartitionedCookieAccess, .{});
+    pub const importNode = bridge.function(Document.importNode, .{ .ce_reactions = true });
+    pub const moveBefore = bridge.function(Document.moveBefore, .{ .ce_reactions = true });
+    pub const open = bridge.function(Document.open, .{ .ce_reactions = true });
+    pub const prepend = bridge.function(Document.prepend, .{ .ce_reactions = true });
     pub const queryCommandEnabled = bridge.function(Document.queryCommandEnabled, .{});
     pub const queryCommandIndeterm = bridge.function(Document.queryCommandState, .{});
     pub const queryCommandState = bridge.function(Document.queryCommandState, .{});
     pub const queryCommandSupported = bridge.function(Document.queryCommandSupported, .{});
     pub const queryCommandValue = bridge.function(Document.queryCommandValue, .{});
-
-    pub const prerendering = bridge.property(false, .{ .template = false });
-    pub const characterSet = bridge.accessor(Document.getCharset, null, .{});
-    pub const charset = bridge.accessor(Document.getCharset, null, .{});
-    pub const inputEncoding = bridge.accessor(Document.getCharset, null, .{});
-    pub const compatMode = bridge.accessor(Document.getCompatMode, null, .{});
-    pub const lastModified = bridge.accessor(Document.getLastModified, null, .{});
-    pub const referrer = bridge.accessor(Document.getReferrer, null, .{});
+    pub const querySelector = bridge.function(Document.querySelector, .{});
+    pub const querySelectorAll = bridge.function(Document.querySelectorAll, .{});
+    pub const releaseEvents = bridge.function(Document.releaseEvents, .{ .noop = true });
+    pub const replaceChildren = bridge.function(Document.replaceChildren, .{ .ce_reactions = true });
+    pub const requestStorageAccess = bridge.function(Document.requestStorageAccess, .{});
+    pub const startViewTransition = bridge.function(Document.startViewTransition, .{});
+    pub const webkitCancelFullScreen = bridge.function(Document.webkitExitFullscreen, .{});
+    pub const webkitExitFullscreen = bridge.function(Document.webkitExitFullscreen, .{});
+    pub const write = bridge.function(Document.write, .{ .ce_reactions = true });
+    pub const writeln = bridge.function(Document.writeln, .{ .ce_reactions = true });
+    pub const fragmentDirective = bridge.accessor(Document.getFragmentDirective, null, .{});
+    pub const onpointerrawupdate = EventTarget.handlerAccessor(Document, "pointerrawupdate");
+    pub const hasPrivateToken = bridge.function(Document.hasPrivateToken, .{});
+    pub const hasRedemptionRecord = bridge.function(Document.hasRedemptionRecord, .{});
+    pub const onscrollsnapchange = EventTarget.handlerAccessor(Document, "scrollsnapchange");
+    pub const onscrollsnapchanging = EventTarget.handlerAccessor(Document, "scrollsnapchanging");
+    pub const ariaNotify = bridge.function(Document.ariaNotify, .{});
 };
 
 const testing = @import("../../testing.zig");

@@ -50,6 +50,10 @@ _alt_key: bool,
 // Per spec a short: 0-4 are the standard buttons, but any value is allowed.
 _button: i16,
 _buttons: u16,
+/// Set by native input on a move or hover event while no button is held:
+/// Blink's raw button is then -1, which `which` shows (0) though `button`
+/// reads 0.
+_no_button: bool = false,
 _client_x: f64,
 _client_y: f64,
 _ctrl_key: bool,
@@ -229,21 +233,42 @@ fn offsetPoint(self: *const MouseEvent, frame: *Frame) struct { x: f64, y: f64 }
     const owner = element.ownerFrame(frame) orelse frame;
     const rect = element.boundingClientRectValues(owner);
     return .{
-        .x = self._client_x - rect.x - element.getClientLeft(),
-        .y = self._client_y - rect.y - element.getClientTop(),
+        .x = self._client_x - rect.x - element.getClientLeft(owner),
+        .y = self._client_y - rect.y - element.getClientTop(owner),
     };
 }
 
+// Where the other coordinates floor, Chrome rounds the offset into the
+// target: 13.5px into it is 14.
 fn getOffsetX(self: *const MouseEvent, frame: *Frame) f64 {
-    return self.compatCoordinate(self.offsetPoint(frame).x);
+    return self.compatOffset(self.offsetPoint(frame).x);
 }
 
 fn getOffsetY(self: *const MouseEvent, frame: *Frame) f64 {
-    return self.compatCoordinate(self.offsetPoint(frame).y);
+    return self.compatOffset(self.offsetPoint(frame).y);
+}
+
+fn compatOffset(self: *const MouseEvent, value: f64) f64 {
+    const whole = self.compatCoordinate(value);
+    return if (whole == value) value else @round(value);
 }
 
 fn getRelatedTarget(self: *const MouseEvent) ?*EventTarget {
     return self._related_target;
+}
+
+fn leaving(self: *const MouseEvent) bool {
+    const typ = self._proto._proto.getType();
+    return std.mem.eql(u8, typ, "mouseout") or std.mem.eql(u8, typ, "mouseleave");
+}
+
+// The IE names: where the pointer is going, and where it came from.
+fn getToElement(self: *const MouseEvent) ?*EventTarget {
+    return if (self.leaving()) self._related_target else self._proto._proto._target;
+}
+
+fn getFromElement(self: *const MouseEvent) ?*EventTarget {
+    return if (self.leaving()) self._proto._proto._target else self._related_target;
 }
 
 fn getScreenX(self: *const MouseEvent) f64 {
@@ -258,13 +283,54 @@ pub fn getShiftKey(self: *const MouseEvent) bool {
     return self._shift_key;
 }
 
-// Deprecated: tracks the same value as offsetX/clientX in the absence of layout.
-fn getLayerX(self: *const MouseEvent) f64 {
-    return self.compatCoordinate(self._client_x);
+const LayerPoint = struct { x: f64, y: f64 };
+
+/// layerX/layerY, as Blink has them: the point relative to the border box of
+/// the nearest box with its own paint layer, the target's or an ancestor's,
+/// else to the page. Whole pixels, floored, whatever the event.
+fn layerPoint(self: *const MouseEvent, frame: *Frame) LayerPoint {
+    const page = self.pagePoint(frame);
+    const fallback: LayerPoint = .{ .x = @floor(page.x), .y = @floor(page.y) };
+    const target = self._proto._proto._target orelse return fallback;
+    const node = target.is(Node) orelse return fallback;
+    var element = node.is(Element) orelse node.parentElement() orelse return fallback;
+    const owner = element.ownerFrame(frame) orelse return fallback;
+    while (element.asNode().parentElement()) |parent| : (element = parent) {
+        if (!hasPaintLayer(element, owner)) continue;
+        const rect = element.boundingClientRectValues(owner);
+        return .{ .x = @floor(self._client_x - rect.x), .y = @floor(self._client_y - rect.y) };
+    }
+    // The root's layer is the page's.
+    return fallback;
 }
 
-fn getLayerY(self: *const MouseEvent) f64 {
-    return self.compatCoordinate(self._client_y);
+/// Whether Blink gives `element`'s box a paint layer of its own: it is
+/// positioned, or its rendering is grouped (transform, opacity, filter,
+/// clip-path, mask, blending, isolation), or it clips overflow.
+fn hasPaintLayer(element: *Element, frame: *Frame) bool {
+    const style = &frame._style_manager;
+    const eql = std.mem.eql;
+    if (!eql(u8, style.computedValue(element, "position"), "static")) return true;
+    inline for (.{ "transform", "filter", "backdrop-filter", "clip-path", "mask-image", "translate", "rotate", "scale" }) |name| {
+        if (!eql(u8, style.computedValue(element, name), "none")) return true;
+    }
+    const opacity = std.fmt.parseFloat(f64, style.computedValue(element, "opacity")) catch 1;
+    if (opacity < 1) return true;
+    if (eql(u8, style.computedValue(element, "isolation"), "isolate")) return true;
+    if (!eql(u8, style.computedValue(element, "mix-blend-mode"), "normal")) return true;
+    inline for (.{ "overflow-x", "overflow-y" }) |name| {
+        const overflow = style.computedValue(element, name);
+        if (!eql(u8, overflow, "visible") and !eql(u8, overflow, "clip")) return true;
+    }
+    return false;
+}
+
+fn getLayerX(self: *const MouseEvent, frame: *Frame) f64 {
+    return self.layerPoint(frame).x;
+}
+
+fn getLayerY(self: *const MouseEvent, frame: *Frame) f64 {
+    return self.layerPoint(frame).y;
 }
 
 fn getModifierState(self: *const MouseEvent, key: []const u8) bool {
@@ -327,27 +393,30 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(MouseEvent.init, .{});
-    pub const altKey = bridge.accessor(getAltKey, null, .{});
-    pub const button = bridge.accessor(getButton, null, .{});
-    pub const buttons = bridge.accessor(getButtons, null, .{});
+
+    pub const screenX = bridge.accessor(getScreenX, null, .{});
+    pub const screenY = bridge.accessor(getScreenY, null, .{});
     pub const clientX = bridge.accessor(getClientX, null, .{});
     pub const clientY = bridge.accessor(getClientY, null, .{});
     pub const ctrlKey = bridge.accessor(getCtrlKey, null, .{});
+    pub const shiftKey = bridge.accessor(getShiftKey, null, .{});
+    pub const altKey = bridge.accessor(getAltKey, null, .{});
     pub const metaKey = bridge.accessor(getMetaKey, null, .{});
-    pub const movementX = bridge.accessor(getMovementX, null, .{});
-    pub const movementY = bridge.accessor(getMovementY, null, .{});
-    pub const offsetX = bridge.accessor(getOffsetX, null, .{});
-    pub const offsetY = bridge.accessor(getOffsetY, null, .{});
+    pub const button = bridge.accessor(getButton, null, .{});
+    pub const buttons = bridge.accessor(getButtons, null, .{});
+    pub const relatedTarget = bridge.accessor(getRelatedTarget, null, .{});
     pub const pageX = bridge.accessor(getPageX, null, .{});
     pub const pageY = bridge.accessor(getPageY, null, .{});
-    pub const relatedTarget = bridge.accessor(getRelatedTarget, null, .{});
-    pub const screenX = bridge.accessor(getScreenX, null, .{});
-    pub const screenY = bridge.accessor(getScreenY, null, .{});
-    pub const shiftKey = bridge.accessor(getShiftKey, null, .{});
-    pub const layerX = bridge.accessor(getLayerX, null, .{});
-    pub const layerY = bridge.accessor(getLayerY, null, .{});
     pub const x = bridge.accessor(getClientX, null, .{});
     pub const y = bridge.accessor(getClientY, null, .{});
+    pub const offsetX = bridge.accessor(getOffsetX, null, .{});
+    pub const offsetY = bridge.accessor(getOffsetY, null, .{});
+    pub const movementX = bridge.accessor(getMovementX, null, .{});
+    pub const movementY = bridge.accessor(getMovementY, null, .{});
+    pub const fromElement = bridge.accessor(getFromElement, null, .{});
+    pub const toElement = bridge.accessor(getToElement, null, .{});
+    pub const layerX = bridge.accessor(getLayerX, null, .{});
+    pub const layerY = bridge.accessor(getLayerY, null, .{});
     pub const getModifierState = bridge.function(MouseEvent.getModifierState, .{});
     pub const initMouseEvent = bridge.function(MouseEvent.initMouseEvent, .{});
 };

@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <script src="../testing.js"></script>
 
-<!-- A WebGL context that renders nothing but has Chrome's whole API. -->
+<!-- WebGL contexts with Chrome's whole API (rendering: canvas/webgl_*.html). -->
 <script id=interfaces>
   for (const name of ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLProgram', 'WebGLShader', 'WebGLTexture', 'WebGLShaderPrecisionFormat']) {
     testing.expectEqual('function', typeof window[name]);
@@ -54,7 +54,11 @@
     testing.expectEqual('WebGL 1.0 (OpenGL ES 2.0 Chromium)', gl.getParameter(gl.VERSION));
     testing.expectEqual(16384, gl.getParameter(gl.MAX_TEXTURE_SIZE));
     testing.expectEqual(true, gl.getParameter(gl.MAX_VIEWPORT_DIMS) instanceof Int32Array);
-    testing.expectEqual('1,1024', gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE).join());
+    // Chrome on Linux: ANGLE over Mesa's Intel driver
+    testing.expectEqual('1,255', gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE).join());
+    testing.expectEqual('1,7.375', gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE).join());
+    testing.expectEqual('16384,16384', gl.getParameter(gl.MAX_VIEWPORT_DIMS).join());
+    testing.expectEqual([32, 32, 64, 1024, 1024, 32], [gl.MAX_TEXTURE_IMAGE_UNITS, gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS, gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS, gl.MAX_VERTEX_UNIFORM_VECTORS, gl.MAX_FRAGMENT_UNIFORM_VECTORS, gl.MAX_VARYING_VECTORS].map((p) => gl.getParameter(p)));
     testing.expectEqual('0,0,300,150', gl.getParameter(gl.VIEWPORT).join());
     testing.expectEqual(true, gl.getParameter(gl.COLOR_WRITEMASK)[0]);
     testing.expectEqual(null, gl.getParameter(gl.ARRAY_BUFFER_BINDING));
@@ -62,7 +66,9 @@
 
     const info = gl.getExtension('WEBGL_debug_renderer_info');
     testing.expectEqual(info, gl.getExtension('webgl_debug_renderer_info'));
-    testing.expectEqual('[object WEBGL_debug_renderer_info]', Object.prototype.toString.call(info));
+    testing.expectEqual('[object WebGLDebugRendererInfo]', Object.prototype.toString.call(info));
+    testing.expectEqual('[object ANGLEInstancedArrays]', String(gl.getExtension('ANGLE_instanced_arrays')));
+    testing.expectEqual(true, gl.getParameter(info.UNMASKED_RENDERER_WEBGL).endsWith(', OpenGL ES 3.2)'));
     testing.expectEqual(0x9245, info.UNMASKED_VENDOR_WEBGL);
     testing.expectEqual(true, gl.getParameter(info.UNMASKED_VENDOR_WEBGL).startsWith('Google Inc. ('));
     testing.expectEqual(true, gl.getParameter(info.UNMASKED_RENDERER_WEBGL).startsWith('ANGLE ('));
@@ -73,10 +79,49 @@
       testing.expectEqual(true, gl.getExtension(name) !== null);
     }
     testing.expectEqual(null, gl.getExtension('NOT_AN_EXTENSION'));
+    // offered on other platforms, not by Chrome on Linux
+    for (const name of ['EXT_shader_texture_lod', 'WEBGL_polygon_mode']) {
+      testing.expectEqual(false, exts.includes(name));
+      testing.expectEqual(null, gl.getExtension(name));
+    }
+
+    testing.expectEqual(55, gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS).length);
+  }
+  {
+    const gl = document.createElement('canvas').getContext('webgl');
+    testing.expectEqual(0, gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS).length);
+    const astc = gl.getExtension('WEBGL_compressed_texture_astc');
+    testing.expectEqual('[object WebGLCompressedTextureASTC]', String(astc));
+    testing.expectEqual(['ldr'], astc.getSupportedProfiles());
+    testing.expectEqual(0x93B0, astc.COMPRESSED_RGBA_ASTC_4x4_KHR);
+    testing.expectEqual(0x93DD, astc.COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR);
+    testing.expectEqual('COMPRESSED_RGBA_ASTC_4x4_KHR', Object.getOwnPropertyNames(Object.getPrototypeOf(astc))[0]);
+    testing.expectEqual('getSupportedProfiles', Object.getOwnPropertyNames(Object.getPrototypeOf(astc)).pop());
+    gl.getExtension('WEBGL_compressed_texture_s3tc');
+    gl.getExtension('webgl_compressed_texture_S3TC');
+    gl.getExtension('WEBGL_compressed_texture_etc1');
+    const formats = gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS);
+    testing.expectEqual(true, formats instanceof Uint32Array);
+    testing.expectEqual(false, formats === gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS));
+    testing.expectEqual('37808,37840,37809,37841', Array.from(formats.slice(0, 4)).join());
+    testing.expectEqual('33776,33777,33778,33779,36196', Array.from(formats.slice(28)).join());
+
+    // getExtension above enabled WEBGL_draw_buffers.
+    const db = gl.getExtension('WEBGL_draw_buffers');
+    testing.expectEqual(8, gl.getParameter(db.MAX_DRAW_BUFFERS_WEBGL));
+    testing.expectEqual(8, gl.getParameter(db.MAX_COLOR_ATTACHMENTS_WEBGL));
+    testing.expectEqual(gl.BACK, gl.getParameter(db.DRAW_BUFFER1_WEBGL));
 
     const attrs = gl.getContextAttributes();
     testing.expectEqual(true, attrs.antialias);
     testing.expectEqual('default', attrs.powerPreference);
+
+    // Chrome 155 reports the attributes getContext asked for.
+    const lowPower = document.createElement('canvas').getContext('webgl', { powerPreference: 'low-power' });
+    testing.expectEqual('low-power', lowPower.getContextAttributes().powerPreference);
+    const fast = document.createElement('canvas').getContext('webgl2', { powerPreference: 'high-performance', preserveDrawingBuffer: true });
+    testing.expectEqual(['high-performance', true], [fast.getContextAttributes().powerPreference, fast.getContextAttributes().preserveDrawingBuffer]);
+    testing.expectError('TypeError', () => document.createElement('canvas').getContext('webgl', { powerPreference: 'fast' }));
 
     const p = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
     testing.expectEqual(true, p instanceof WebGLShaderPrecisionFormat);
@@ -87,6 +132,9 @@
     const gl = document.createElement('canvas').getContext('webgl2');
     testing.expectEqual('WebGL 2.0 (OpenGL ES 3.0 Chromium)', gl.getParameter(gl.VERSION));
     testing.expectEqual(8, gl.getParameter(gl.MAX_DRAW_BUFFERS));
+    // The default framebuffer: Chrome gives BACK for every index.
+    testing.expectEqual(gl.BACK, gl.getParameter(gl.DRAW_BUFFER0));
+    testing.expectEqual(gl.BACK, gl.getParameter(gl.DRAW_BUFFER7));
     testing.expectEqual(true, gl.getSupportedExtensions().includes('EXT_color_buffer_float'));
   }
 </script>
@@ -101,7 +149,7 @@
   testing.expectEqual(true, gl.getShaderParameter(vs, gl.COMPILE_STATUS));
   testing.expectEqual(gl.VERTEX_SHADER, gl.getShaderParameter(vs, gl.SHADER_TYPE));
   const fs = gl.createShader(gl.FRAGMENT_SHADER);
-  gl.shaderSource(fs, 'void main() { gl_FragColor = vec4(1); }');
+  gl.shaderSource(fs, 'precision mediump float; uniform vec4 u; void main() { gl_FragColor = u; }');
   gl.compileShader(fs);
   const program = gl.createProgram();
   gl.attachShader(program, vs);
@@ -119,18 +167,79 @@
   gl.enableVertexAttribArray(loc);
   gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
   testing.expectEqual(true, gl.getUniformLocation(program, 'u') instanceof WebGLUniformLocation);
+  testing.expectEqual(null, gl.getUniformLocation(program, 'missing'));
   gl.clearColor(0, 0, 0, 1);
   gl.clear(gl.COLOR_BUFFER_BIT);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   const pixels = new Uint8Array(4);
   gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  testing.expectEqual('0,0,0,255', pixels.join());
   testing.expectEqual(gl.FRAMEBUFFER_COMPLETE, gl.checkFramebufferStatus(gl.FRAMEBUFFER));
 
   const vao = gl.getExtension('OES_vertex_array_object');
   const v = vao.createVertexArrayOES();
   vao.bindVertexArrayOES(v);
   gl.getExtension('ANGLE_instanced_arrays').drawArraysInstancedANGLE(gl.TRIANGLES, 0, 3, 2);
-  gl.getExtension('WEBGL_lose_context').loseContext();
   testing.expectEqual(0, gl.getError());
+  // As in Chrome, the loss is the next error (see lose_context).
+  gl.getExtension('WEBGL_lose_context').loseContext();
+  testing.expectEqual(gl.CONTEXT_LOST_WEBGL, gl.getError());
+}
+</script>
+
+<script id=chrome_extras type=module>
+  const state = await testing.async();
+  const gl = document.createElement('canvas').getContext('webgl');
+  const xr = await gl.makeXRCompatible().then(() => 'resolved', (e) => e.name + ': ' + e.message);
+  state.resolve();
+  await state.done(() => {
+    // Chrome 155's WebGL 1 has RGB8, and makeXRCompatible rejects with Blink's
+    // default InvalidStateError message when there is no XR device.
+    testing.expectEqual(0x8051, gl.RGB8);
+    testing.expectEqual(0x8051, WebGLRenderingContext.RGB8);
+    testing.expectEqual('InvalidStateError: An attempt was made to use an object that is not, or is no longer, usable.', xr);
+  });
+</script>
+
+<script id="lose_context">
+{
+  // What Chrome gives once WEBGL_lose_context.loseContext() has run.
+  const canvas = document.createElement("canvas");
+  const gl = canvas.getContext("webgl2");
+  const ext = gl.getExtension("WEBGL_lose_context");
+  gl.enable(0x1234); // an INVALID_ENUM, dropped by the loss
+  testing.expectTrue(gl.getParameter(gl.MAX_TEXTURE_SIZE) > 0);
+  ext.loseContext();
+  testing.expectEqual(true, gl.isContextLost());
+  testing.expectEqual([gl.CONTEXT_LOST_WEBGL, 0, 0], [gl.getError(), gl.getError(), gl.getError()]);
+  testing.expectEqual(null, gl.getParameter(gl.MAX_TEXTURE_SIZE));
+  testing.expectEqual(null, gl.getExtension("WEBGL_lose_context"));
+  testing.expectEqual(null, gl.getSupportedExtensions());
+  testing.expectEqual(null, gl.getContextAttributes());
+  testing.expectEqual(null, gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT));
+  testing.expectEqual(0, gl.drawingBufferWidth);
+  testing.expectEqual(gl.FRAMEBUFFER_UNSUPPORTED, gl.checkFramebufferStatus(gl.FRAMEBUFFER));
+  testing.expectEqual(false, gl.isEnabled(gl.BLEND));
+  // The create methods still make objects; the rest still do nothing.
+  const program = gl.createProgram();
+  testing.expectTrue(program instanceof WebGLProgram);
+  testing.expectTrue(gl.createBuffer() instanceof WebGLBuffer);
+  testing.expectEqual(-1, gl.getAttribLocation(program, "a"));
+  testing.expectEqual(null, gl.getUniformLocation(program, "u"));
+  testing.expectEqual(null, gl.getProgramInfoLog(program));
+  testing.expectEqual(false, gl.isBuffer(gl.createBuffer()));
+  gl.enable(0x1234);
+  testing.expectEqual(0, gl.getError());
+  testing.expectTrue(canvas.getContext("webgl2") === gl);
+  // Lost again, or restored without a listener's preventDefault: an
+  // INVALID_OPERATION.
+  ext.loseContext();
+  testing.expectEqual([gl.INVALID_OPERATION, 0], [gl.getError(), gl.getError()]);
+  ext.restoreContext();
+  testing.expectEqual([gl.INVALID_OPERATION, 0], [gl.getError(), gl.getError()]);
+  const other = document.createElement("canvas").getContext("webgl");
+  other.getExtension("WEBGL_lose_context").restoreContext();
+  testing.expectEqual(gl.INVALID_OPERATION, other.getError());
+  testing.expectEqual(false, other.isContextLost());
 }
 </script>

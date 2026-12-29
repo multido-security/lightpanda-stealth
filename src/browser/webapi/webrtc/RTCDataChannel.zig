@@ -216,15 +216,13 @@ pub const JsApi = struct {
     pub const readyState = bridge.accessor(RTCDataChannel.getReadyState, null, .{});
     pub const bufferedAmount = bridge.accessor(RTCDataChannel.getBufferedAmount, null, .{});
     pub const bufferedAmountLowThreshold = bridge.accessor(RTCDataChannel.getBufferedAmountLowThreshold, RTCDataChannel.setBufferedAmountLowThreshold, .{});
-    pub const binaryType = bridge.accessor(RTCDataChannel.getBinaryType, RTCDataChannel.setBinaryType, .{});
-
-    pub const send = bridge.function(RTCDataChannel.send, .{});
-    pub const close = bridge.function(RTCDataChannel.close, .{});
-
     pub const onopen = EventTarget.handlerAccessor(RTCDataChannel, "open");
     pub const onbufferedamountlow = EventTarget.handlerAccessor(RTCDataChannel, "bufferedamountlow");
     pub const onerror = EventTarget.handlerAccessor(RTCDataChannel, "error");
     pub const onclosing = EventTarget.handlerAccessor(RTCDataChannel, "closing");
     pub const onclose = EventTarget.handlerAccessor(RTCDataChannel, "close");
     pub const onmessage = EventTarget.handlerAccessor(RTCDataChannel, "message");
+    pub const binaryType = bridge.accessor(RTCDataChannel.getBinaryType, RTCDataChannel.setBinaryType, .{});
+    pub const close = bridge.function(RTCDataChannel.close, .{});
+    pub const send = bridge.function(RTCDataChannel.send, .{});
 };

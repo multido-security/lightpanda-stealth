@@ -230,5 +230,5 @@ pub const JsApi = struct {
 
 const testing = @import("../../testing.zig");
 test "WebApi: ModelContext" {
-    try testing.htmlRunner("webmcp/model_context.html", .{});
+    try testing.htmlRunner("webmcp/model_context.html", .{ .experimental_features = .{ .webmcp = true } });
 }

@@ -24,13 +24,22 @@ const Notification = @import("../../Notification.zig");
 const js = @import("../js/js.zig");
 const URL = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
+const Layout = @import("../layout/Layout.zig");
 
 const Console = @import("Console.zig");
 const History = @import("History.zig");
 const Navigation = @import("navigation/Navigation.zig");
 const Crypto = @import("Crypto.zig");
+const TrustedTypes = @import("TrustedTypes.zig");
+const WindowMembers = @import("WindowMembers.zig");
+const DOMException = @import("DOMException.zig");
 const CSS = @import("CSS.zig");
 const ChromeObject = @import("ChromeObject.zig");
+const SpeechSynthesis = @import("SpeechSynthesis.zig");
+const BarProp = @import("BarProp.zig");
+const FetchLaterResult = @import("FetchLaterResult.zig");
+const ImageBitmap = @import("canvas/ImageBitmap.zig");
+const HighlightRegistry = @import("css/Highlight.zig").HighlightRegistry;
 const Navigator = @import("Navigator.zig");
 const ModelContext = @import("ModelContext.zig");
 const Screen = @import("Screen.zig");
@@ -51,6 +60,7 @@ const CookieStore = @import("storage/CookieStore.zig");
 const CacheStorage = @import("cache/CacheStorage.zig");
 const Element = @import("Element.zig");
 const CSSStyleProperties = @import("css/CSSStyleProperties.zig");
+const CSSStyleDeclaration = @import("css/CSSStyleDeclaration.zig");
 const CustomElementRegistry = @import("CustomElementRegistry.zig");
 const Selection = @import("Selection.zig");
 const Timers = @import("Timers.zig");
@@ -67,14 +77,29 @@ pub fn registerTypes() []const type {
 
 const Window = @This();
 
+comptime {
+    std.debug.assert(@offsetOf(Window, "_proto") == 0);
+}
+
 pub const Proto = EventTarget;
 
-_proto: *EventTarget,
+// The most aligned field, so that it's the one at offset 0. An embedded struct
+// that JS sees (_scheduler, _navigator, ...) can't be there: it'd have the
+// Window's own address, and the identity_map would take one for the other.
+_proto: *EventTarget align(16),
 _frame: *Frame,
 _document: *Document,
 _css: CSS = .init,
+_highlights: HighlightRegistry = .{},
+// The custom properties CSS.registerProperty registered.
+_registered_properties: std.StringHashMapUnmanaged(void) = .empty,
+_speech_synthesis: ?*SpeechSynthesis = null,
+_bars: BarProp.Bars = .{},
+_external: BarProp.External = .{},
 _chrome: ChromeObject = .init,
 _crypto: Crypto = .init,
+_trusted_types: TrustedTypes.TrustedTypePolicyFactory = .{},
+_members: WindowMembers.State = .{},
 _console: Console = .init,
 _navigator: Navigator = .init,
 _model_context: ModelContext = .init,
@@ -117,6 +142,11 @@ _opener: ?*Window = null,
 // don't dangle, but the popup is neutered: dropped from page.popups, its
 // transfers aborted, scheduler reset, and unreachable for events / name lookup.
 _closed: bool = false,
+// event.sourceCapabilities for trusted events: [doesn't, does] fire touch events
+_input_device_capabilities: [2]?*@import("InputDeviceCapabilities.zig") = .{ null, null },
+
+// window.status, which no longer shows anywhere (owned by page.arena)
+_status: []const u8 = "",
 
 // Popup name (owned by page.arena)
 _name: []const u8 = "",
@@ -183,15 +213,14 @@ fn getParent(self: *Window, frame: *Frame) Access {
 }
 
 pub fn getDocument(self: *Window) *Document {
+    if (comptime lp.build_config.api_trace) {
+        if (self._frame.iframe) |iframe| iframe.traceEarly(self, "window.document");
+    }
     return self._document;
 }
 
 pub fn getConsole(self: *Window) *Console {
     return &self._console;
-}
-
-fn setConsole(self: *Window, value: js.Value) void {
-    self.replaceGlobalProperty(value, "console");
 }
 
 fn setSelf(self: *Window, value: js.Value) void {
@@ -294,15 +323,104 @@ fn getCrypto(self: *Window) *Crypto {
     return &self._crypto;
 }
 
+fn getTrustedTypes(self: *Window) *TrustedTypes.TrustedTypePolicyFactory {
+    return &self._trusted_types;
+}
+
+fn getStyleMedia(self: *Window) *WindowMembers.StyleMedia {
+    return &self._members.style_media;
+}
+
+fn getCrashReport(self: *Window) *WindowMembers.CrashReportContext {
+    return &self._members.crash_report;
+}
+
+fn getDocumentPictureInPicture(self: *Window, exec: *js.Execution) !*WindowMembers.DocumentPictureInPicture {
+    if (self._members.picture_in_picture) |pip| {
+        return pip;
+    }
+    const pip = try WindowMembers.DocumentPictureInPicture.init(exec);
+    self._members.picture_in_picture = pip;
+    return pip;
+}
+
+fn getViewport(self: *Window) *WindowMembers.Viewport {
+    return &self._members.viewport;
+}
+
+fn setViewport(self: *Window, value: js.Value) void {
+    self.replaceGlobalProperty(value, "viewport");
+}
+
+fn getFence(_: *const Window) ?*WindowMembers.Fence {
+    return null;
+}
+
+fn getLaunchQueue(self: *Window) *WindowMembers.LaunchQueue {
+    return &self._members.launch_queue;
+}
+
+// Both need a user gesture to ask for the permission.
+fn getScreenDetails(_: *const Window, exec: *js.Execution) js.Promise {
+    const resolver = exec.js.local.?.createPromiseResolver();
+    resolver.reject("Window.getScreenDetails", DOMException.init("Transient activation is required to request permission.", "NotAllowedError"));
+    return resolver.promise();
+}
+
+fn queryLocalFonts(_: *const Window, options: ?js.Value, exec: *js.Execution) !js.Promise {
+    if (options) |value| {
+        if (!value.isNullOrUndefined() and !value.isObject()) {
+            return exec.js.fail(error.TypeError, "The provided value is not of type 'QueryOptions'.", .{});
+        }
+    }
+    const resolver = exec.js.local.?.createPromiseResolver();
+    resolver.reject("Window.queryLocalFonts", DOMException.init("User activation is required.", "SecurityError"));
+    return resolver.promise();
+}
+
+fn requestResize(_: *const Window, exec: *js.Execution) !void {
+    return exec.js.fail(error.NotAllowedError, "Requesting resize is allowed only from HTML documents with `responsive-embedded-sizing` meta tags.", .{});
+}
+
+// window.TEMPORARY or window.PERSISTENT; the size isn't checked.
+fn webkitRequestFileSystem(self: *Window, kind: u16, _: f64, success: js.Value, failure: ?js.Value, exec: *js.Execution) !void {
+    const on_success = try WindowMembers.callbackArgument(success, 3, exec);
+    const on_error = try WindowMembers.callbackArgument(failure, 4, exec);
+    if (kind > 1) {
+        if (on_success) |cb| cb.release();
+        const cb = on_error orelse return;
+        return WindowMembers.FileSystemCallback.schedule(exec, cb, .{ .@"error" = DOMException.init("The object can not be modified in this way.", "InvalidModificationError") });
+    }
+    if (on_error) |cb| cb.release();
+    const cb = on_success orelse return;
+    const fs = try WindowMembers.fileSystem(&self._members, if (kind == 0) .temporary else .persistent, self._frame);
+    return WindowMembers.FileSystemCallback.schedule(exec, cb, .{ .filesystem = fs });
+}
+
+fn webkitResolveLocalFileSystemURL(_: *const Window, _: []const u8, success: js.Value, failure: ?js.Value, exec: *js.Execution) !void {
+    if (try WindowMembers.callbackArgument(success, 2, exec)) |cb| cb.release();
+    const cb = try WindowMembers.callbackArgument(failure, 3, exec) orelse return;
+    return WindowMembers.FileSystemCallback.schedule(exec, cb, .{ .@"error" = DOMException.init("It was determined that certain files are unsafe for access within a Web application, or that too many calls are being made on file resources.", "SecurityError") });
+}
+
 fn getCSS(self: *Window) *CSS {
     return &self._css;
+}
+
+fn getSpeechSynthesis(self: *Window, exec: *js.Execution) !*SpeechSynthesis {
+    if (self._speech_synthesis) |s| {
+        return s;
+    }
+    const s = try SpeechSynthesis.init(exec);
+    self._speech_synthesis = s;
+    return s;
 }
 
 fn getChrome(self: *Window) *ChromeObject {
     return &self._chrome;
 }
 
-fn getPerformance(self: *Window) *Performance {
+pub fn getPerformance(self: *Window) *Performance {
     return self._performance;
 }
 
@@ -431,6 +549,90 @@ pub fn fetch(_: *const Window, input: Fetch.Input, options: ?Fetch.InitOpts, exe
     return Fetch.init(input, options, exec);
 }
 
+const BarName = std.meta.FieldEnum(BarProp.Bars);
+
+fn barGetter(comptime name: BarName) fn (*Window) *BarProp.BarProp {
+    return struct {
+        fn get(self: *Window) *BarProp.BarProp {
+            return &@field(self._bars, @tagName(name));
+        }
+    }.get;
+}
+
+fn getExternal(self: *Window) *BarProp.External {
+    return &self._external;
+}
+
+fn replacer(comptime name: []const u8) fn (*Window, js.Value) void {
+    return struct {
+        fn set(self: *Window, value: js.Value) void {
+            self.replaceGlobalProperty(value, name);
+        }
+    }.set;
+}
+
+// A non-standard Chrome attribute, always true.
+fn getOffscreenBuffering(_: *const Window) bool {
+    return true;
+}
+
+fn getStatus(self: *const Window) []const u8 {
+    return self._status;
+}
+
+fn setStatus(self: *Window, value: []const u8, frame: *Frame) !void {
+    self._status = try frame.page_arena.dupe(u8, value);
+}
+
+fn getCrossOriginIsolated(self: *const Window) bool {
+    return self._frame.isCrossOriginIsolated();
+}
+
+fn getOriginAgentCluster(_: *const Window) bool {
+    return true;
+}
+
+fn getCredentialless(_: *const Window) bool {
+    return false;
+}
+
+// Chrome ignores these on a window that a script didn't open.
+fn moveOrResize(_: *const Window, _: i32, _: i32) void {}
+
+fn print(_: *const Window) void {}
+
+// Chrome's find-in-page. Nothing is ever selected, so nothing is "found".
+fn find(_: *const Window, _: ?[]const u8) bool {
+    return false;
+}
+
+// Obsolete, does nothing: https://dom.spec.whatwg.org/#dom-window-captureevents
+fn legacyEvents(_: *const Window) void {}
+
+// These need a user gesture, and then a user to pick something.
+fn showPicker(_: *const Window) !js.Promise {
+    return error.SecurityError;
+}
+
+// [SecureContext]: removed at runtime on insecure frames
+// (Env.hideSecureContextInterfaces).
+fn fetchLater(_: *const Window, input: Fetch.Input, init_: ?js.Value, frame: *Frame) !*FetchLaterResult {
+    return FetchLaterResult.fetchLater(input, init_, frame);
+}
+
+fn createImageBitmap(
+    _: *const Window,
+    source: ImageBitmap.Source,
+    sx_or_options: ?js.Value,
+    sy: ?js.Value,
+    sw: ?js.Value,
+    sh: ?js.Value,
+    options: ?js.Value,
+    exec: *js.Execution,
+) !js.Promise {
+    return ImageBitmap.createImageBitmap(source, sx_or_options, sy, sw, sh, options, exec);
+}
+
 pub fn setTimeout(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32, params: js.Variadic(js.Value.Global), exec: *js.Execution) !u32 {
     const cb = try handler.resolve(exec);
     return self._timers.schedule(exec, cb, Timers.delayFromJs(delay_ms), .{
@@ -450,24 +652,20 @@ pub fn setInterval(self: *Window, handler: Timers.LegacyHandler, delay_ms: ?i32,
 }
 
 pub fn requestAnimationFrame(self: *Window, cb: js.Function.Global, exec: *js.Execution) !u32 {
-    return self._timers.schedule(exec, cb, 5, .{
-        .repeat = false,
-        .params = &.{},
-        .mode = .animation_frame,
-        .name = "window.requestAnimationFrame",
-    });
+    return self._timers.scheduleAnimationFrame(exec, cb, "window.requestAnimationFrame");
 }
 
 fn queueMicrotask(_: *Window, cb: js.Function, frame: *Frame) void {
     frame.js.queueMicrotaskFunc(cb);
 }
 
-fn clearTimeout(self: *Window, id: u32) void {
-    self._timers.clear(id);
+// `optional long id = 0`: a long wraps modulo 2^32, so 2^32 + 1 is timer 1.
+fn clearTimeout(self: *Window, id: ?i32) void {
+    self._timers.clear(@bitCast(id orelse 0));
 }
 
-fn clearInterval(self: *Window, id: u32) void {
-    self._timers.clear(id);
+fn clearInterval(self: *Window, id: ?i32) void {
+    self._timers.clear(@bitCast(id orelse 0));
 }
 
 pub fn cancelAnimationFrame(self: *Window, id: u32) void {
@@ -739,13 +937,12 @@ pub fn postMessage(self: *Window, message: js.Value, target_origin_or_options: ?
 }
 
 const base64 = @import("encoding/base64.zig");
-fn btoa(_: *const Window, input: base64.BinInput, frame: *Frame) ![]const u8 {
-    return base64.encode(frame.local_arena, input);
+fn btoa(_: *const Window, input: js.Value, frame: *Frame) ![]const u8 {
+    return base64.btoa(frame.js, frame.local_arena, input);
 }
 
-fn atob(_: *const Window, input: base64.BinInput, frame: *Frame) !js.String.OneByte {
-    const decoded = try base64.decode(frame.local_arena, input);
-    return .{ .bytes = decoded };
+fn atob(_: *const Window, input: js.Value, frame: *Frame) !js.String.OneByte {
+    return base64.atob(frame.js, frame.local_arena, input);
 }
 
 pub fn structuredClone(_: *const Window, value: js.Value) !js.Value {
@@ -761,23 +958,19 @@ fn getFrame(self: *Window, idx: usize) !?*Window {
     }
 
     if (frame.child_frames_sorted == false) {
-        std.mem.sort(*Frame, frames, {}, struct {
-            fn lessThan(_: void, a: *Frame, b: *Frame) bool {
-                const iframe_a = a.iframe orelse return false;
-                const iframe_b = b.iframe orelse return true;
-
-                const pos = iframe_a.asNode().compareDocumentPosition(iframe_b.asNode());
-                // Return true if a precedes b (a should come before b in sorted order)
-                return (pos & 0x04) != 0; // FOLLOWING bit: b follows a
-            }
-        }.lessThan);
+        std.mem.sort(*Frame, frames, {}, Frame.childFrameLessThan);
         frame.child_frames_sorted = true;
     }
-    return frames[idx].window;
+    const child = frames[idx];
+    return if (child.isDocumentTreeFrame()) child.window else null;
 }
 
 fn getFramesLength(self: *const Window) u32 {
-    return @intCast(self._frame.child_frames.items.len);
+    var count: u32 = 0;
+    for (self._frame.child_frames.items) |child| {
+        if (child.isDocumentTreeFrame()) count += 1;
+    }
+    return count;
 }
 
 pub fn getScrollX(self: *const Window) u32 {
@@ -788,14 +981,13 @@ pub fn getScrollY(self: *const Window) u32 {
     return self._scroll_pos.y;
 }
 
-fn getInnerWidth(_: *const Window, frame: *Frame) u32 {
-    return frame.page.getViewport().width;
+fn getInnerWidth(self: *const Window, _: *Frame) u32 {
+    return @intFromFloat(@round(@max(0, Layout.frameViewport(self._frame)[0])));
 }
 
-// Faux-layout viewport height, used to decide whether an element is already
-// within view (e.g. scrollIntoViewIfNeeded).
-pub fn getInnerHeight(_: *const Window, frame: *Frame) u32 {
-    return frame.page.getViewport().height;
+// The viewport's height (an iframe's content box), scrollbar included.
+pub fn getInnerHeight(self: *const Window, _: *Frame) u32 {
+    return @intFromFloat(@round(@max(0, Layout.frameViewport(self._frame)[1])));
 }
 
 fn getDevicePixelRatio(_: *const Window, frame: *Frame) f32 {
@@ -806,7 +998,7 @@ fn getDevicePixelRatio(_: *const Window, frame: *Frame) f32 {
 // and toolbar. outer == inner is a headless signal. The window sits at the
 // screen's origin.
 fn getOuterWidth(_: *const Window, frame: *Frame) u32 {
-    return frame.page.getViewport().width;
+    return frame.page.getViewport().outerWidth();
 }
 
 fn getOuterHeight(_: *const Window, frame: *Frame) u32 {
@@ -815,6 +1007,18 @@ fn getOuterHeight(_: *const Window, frame: *Frame) u32 {
 
 fn getScreenPosition(_: *const Window) i32 {
     return 0;
+}
+
+// Chrome's scroll methods return a promise, settled once the scroll is done;
+// ours are instant.
+fn scrollToPromise(self: *Window, opts: ?Element.ScrollToOpts, y: ?i32, frame: *Frame) !js.Promise {
+    try self.scrollTo(opts orelse .{ .opts = .{} }, y, frame);
+    return frame.js.local.?.resolvePromise({});
+}
+
+fn scrollByPromise(self: *Window, opts: ?Element.ScrollToOpts, y: ?i32, frame: *Frame) !js.Promise {
+    try self.scrollBy(opts orelse .{ .opts = .{} }, y, frame);
+    return frame.js.local.?.resolvePromise({});
 }
 
 pub fn scrollTo(self: *Window, opts: Element.ScrollToOpts, y: ?i32, frame: *Frame) !void {
@@ -916,7 +1120,7 @@ pub fn unhandledPromiseRejection(self: *Window, no_handler: bool, promise: js.Pr
         return false;
     }
 
-    const event = (try @import("event/PromiseRejectionEvent.zig").init(event_name, .{
+    const event = (try @import("event/PromiseRejectionEvent.zig").initTrusted(event_name, .{
         .reason = if (reason) |r| try r.persist() else null,
         .promise = try promise.persist(),
         .cancelable = no_handler,
@@ -1042,37 +1246,64 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const document = bridge.accessor(Window.getDocument, null, .{ .cache = .{ .internal = 1 }, .deletable = false });
-    pub const console = bridge.accessor(Window.getConsole, Window.setConsole, .{});
+    // Window.prototype keeps only the constants: the members below are own
+    // properties of the global (see Snapshot.attachClass).
+    pub const TEMPORARY = bridge.property(0, .{ .template = true, .readonly = true });
+    pub const PERSISTENT = bridge.property(1, .{ .template = true, .readonly = true });
 
-    pub const top = bridge.accessor(Window.getTop, null, .{});
+    // In Chrome's order: Object.keys(window) is a fingerprint.
+    pub const window = bridge.accessor(Window.getWindow, null, .{ .deletable = false });
     pub const self = bridge.accessor(Window.getWindow, Window.setSelf, .{});
-    pub const window = bridge.accessor(Window.getWindow, null, .{});
-    pub const parent = bridge.accessor(Window.getParent, Window.setParent, .{});
-    pub const navigator = bridge.accessor(Window.getNavigator, null, .{});
-    pub const scheduler = bridge.accessor(Window.getScheduler, null, .{});
-    pub const screen = bridge.accessor(Window.getScreen, Window.setScreen, .{});
-    pub const visualViewport = bridge.accessor(Window.getVisualViewport, Window.setVisualViewport, .{});
-    pub const performance = bridge.accessor(Window.getPerformance, Window.setPerformance, .{});
-    pub const localStorage = bridge.accessor(Window.getLocalStorage, null, .{});
-    pub const sessionStorage = bridge.accessor(Window.getSessionStorage, null, .{});
-    pub const cookieStore = bridge.accessor(Window.getCookieStore, null, .{});
-    pub const indexedDB = bridge.accessor(Window.getIndexedDB, null, .{});
-    pub const caches = bridge.accessor(Window.getCaches, null, .{});
-    pub const origin = bridge.accessor(Window.getOrigin, Window.setOrigin, .{});
+    pub const document = bridge.accessor(Window.getDocument, null, .{ .cache = .{ .internal = 1 }, .deletable = false });
+    pub const name = bridge.accessor(Window.getName, Window.setName, .{});
     pub const location = bridge.accessor(Window.getLocation, Window.setLocation, .{ .deletable = false });
+    pub const customElements = bridge.accessor(Window.getCustomElements, null, .{});
     pub const history = bridge.accessor(Window.getHistory, null, .{});
     pub const navigation = bridge.accessor(Window.getNavigation, Window.setNavigation, .{});
-    pub const crypto = bridge.accessor(Window.getCrypto, null, .{});
-    pub const CSS = bridge.accessor(Window.getCSS, null, .{});
-    pub const chrome = bridge.accessor(Window.getChrome, null, .{});
-    pub const customElements = bridge.accessor(Window.getCustomElements, null, .{});
+    // [Replaceable]
+    pub const locationbar = bridge.accessor(Window.barGetter(.locationbar), Window.replacer("locationbar"), .{});
+    pub const menubar = bridge.accessor(Window.barGetter(.menubar), Window.replacer("menubar"), .{});
+    pub const personalbar = bridge.accessor(Window.barGetter(.personalbar), Window.replacer("personalbar"), .{});
+    pub const scrollbars = bridge.accessor(Window.barGetter(.scrollbars), Window.replacer("scrollbars"), .{});
+    pub const statusbar = bridge.accessor(Window.barGetter(.statusbar), Window.replacer("statusbar"), .{});
+    pub const toolbar = bridge.accessor(Window.barGetter(.toolbar), Window.replacer("toolbar"), .{});
+    pub const status = bridge.accessor(Window.getStatus, Window.setStatus, .{});
+    pub const closed = bridge.accessor(Window.getClosed, null, .{});
+    pub const frames = bridge.accessor(Window.getWindow, Window.setFrames, .{});
+    pub const length = bridge.accessor(Window.getFramesLength, Window.setLength, .{});
+    pub const top = bridge.accessor(Window.getTop, null, .{ .deletable = false });
+    pub const opener = bridge.accessor(Window.getOpener, Window.setOpener, .{});
+    pub const parent = bridge.accessor(Window.getParent, Window.setParent, .{});
+    pub const frameElement = bridge.accessor(Window.getFrameElement, null, .{});
+    pub const navigator = bridge.accessor(Window.getNavigator, null, .{});
+    pub const origin = bridge.accessor(Window.getOrigin, Window.setOrigin, .{});
+    pub const external = bridge.accessor(Window.getExternal, Window.replacer("external"), .{});
+    pub const screen = bridge.accessor(Window.getScreen, Window.setScreen, .{});
+    // [Replaceable] (CSSOM-View): the getter reads the page's runtime viewport
+    // (overridable via Emulation.setDeviceMetricsOverride); the setter overwrites
+    // the attribute rather than throwing.
+    pub const innerWidth = bridge.accessor(Window.getInnerWidth, Window.setInnerWidth, .{});
+    pub const innerHeight = bridge.accessor(Window.getInnerHeight, Window.setInnerHeight, .{});
+    pub const scrollX = bridge.accessor(Window.getScrollX, Window.setScrollX, .{});
+    pub const pageXOffset = bridge.accessor(Window.getScrollX, Window.setPageXOffset, .{});
+    pub const scrollY = bridge.accessor(Window.getScrollY, Window.setScrollY, .{});
+    pub const pageYOffset = bridge.accessor(Window.getScrollY, Window.setPageYOffset, .{});
+    pub const visualViewport = bridge.accessor(Window.getVisualViewport, Window.setVisualViewport, .{});
+    pub const screenX = bridge.accessor(Window.getScreenPosition, Window.setScreenX, .{});
+    pub const screenY = bridge.accessor(Window.getScreenPosition, Window.setScreenY, .{});
+    pub const outerWidth = bridge.accessor(Window.getOuterWidth, Window.setOuterWidth, .{});
+    pub const outerHeight = bridge.accessor(Window.getOuterHeight, Window.setOuterHeight, .{});
+    pub const devicePixelRatio = bridge.accessor(Window.getDevicePixelRatio, Window.setDevicePixelRatio, .{});
+    pub const onpagereveal = EventTarget.handlerAccessor(Window, "pagereveal");
+    pub const event = bridge.accessor(Window.getEvent, Window.setEvent, .{ .null_as_undefined = true });
+    pub const clientInformation = bridge.accessor(Window.getNavigator, Window.replacer("clientInformation"), .{});
+    pub const screenLeft = bridge.accessor(Window.getScreenPosition, Window.setScreenLeft, .{});
+    pub const screenTop = bridge.accessor(Window.getScreenPosition, Window.setScreenTop, .{});
+    pub const styleMedia = bridge.accessor(Window.getStyleMedia, null, .{});
+    pub const onsearch = EventTarget.handlerAccessor(Window, "search");
+    pub const onappinstalled = EventTarget.handlerAccessor(Window, "appinstalled");
+    pub const onbeforeinstallprompt = EventTarget.handlerAccessor(Window, "beforeinstallprompt");
     pub const onabort = EventTarget.handlerAccessor(Window, "abort");
-    pub const onanimationcancel = EventTarget.handlerAccessor(Window, "animationcancel");
-    pub const onanimationend = EventTarget.handlerAccessor(Window, "animationend");
-    pub const onanimationiteration = EventTarget.handlerAccessor(Window, "animationiteration");
-    pub const onanimationstart = EventTarget.handlerAccessor(Window, "animationstart");
-    pub const onauxclick = EventTarget.handlerAccessor(Window, "auxclick");
     pub const onbeforeinput = EventTarget.handlerAccessor(Window, "beforeinput");
     pub const onbeforematch = EventTarget.handlerAccessor(Window, "beforematch");
     pub const onbeforetoggle = EventTarget.handlerAccessor(Window, "beforetoggle");
@@ -1103,7 +1334,6 @@ pub const JsApi = struct {
     pub const onerror = EventTarget.handlerAccessor(Window, "error");
     pub const onfocus = EventTarget.handlerAccessor(Window, "focus");
     pub const onformdata = EventTarget.handlerAccessor(Window, "formdata");
-    pub const ongotpointercapture = EventTarget.handlerAccessor(Window, "gotpointercapture");
     pub const oninput = EventTarget.handlerAccessor(Window, "input");
     pub const oninvalid = EventTarget.handlerAccessor(Window, "invalid");
     pub const onkeydown = EventTarget.handlerAccessor(Window, "keydown");
@@ -1113,7 +1343,6 @@ pub const JsApi = struct {
     pub const onloadeddata = EventTarget.handlerAccessor(Window, "loadeddata");
     pub const onloadedmetadata = EventTarget.handlerAccessor(Window, "loadedmetadata");
     pub const onloadstart = EventTarget.handlerAccessor(Window, "loadstart");
-    pub const onlostpointercapture = EventTarget.handlerAccessor(Window, "lostpointercapture");
     pub const onmousedown = EventTarget.handlerAccessor(Window, "mousedown");
     pub const onmouseenter = EventTarget.handlerAccessor(Window, "mouseenter");
     pub const onmouseleave = EventTarget.handlerAccessor(Window, "mouseleave");
@@ -1121,18 +1350,10 @@ pub const JsApi = struct {
     pub const onmouseout = EventTarget.handlerAccessor(Window, "mouseout");
     pub const onmouseover = EventTarget.handlerAccessor(Window, "mouseover");
     pub const onmouseup = EventTarget.handlerAccessor(Window, "mouseup");
+    pub const onmousewheel = EventTarget.handlerAccessor(Window, "mousewheel");
     pub const onpause = EventTarget.handlerAccessor(Window, "pause");
     pub const onplay = EventTarget.handlerAccessor(Window, "play");
     pub const onplaying = EventTarget.handlerAccessor(Window, "playing");
-    pub const onpointercancel = EventTarget.handlerAccessor(Window, "pointercancel");
-    pub const onpointerdown = EventTarget.handlerAccessor(Window, "pointerdown");
-    pub const onpointerenter = EventTarget.handlerAccessor(Window, "pointerenter");
-    pub const onpointerleave = EventTarget.handlerAccessor(Window, "pointerleave");
-    pub const onpointermove = EventTarget.handlerAccessor(Window, "pointermove");
-    pub const onpointerout = EventTarget.handlerAccessor(Window, "pointerout");
-    pub const onpointerover = EventTarget.handlerAccessor(Window, "pointerover");
-    pub const onpointerrawupdate = EventTarget.handlerAccessor(Window, "pointerrawupdate");
-    pub const onpointerup = EventTarget.handlerAccessor(Window, "pointerup");
     pub const onprogress = EventTarget.handlerAccessor(Window, "progress");
     pub const onratechange = EventTarget.handlerAccessor(Window, "ratechange");
     pub const onreset = EventTarget.handlerAccessor(Window, "reset");
@@ -1143,21 +1364,41 @@ pub const JsApi = struct {
     pub const onseeked = EventTarget.handlerAccessor(Window, "seeked");
     pub const onseeking = EventTarget.handlerAccessor(Window, "seeking");
     pub const onselect = EventTarget.handlerAccessor(Window, "select");
-    pub const onselectionchange = EventTarget.handlerAccessor(Window, "selectionchange");
-    pub const onselectstart = EventTarget.handlerAccessor(Window, "selectstart");
     pub const onslotchange = EventTarget.handlerAccessor(Window, "slotchange");
     pub const onstalled = EventTarget.handlerAccessor(Window, "stalled");
     pub const onsubmit = EventTarget.handlerAccessor(Window, "submit");
     pub const onsuspend = EventTarget.handlerAccessor(Window, "suspend");
     pub const ontimeupdate = EventTarget.handlerAccessor(Window, "timeupdate");
     pub const ontoggle = EventTarget.handlerAccessor(Window, "toggle");
-    pub const ontransitioncancel = EventTarget.handlerAccessor(Window, "transitioncancel");
-    pub const ontransitionend = EventTarget.handlerAccessor(Window, "transitionend");
-    pub const ontransitionrun = EventTarget.handlerAccessor(Window, "transitionrun");
-    pub const ontransitionstart = EventTarget.handlerAccessor(Window, "transitionstart");
     pub const onvolumechange = EventTarget.handlerAccessor(Window, "volumechange");
     pub const onwaiting = EventTarget.handlerAccessor(Window, "waiting");
+    pub const onwebkitanimationend = EventTarget.handlerAccessor(Window, "webkitanimationend");
+    pub const onwebkitanimationiteration = EventTarget.handlerAccessor(Window, "webkitanimationiteration");
+    pub const onwebkitanimationstart = EventTarget.handlerAccessor(Window, "webkitanimationstart");
+    pub const onwebkittransitionend = EventTarget.handlerAccessor(Window, "webkittransitionend");
     pub const onwheel = EventTarget.handlerAccessor(Window, "wheel");
+    pub const onauxclick = EventTarget.handlerAccessor(Window, "auxclick");
+    pub const ongotpointercapture = EventTarget.handlerAccessor(Window, "gotpointercapture");
+    pub const onlostpointercapture = EventTarget.handlerAccessor(Window, "lostpointercapture");
+    pub const onpointerdown = EventTarget.handlerAccessor(Window, "pointerdown");
+    pub const onpointermove = EventTarget.handlerAccessor(Window, "pointermove");
+    pub const onpointerup = EventTarget.handlerAccessor(Window, "pointerup");
+    pub const onpointercancel = EventTarget.handlerAccessor(Window, "pointercancel");
+    pub const onpointerover = EventTarget.handlerAccessor(Window, "pointerover");
+    pub const onpointerout = EventTarget.handlerAccessor(Window, "pointerout");
+    pub const onpointerenter = EventTarget.handlerAccessor(Window, "pointerenter");
+    pub const onpointerleave = EventTarget.handlerAccessor(Window, "pointerleave");
+    pub const onselectstart = EventTarget.handlerAccessor(Window, "selectstart");
+    pub const onselectionchange = EventTarget.handlerAccessor(Window, "selectionchange");
+    pub const onanimationcancel = EventTarget.handlerAccessor(Window, "animationcancel");
+    pub const onanimationend = EventTarget.handlerAccessor(Window, "animationend");
+    pub const onanimationiteration = EventTarget.handlerAccessor(Window, "animationiteration");
+    pub const onanimationstart = EventTarget.handlerAccessor(Window, "animationstart");
+    pub const ontransitionrun = EventTarget.handlerAccessor(Window, "transitionrun");
+    pub const ontransitionstart = EventTarget.handlerAccessor(Window, "transitionstart");
+    pub const ontransitionend = EventTarget.handlerAccessor(Window, "transitionend");
+    pub const ontransitioncancel = EventTarget.handlerAccessor(Window, "transitioncancel");
+    pub const onbeforexrselect = EventTarget.handlerAccessor(Window, "beforexrselect");
     pub const onafterprint = EventTarget.handlerAccessor(Window, "afterprint");
     pub const onbeforeprint = EventTarget.handlerAccessor(Window, "beforeprint");
     pub const onbeforeunload = EventTarget.handlerAccessor(Window, "beforeunload");
@@ -1168,70 +1409,22 @@ pub const JsApi = struct {
     pub const onoffline = EventTarget.handlerAccessor(Window, "offline");
     pub const ononline = EventTarget.handlerAccessor(Window, "online");
     pub const onpagehide = EventTarget.handlerAccessor(Window, "pagehide");
-    pub const onpagereveal = EventTarget.handlerAccessor(Window, "pagereveal");
     pub const onpageshow = EventTarget.handlerAccessor(Window, "pageshow");
-    pub const onpageswap = EventTarget.handlerAccessor(Window, "pageswap");
     pub const onpopstate = EventTarget.handlerAccessor(Window, "popstate");
     pub const onrejectionhandled = EventTarget.handlerAccessor(Window, "rejectionhandled");
     pub const onstorage = EventTarget.handlerAccessor(Window, "storage");
     pub const onunhandledrejection = EventTarget.handlerAccessor(Window, "unhandledrejection");
     pub const onunload = EventTarget.handlerAccessor(Window, "unload");
-    pub const event = bridge.accessor(Window.getEvent, Window.setEvent, .{ .null_as_undefined = true });
-    pub const fetch = bridge.function(Window.fetch, .{});
-    pub const queueMicrotask = bridge.function(Window.queueMicrotask, .{});
-    pub const setTimeout = bridge.function(Window.setTimeout, .{});
-    pub const clearTimeout = bridge.function(Window.clearTimeout, .{});
-    pub const setInterval = bridge.function(Window.setInterval, .{});
-    pub const clearInterval = bridge.function(Window.clearInterval, .{});
-    pub const requestAnimationFrame = bridge.function(Window.requestAnimationFrame, .{});
-    pub const cancelAnimationFrame = bridge.function(Window.cancelAnimationFrame, .{});
-    pub const requestIdleCallback = bridge.function(Window.requestIdleCallback, .{});
-    pub const cancelIdleCallback = bridge.function(Window.cancelIdleCallback, .{});
-    pub const matchMedia = bridge.function(Window.matchMedia, .{});
-    pub const postMessage = bridge.function(Window.postMessage, .{});
-    pub const btoa = bridge.function(Window.btoa, .{});
-    pub const atob = bridge.function(Window.atob, .{});
-    pub const reportError = bridge.function(Window.reportError, .{});
-    pub const structuredClone = bridge.function(Window.structuredClone, .{});
-    pub const getComputedStyle = bridge.function(Window.getComputedStyle, .{});
-    pub const getSelection = bridge.function(Window.getSelection, .{});
-    pub const frameElement = bridge.accessor(Window.getFrameElement, null, .{});
-
-    pub const frames = bridge.accessor(Window.getWindow, Window.setFrames, .{});
-    pub const index = bridge.indexed(Window.getFrame, null, .{ .null_as_undefined = true });
-    pub const length = bridge.accessor(Window.getFramesLength, Window.setLength, .{});
-    pub const scrollX = bridge.accessor(Window.getScrollX, Window.setScrollX, .{});
-    pub const scrollY = bridge.accessor(Window.getScrollY, Window.setScrollY, .{});
-    pub const pageXOffset = bridge.accessor(Window.getScrollX, Window.setPageXOffset, .{});
-    pub const pageYOffset = bridge.accessor(Window.getScrollY, Window.setPageYOffset, .{});
-    pub const scrollTo = bridge.function(Window.scrollTo, .{});
-    pub const scroll = bridge.function(Window.scrollTo, .{});
-    pub const scrollBy = bridge.function(Window.scrollBy, .{});
-
     pub const isSecureContext = bridge.accessor(Window.getIsSecureContext, null, .{});
-
-    // [Replaceable] (CSSOM-View): the getter reads the page's runtime viewport
-    // (overridable via Emulation.setDeviceMetricsOverride); the setter overwrites
-    // the attribute rather than throwing.
-    pub const innerWidth = bridge.accessor(Window.getInnerWidth, Window.setInnerWidth, .{});
-    pub const innerHeight = bridge.accessor(Window.getInnerHeight, Window.setInnerHeight, .{});
-    pub const devicePixelRatio = bridge.accessor(Window.getDevicePixelRatio, Window.setDevicePixelRatio, .{});
-    pub const outerWidth = bridge.accessor(Window.getOuterWidth, Window.setOuterWidth, .{});
-    pub const outerHeight = bridge.accessor(Window.getOuterHeight, Window.setOuterHeight, .{});
-    pub const screenX = bridge.accessor(Window.getScreenPosition, Window.setScreenX, .{});
-    pub const screenY = bridge.accessor(Window.getScreenPosition, Window.setScreenY, .{});
-    pub const screenLeft = bridge.accessor(Window.getScreenPosition, Window.setScreenLeft, .{});
-    pub const screenTop = bridge.accessor(Window.getScreenPosition, Window.setScreenTop, .{});
-
-    pub const opener = bridge.accessor(Window.getOpener, Window.setOpener, .{});
-    pub const closed = bridge.accessor(Window.getClosed, null, .{});
-    pub const name = bridge.accessor(Window.getName, Window.setName, .{});
-    pub const open = bridge.function(Window.open, .{});
-    pub const close = bridge.function(Window.close, .{});
-    pub const focus = bridge.function(Window.focus, .{});
-    pub const blur = bridge.function(Window.blur, .{});
-    pub const stop = bridge.function(Window.stop, .{});
-
+    pub const crossOriginIsolated = bridge.accessor(Window.getCrossOriginIsolated, null, .{});
+    pub const scheduler = bridge.accessor(Window.getScheduler, Window.replacer("scheduler"), .{});
+    pub const performance = bridge.accessor(Window.getPerformance, Window.setPerformance, .{});
+    // See TrustedTypes.exposed.
+    pub const trustedTypes = bridge.accessor(Window.getTrustedTypes, null, .{ .when = TrustedTypes.exposed });
+    pub const crypto = bridge.accessor(Window.getCrypto, null, .{});
+    pub const indexedDB = bridge.accessor(Window.getIndexedDB, null, .{});
+    pub const localStorage = bridge.accessor(Window.getLocalStorage, null, .{});
+    pub const sessionStorage = bridge.accessor(Window.getSessionStorage, null, .{});
     pub const alert = bridge.function(struct {
         fn alert(_: *const Window, message: ?[]const u8, frame: *Frame) void {
             var response: Notification.DialogResponse = .{};
@@ -1245,6 +1438,15 @@ pub const JsApi = struct {
             // CDP client's pre-arm doesn't leak across to the next dialog.
         }
     }.alert, .{});
+    pub const atob = bridge.function(Window.atob, .{});
+    pub const blur = bridge.function(Window.blur, .{});
+    pub const btoa = bridge.function(Window.btoa, .{});
+    pub const cancelAnimationFrame = bridge.function(Window.cancelAnimationFrame, .{});
+    pub const cancelIdleCallback = bridge.function(Window.cancelIdleCallback, .{});
+    pub const captureEvents = bridge.function(Window.legacyEvents, .{});
+    pub const clearInterval = bridge.function(Window.clearInterval, .{});
+    pub const clearTimeout = bridge.function(Window.clearTimeout, .{});
+    pub const close = bridge.function(Window.close, .{});
     pub const confirm = bridge.function(struct {
         fn confirm(_: *const Window, message: ?[]const u8, frame: *Frame) bool {
             var response: Notification.DialogResponse = .{};
@@ -1257,6 +1459,21 @@ pub const JsApi = struct {
             return response.accept;
         }
     }.confirm, .{});
+    pub const createImageBitmap = bridge.function(Window.createImageBitmap, .{ .overloaded = true });
+    pub const fetch = bridge.function(Window.fetch, .{});
+    pub const find = bridge.function(Window.find, .{});
+    pub const focus = bridge.function(Window.focus, .{});
+    pub const getComputedStyle = bridge.function(_getComputedStyle, .{});
+    fn _getComputedStyle(win: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !*CSSStyleDeclaration {
+        return (try win.getComputedStyle(element, pseudo_element, frame)).asCSSStyleDeclaration();
+    }
+    pub const getSelection = bridge.function(Window.getSelection, .{});
+    pub const matchMedia = bridge.function(Window.matchMedia, .{});
+    pub const moveBy = bridge.function(Window.moveOrResize, .{});
+    pub const moveTo = bridge.function(Window.moveOrResize, .{});
+    pub const open = bridge.function(Window.open, .{});
+    pub const postMessage = bridge.function(Window.postMessage, .{});
+    pub const print = bridge.function(Window.print, .{});
     pub const prompt = bridge.function(struct {
         fn prompt(_: *const Window, message: ?[]const u8, default_text: ?[]const u8, frame: *Frame) ?[]const u8 {
             var response: Notification.DialogResponse = .{};
@@ -1275,7 +1492,57 @@ pub const JsApi = struct {
             return response.prompt_text orelse default_text orelse "";
         }
     }.prompt, .{});
+    pub const queueMicrotask = bridge.function(Window.queueMicrotask, .{});
+    pub const releaseEvents = bridge.function(Window.legacyEvents, .{});
+    pub const reportError = bridge.function(Window.reportError, .{});
+    pub const requestAnimationFrame = bridge.function(Window.requestAnimationFrame, .{});
+    pub const requestIdleCallback = bridge.function(Window.requestIdleCallback, .{});
+    pub const resizeBy = bridge.function(Window.moveOrResize, .{});
+    pub const resizeTo = bridge.function(Window.moveOrResize, .{});
+    pub const scroll = bridge.function(Window.scrollToPromise, .{ .length = 0 });
+    pub const scrollBy = bridge.function(Window.scrollByPromise, .{ .length = 0 });
+    pub const scrollTo = bridge.function(Window.scrollToPromise, .{ .length = 0 });
+    pub const setInterval = bridge.function(Window.setInterval, .{});
+    pub const setTimeout = bridge.function(Window.setTimeout, .{});
+    pub const stop = bridge.function(Window.stop, .{});
+    pub const structuredClone = bridge.function(Window.structuredClone, .{});
+    pub const webkitCancelAnimationFrame = bridge.function(Window.cancelAnimationFrame, .{});
+    pub const webkitRequestAnimationFrame = bridge.function(Window.requestAnimationFrame, .{});
+    // Holds its place in the key order: Context.installConsole replaces it
+    // with the data property Chrome has.
+    pub const chrome = bridge.accessor(Window.getChrome, null, .{});
+    pub const crashReport = bridge.accessor(Window.getCrashReport, null, .{});
+    pub const cookieStore = bridge.accessor(Window.getCookieStore, null, .{});
+    pub const ondevicemotion = EventTarget.handlerAccessor(Window, "devicemotion");
+    pub const ondeviceorientation = EventTarget.handlerAccessor(Window, "deviceorientation");
+    pub const ondeviceorientationabsolute = EventTarget.handlerAccessor(Window, "deviceorientationabsolute");
+    pub const onpointerrawupdate = EventTarget.handlerAccessor(Window, "pointerrawupdate");
+    pub const caches = bridge.accessor(Window.getCaches, null, .{});
+    pub const documentPictureInPicture = bridge.accessor(Window.getDocumentPictureInPicture, null, .{});
+    pub const fetchLater = bridge.function(Window.fetchLater, .{});
+    pub const getScreenDetails = bridge.function(Window.getScreenDetails, .{});
+    pub const queryLocalFonts = bridge.function(Window.queryLocalFonts, .{ .length = 0 });
+    pub const showDirectoryPicker = bridge.function(Window.showPicker, .{});
+    pub const showOpenFilePicker = bridge.function(Window.showPicker, .{});
+    pub const showSaveFilePicker = bridge.function(Window.showPicker, .{});
+    pub const originAgentCluster = bridge.accessor(Window.getOriginAgentCluster, null, .{});
+    pub const viewport = bridge.accessor(Window.getViewport, Window.setViewport, .{});
+    pub const onpageswap = EventTarget.handlerAccessor(Window, "pageswap");
+    pub const credentialless = bridge.accessor(Window.getCredentialless, null, .{});
+    pub const fence = bridge.accessor(Window.getFence, null, .{});
+    pub const launchQueue = bridge.accessor(Window.getLaunchQueue, null, .{});
+    pub const speechSynthesis = bridge.accessor(Window.getSpeechSynthesis, null, .{});
+    pub const onscrollsnapchange = EventTarget.handlerAccessor(Window, "scrollsnapchange");
+    pub const onscrollsnapchanging = EventTarget.handlerAccessor(Window, "scrollsnapchanging");
+    pub const ongamepadconnected = EventTarget.handlerAccessor(Window, "gamepadconnected");
+    pub const ongamepaddisconnected = EventTarget.handlerAccessor(Window, "gamepaddisconnected");
+    pub const requestResize = bridge.function(Window.requestResize, .{});
+    pub const webkitRequestFileSystem = bridge.function(Window.webkitRequestFileSystem, .{});
+    pub const webkitResolveLocalFileSystemURL = bridge.function(Window.webkitResolveLocalFileSystemURL, .{});
+    // Non-enumerable in Chrome: in no key list.
+    pub const offscreenBuffering = bridge.accessor(Window.getOffscreenBuffering, Window.replacer("offscreenBuffering"), .{ .enumerable = false });
 
+    pub const index = bridge.indexed(Window.getFrame, null, .{ .null_as_undefined = true });
     pub const webdriver = bridge.accessor(Window.getWebDriver, null, .{ .wpt_only = true });
 };
 
@@ -1356,6 +1623,8 @@ const CrossOriginWindow = struct {
         pub const Meta = struct {
             pub const name = "CrossOriginWindow";
             pub var class_id: bridge.ClassId = undefined;
+            // Chrome's cross-origin window proxies have no interface object.
+            pub const no_interface_object = true;
         };
 
         pub const postMessage = bridge.function(CrossOriginWindow.postMessage, .{});
@@ -1377,6 +1646,10 @@ const CrossOriginWindow = struct {
 const testing = @import("../../testing.zig");
 test "WebApi: Window" {
     try testing.htmlRunner("window", .{});
+}
+
+test "WebApi: Window cross-origin isolation" {
+    try testing.htmlRunner("cross_origin_isolation.html", .{});
 }
 
 test "WebApi: Window scroll" {

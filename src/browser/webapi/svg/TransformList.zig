@@ -184,12 +184,12 @@ pub const JsApi = struct {
 
     pub const length = bridge.accessor(TransformList.getLength, null, .{});
     pub const numberOfItems = bridge.accessor(TransformList.getNumberOfItems, null, .{});
-    pub const clear = bridge.function(TransformList.clear, .{});
-    pub const initialize = bridge.function(TransformList.initialize, .{});
-    pub const getItem = bridge.function(TransformList.getItem, .{});
-    pub const insertItemBefore = bridge.function(TransformList.insertItemBefore, .{});
-    pub const replaceItem = bridge.function(TransformList.replaceItem, .{});
-    pub const removeItem = bridge.function(TransformList.removeItem, .{});
     pub const appendItem = bridge.function(TransformList.appendItem, .{});
+    pub const clear = bridge.function(TransformList.clear, .{});
     pub const consolidate = bridge.function(TransformList.consolidate, .{});
+    pub const getItem = bridge.function(TransformList.getItem, .{});
+    pub const initialize = bridge.function(TransformList.initialize, .{});
+    pub const insertItemBefore = bridge.function(TransformList.insertItemBefore, .{});
+    pub const removeItem = bridge.function(TransformList.removeItem, .{});
+    pub const replaceItem = bridge.function(TransformList.replaceItem, .{});
 };

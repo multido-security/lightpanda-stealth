@@ -88,6 +88,7 @@ fn getWasClean(self: *const CloseEvent) bool {
 
 pub const JsApi = struct {
     const js = @import("../../js/js.zig");
+
     pub const bridge = js.Bridge(CloseEvent);
 
     pub const Meta = struct {
@@ -96,7 +97,8 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(CloseEvent.init, .{});
+
+    pub const wasClean = bridge.accessor(CloseEvent.getWasClean, null, .{});
     pub const code = bridge.accessor(CloseEvent.getCode, null, .{});
     pub const reason = bridge.accessor(CloseEvent.getReason, null, .{});
-    pub const wasClean = bridge.accessor(CloseEvent.getWasClean, null, .{});
 };

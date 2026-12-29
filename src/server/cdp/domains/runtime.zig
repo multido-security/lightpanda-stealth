@@ -712,7 +712,7 @@ const console_probes = [_][]const u8{
     \\{
     \\    const e = new Error('boom');
     \\    Object.defineProperty(e, 'stack', { get() { hit('stack'); return 'Error: boom'; }, configurable: true });
-    \\    for (const m of ['debug', 'log', 'info', 'warn', 'error', 'exception', 'dir', 'dirxml', 'trace', 'table', 'group', 'groupCollapsed']) console[m](e);
+    \\    for (const m of ['debug', 'log', 'info', 'warn', 'error', 'dir', 'dirxml', 'trace', 'table', 'group', 'groupCollapsed']) console[m](e);
     \\    console.assert(false, e);
     \\}
     ,
@@ -795,8 +795,13 @@ const console_probes = [_][]const u8{
     \\console.log('primitives', 42, 1.5, true, false, null, undefined);
 };
 
-// Runs the probes in the page, asserts none fired, and that the console
-// messages still reached the client with their primitive values.
+const chrome_console_reads = "name,message,Custom.name,proto.proxy,proto.proxy,proto.proxy,proto.proxy,proto.message," ++
+    "toStringTag,toStringTag,toStringTag,arr[0]," ++
+    "proxy.get,proxy.get,proxy.get,proxy.get," ++
+    "toPrimitive,toPrimitive,toPrimitive,toPrimitive,fn.toString";
+
+// Runs the probes in the page, asserts only what Chrome reads fired, and that
+// the console messages still reached the client with their primitive values.
 fn expectConsoleUndetected(ctx: *testing.TestContext, bc: *CDP.BrowserContext, runtime: bool, console: bool) !void {
     const frame = bc.mainFrame() orelse unreachable;
     var ls: js.Local.Scope = undefined;
@@ -807,8 +812,12 @@ fn expectConsoleUndetected(ctx: *testing.TestContext, bc: *CDP.BrowserContext, r
         _ = try ls.local.exec(probe, "probe.js");
         _ = try ctx.getSentMessage(std.math.maxInt(usize));
     }
+    // Exactly what Chrome 157 runs of the page's code for these probes with
+    // DevTools closed (see Console.zig): an error's name and message, an
+    // object's @@toStringTag, array elements, and %s/%d conversions. A
+    // DevTools client must add nothing to that.
     const detected = try ls.local.exec("detected.join(',')", null);
-    try testing.expectEqual("", try detected.toStringSlice());
+    try testing.expectEqual(chrome_console_reads, try detected.toStringSlice());
 
     if (runtime) {
         try ctx.expectSentEvent("Runtime.consoleAPICalled", .{ .type = "log", .args = .{
@@ -905,7 +914,8 @@ test "cdp.runtime: Runtime.enable leaves no trace a page can see" {
         \\    Object.getOwnPropertyNames(console).sort(),
         \\])
     ;
-    const before = try (try ls.local.exec(fingerprint, null)).toStringSlice();
+    // processMessage resets the arena toStringSlice allocates from.
+    const before = try testing.arena_allocator.dupe(u8, try (try ls.local.exec(fingerprint, null)).toStringSlice());
     try ctx.processMessage(.{ .id = 86, .method = "Runtime.enable" });
     try ctx.processMessage(.{ .id = 87, .method = "Console.enable" });
     try ctx.processMessage(.{ .id = 88, .method = "Log.enable" });

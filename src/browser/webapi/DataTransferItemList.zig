@@ -104,9 +104,9 @@ pub const JsApi = struct {
 
     pub const length = bridge.accessor(DataTransferItemList.getLength, null, .{});
     pub const add = bridge.function(DataTransferItemList.add, .{});
-    pub const remove = bridge.function(DataTransferItemList.remove, .{});
     pub const clear = bridge.function(DataTransferItemList.clear, .{});
     pub const @"[]" = bridge.indexed(DataTransferItemList.item, getIndexes, .{ .null_as_undefined = true });
+
     pub const symbol_iterator = bridge.iterator(DataTransferItemList.iterator, .{});
 
     fn getIndexes(self: *DataTransferItemList, exec: *const js.Execution) !js.Array {
@@ -117,4 +117,6 @@ pub const JsApi = struct {
         }
         return arr;
     }
+
+    pub const remove = bridge.function(DataTransferItemList.remove, .{});
 };

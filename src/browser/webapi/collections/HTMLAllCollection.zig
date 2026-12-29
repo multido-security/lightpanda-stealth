@@ -134,12 +134,11 @@ pub const JsApi = struct {
         }
     }.wrap, .{ .null_as_undefined = true });
 
+    // item(nameOrIndex): optional, an index or an id/name, as calling the
+    // collection takes.
     pub const item = bridge.function(struct {
-        fn wrap(self: *HTMLAllCollection, index: i32, frame: *Frame) ?*Element {
-            if (index < 0) {
-                return null;
-            }
-            return self.getAtIndex(@intCast(index), frame);
+        fn wrap(self: *HTMLAllCollection, arg: ?CAllAsFunctionArg, frame: *Frame) ?*Element {
+            return self.callable(arg orelse return null, frame);
         }
     }.wrap, .{});
 

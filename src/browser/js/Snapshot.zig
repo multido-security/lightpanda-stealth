@@ -20,6 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("js.zig");
+const Temporal = @import("Temporal.zig");
 const WasmStreaming = @import("WasmStreaming.zig");
 const bridge = @import("bridge.zig");
 const reflect = @import("../reflect.zig");
@@ -40,6 +41,8 @@ const DedicatedWorkerJsApis = bridge.DedicatedWorkerJsApis;
 const Snapshot = @This();
 
 const Caller = @import("Caller.zig");
+const TaggedOpaque = @import("TaggedOpaque.zig");
+const TrustedScript = @import("../webapi/TrustedTypes.zig").TrustedScript;
 
 const Realm = enum {
     window,
@@ -171,13 +174,23 @@ pub fn create() !Snapshot {
         inline for (JsApis, 0..) |JsApi, i| {
             @setEvalBranchQuota(10_000);
             templates[i] = generateConstructor(JsApi, isolate);
-            attachClass(JsApi, false, isolate, templates[i], null);
+            attachClass(JsApi, isolate, templates[i]);
         }
+
+        // Window's named properties object (HTML 7.2.2.3): what sits between
+        // Window.prototype and EventTarget.prototype. Named access itself is
+        // served by the global's interceptor (see createSnapshotContext).
+        const window_properties = windowPropertiesTemplate(isolate);
 
         // Set up prototype chains BEFORE attaching properties
         inline for (JsApis, 0..) |JsApi, i| {
             if (comptime protoIndexLookup(JsApi)) |proto_index| {
-                v8.v8__FunctionTemplate__Inherit(templates[i], templates[proto_index]);
+                if (comptime JsApi == WindowJsApi) {
+                    v8.v8__FunctionTemplate__Inherit(window_properties, templates[proto_index]);
+                    v8.v8__FunctionTemplate__Inherit(templates[i], window_properties);
+                } else {
+                    v8.v8__FunctionTemplate__Inherit(templates[i], templates[proto_index]);
+                }
             }
         }
 
@@ -252,14 +265,12 @@ fn createSnapshotContext(
     snapshot_creator: *v8.SnapshotCreator,
     templates: []*const v8.FunctionTemplate,
 ) !usize {
-    // Create a global template that inherits from the GlobalScopeApi (Window or WorkerGlobalScope)
+    // The global object is an instance of the [Global] interface itself, so
+    // its [[Prototype]] is that interface's prototype object (window.constructor
+    // is Window). attachClass put the interface's regular members on this
+    // instance template rather than on the prototype, as Web IDL places them.
     const global_scope_index = comptime bridge.JsApiLookup.getId(GlobalScopeApi);
-    const js_global = v8.v8__FunctionTemplate__New__DEFAULT(isolate);
-    const class_name = v8.v8__String__NewFromUtf8(isolate, GlobalScopeApi.Meta.name.ptr, v8.kNormal, @intCast(GlobalScopeApi.Meta.name.len));
-    v8.v8__FunctionTemplate__SetClassName(js_global, class_name);
-    v8.v8__FunctionTemplate__Inherit(js_global, templates[global_scope_index]);
-
-    const global_template = v8.v8__FunctionTemplate__InstanceTemplate(js_global).?;
+    const global_template = v8.v8__FunctionTemplate__InstanceTemplate(templates[global_scope_index]).?;
     v8.v8__ObjectTemplate__SetInternalFieldCount(global_template, comptime countInternalFields(GlobalScopeApi));
 
     // Set up named/indexed handlers for Window's global object (for named element access like window.myDiv)
@@ -289,24 +300,6 @@ fn createSnapshotContext(
         });
     }
 
-    // Re-run attachClass, but specifically targetting the global (Window or WGS)
-    // templates, so that all of these getters/functions which are already defined
-    // on their prototype will now be defined directly on the object.
-    inline for (comptime globalScopeChain(GlobalScopeApi)) |ScopeApi| {
-        // ScopeApi is going to be Window, EventTarget
-        // Or WorkerGlobalState, EventTarget
-        comptime {
-            //
-            if (hasGatedMember(ScopeApi)) {
-                @compileError("[Global] scope interface " ++ @typeName(ScopeApi) ++ " has [Exposed]-gated members. This is not supported");
-            }
-        }
-        const scope_index = comptime bridge.JsApiLookup.getId(ScopeApi);
-        // So we're attaching the Window/EventTarget members (which were already attached
-        // to it's prototype), directly on the global_template.
-        attachClass(ScopeApi, true, isolate, templates[scope_index], global_template);
-    }
-
     const context = v8.v8__Context__New(isolate, global_template, null);
     v8.v8__Context__Enter(context);
     defer v8.v8__Context__Exit(context);
@@ -320,11 +313,20 @@ fn createSnapshotContext(
     // type with members tagged [Exposed=Window]/[Exposed=Worker], prune the
     // ones that don't match this realm from the per-context Func.prototype.
     const prototype_key = v8.v8__String__NewFromUtf8(isolate, "prototype", v8.kNormal, 9);
+    const constructor_key = v8.v8__String__NewFromUtf8(isolate, "constructor", v8.kNormal, 11);
 
     inline for (ContextApis) |JsApi| {
         @setEvalBranchQuota(10_000);
         const template_index = comptime bridge.JsApiLookup.getId(JsApi);
         const func = v8.v8__FunctionTemplate__GetFunction(templates[template_index], context);
+        if (comptime isNamespace(JsApi) == false and hasInterfaceObject(JsApi) == false) {
+            // Web IDL: a [LegacyNoInterfaceObject] interface's prototype
+            // object has no constructor property.
+            if (v8.v8__Object__Get(@ptrCast(func), context, prototype_key)) |proto| {
+                var deleted: v8.MaybeBool = undefined;
+                v8.v8__Object__Delete(@ptrCast(proto), context, constructor_key, &deleted);
+            }
+        }
         if (@hasDecl(JsApi.Meta, "name") and comptime isNamespace(JsApi) == false and hasInterfaceObject(JsApi)) {
             const name = JsApi.Meta.name;
             const v8_class_name = v8.v8__String__NewFromUtf8(isolate, name.ptr, v8.kNormal, @intCast(name.len));
@@ -338,6 +340,15 @@ fn createSnapshotContext(
                 const v8_alias_name = v8.v8__String__NewFromUtf8(isolate, alias.ptr, v8.kNormal, @intCast(alias.len));
                 var maybe_alias_result: v8.MaybeBool = undefined;
                 v8.v8__Object__DefineOwnProperty(global_obj, context, v8_alias_name, @ptrCast(alias_func), v8.DontEnum, &maybe_alias_result);
+            }
+
+            // Another name for the same interface object, as FeaturePolicy is
+            // for PermissionsPolicy. Web IDL [LegacyWindowAlias]: Window only.
+            if (comptime realm == .window and @hasDecl(JsApi.Meta, "global_alias")) {
+                const alias = JsApi.Meta.global_alias;
+                const v8_alias_name = v8.v8__String__NewFromUtf8(isolate, alias.ptr, v8.kNormal, @intCast(alias.len));
+                var maybe_alias_result: v8.MaybeBool = undefined;
+                v8.v8__Object__DefineOwnProperty(global_obj, context, v8_alias_name, func, v8.DontEnum, &maybe_alias_result);
             }
         }
 
@@ -361,15 +372,10 @@ fn createSnapshotContext(
         }
     }
 
-    {
-        // Delete built-in console so we can inject our own
-        const console_key = v8.v8__String__NewFromUtf8(isolate, "console", v8.kNormal, 7);
-        var maybe_deleted: v8.MaybeBool = undefined;
-        v8.v8__Object__Delete(global_obj, context, console_key, &maybe_deleted);
-        if (maybe_deleted.value == false) {
-            return error.ConsoleDeleteError;
-        }
-    }
+    try relinkIterators(isolate, context, templates);
+
+    // V8's built-in console stays, holding its place among the global's keys:
+    // Context.installConsole replaces its value with ours.
 
     // Set prototype chains on function objects
     // https://groups.google.com/g/v8-users/c/qAQQBmbi--8
@@ -386,6 +392,14 @@ fn createSnapshotContext(
         }
     }
 
+    if (comptime GlobalScopeApi == WindowJsApi) {
+        // The named properties object has no own string-keyed properties.
+        const code_str = "delete Object.getPrototypeOf(Window.prototype).constructor";
+        const code = v8.v8__String__NewFromUtf8(isolate, code_str.ptr, v8.kNormal, @intCast(code_str.len));
+        const script = v8.v8__Script__Compile(context, code, null) orelse return error.ScriptCompileFailed;
+        _ = v8.v8__Script__Run(script, context) orelse return error.ScriptRunFailed;
+    }
+
     {
         // DOMException prototype setup
         const code_str = "DOMException.prototype.__proto__ = Error.prototype";
@@ -394,7 +408,196 @@ fn createSnapshotContext(
         _ = v8.v8__Script__Run(script, context) orelse return error.ScriptRunFailed;
     }
 
+    inline for (JsApis) |JsApi| {
+        if (comptime @hasDecl(JsApi.Meta, "constructor_after")) {
+            const code_str = comptime lateMembersScript(JsApi);
+            const code = v8.v8__String__NewFromUtf8(isolate, code_str.ptr, v8.kNormal, @intCast(code_str.len));
+            const script = v8.v8__Script__Compile(context, code, null) orelse return error.ScriptCompileFailed;
+            _ = v8.v8__Script__Run(script, context) orelse return error.ScriptRunFailed;
+        }
+    }
+
+    {
+        // Web IDL [Unscopable] members, as Blink lists them (sorted, on a
+        // null-prototype object, its property read-only and non-enumerable).
+        const code_str = "(function (g) { const add = (n, keys) => { const f = g[n]; if (typeof f !== 'function') return; " ++
+            "const o = Object.create(null); for (const k of keys) o[k] = true; " ++
+            "Object.defineProperty(f.prototype, Symbol.unscopables, { value: o, writable: false, enumerable: false, configurable: true }); }; " ++
+            "const child = ['after', 'before', 'remove', 'replaceWith']; " ++
+            "add('Element', ['after', 'append', 'before', 'prepend', 'remove', 'replaceChildren', 'replaceWith', 'slot']); " ++
+            "add('CharacterData', child); add('DocumentType', child); " ++
+            "add('Document', ['append', 'fullscreen', 'prepend', 'replaceChildren']); " ++
+            "add('DocumentFragment', ['append', 'prepend', 'replaceChildren']); })(globalThis)";
+        const code = v8.v8__String__NewFromUtf8(isolate, code_str.ptr, v8.kNormal, @intCast(code_str.len));
+        const script = v8.v8__Script__Compile(context, code, null) orelse return error.ScriptCompileFailed;
+        _ = v8.v8__Script__Run(script, context) orelse return error.ScriptRunFailed;
+    }
+
+    {
+        const code_str = comptime iteratorScript();
+        const code = v8.v8__String__NewFromUtf8(isolate, code_str.ptr, v8.kNormal, @intCast(code_str.len));
+        const script = v8.v8__Script__Compile(context, code, null) orelse return error.ScriptCompileFailed;
+        _ = v8.v8__Script__Run(script, context) orelse return error.ScriptRunFailed;
+    }
+
+    if (comptime GlobalScopeApi == WindowJsApi) {
+        const code_str = comptime windowOrderScript();
+        const code = v8.v8__String__NewFromUtf8(isolate, code_str.ptr, v8.kNormal, @intCast(code_str.len));
+        const script = v8.v8__Script__Compile(context, code, null) orelse return error.ScriptCompileFailed;
+        _ = v8.v8__Script__Run(script, context) orelse return error.ScriptRunFailed;
+    }
+
+    // Last, so that it is the global's last property: V8 adds WebAssembly
+    // after the snapshot's ones to each new context, and Chrome's Temporal
+    // sits just before it.
+    try Temporal.install(isolate, context.?);
+
     return v8.v8__SnapshotCreator__AddContext(snapshot_creator, context);
+}
+
+fn iteratorTag(comptime JsApi: type) ?[]const u8 {
+    return if (@hasDecl(JsApi.Meta, "iterator_tag")) JsApi.Meta.iterator_tag else null;
+}
+
+// Web IDL 3.7.10.1: an iterator prototype object inherits %IteratorPrototype%
+// (%AsyncIteratorPrototype% for an async one), where for-of finds its
+// @@iterator, and has no constructor.
+fn relinkIterators(isolate: *v8.Isolate, context: anytype, templates: anytype) !void {
+    const code_str = "[Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())), " ++
+        "Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})()))), " ++
+        "Object.getPrototypeOf(new Set().values()), Object.getPrototypeOf(new Map().entries())]";
+    const code = v8.v8__String__NewFromUtf8(isolate, code_str.ptr, v8.kNormal, @intCast(code_str.len));
+    const script = v8.v8__Script__Compile(context, code, null) orelse return error.ScriptCompileFailed;
+    const parents: *const v8.Object = @ptrCast(v8.v8__Script__Run(script, context) orelse return error.ScriptRunFailed);
+    const prototype_key = v8.v8__String__NewFromUtf8(isolate, "prototype", v8.kNormal, 9);
+    const constructor_key = v8.v8__String__NewFromUtf8(isolate, "constructor", v8.kNormal, 11);
+
+    inline for (JsApis, 0..) |JsApi, i| {
+        if (comptime @hasDecl(JsApi.Meta, "iterator_prototype")) {
+            const parent = v8.v8__Object__GetIndex(parents, context, @backingInt(JsApi.Meta.iterator_prototype)) orelse return error.ScriptRunFailed;
+            const func: *const v8.Object = @ptrCast(v8.v8__FunctionTemplate__GetFunction(templates[i], context));
+            const proto: *const v8.Object = @ptrCast(v8.v8__Object__Get(func, context, prototype_key) orelse return error.ScriptRunFailed);
+            var maybe_result: v8.MaybeBool = undefined;
+            v8.v8__Object__SetPrototype(proto, context, parent, &maybe_result);
+            v8.v8__Object__Delete(proto, context, constructor_key, &maybe_result);
+        }
+    }
+}
+
+// Makes each interface's iterators the functions Chrome's are (see
+// iterator_aliases.zig): Array.prototype's for indexed collections, the
+// prototype's own entries or values for pair iterators and setlikes. A member
+// that exists keeps its attributes and its place among the keys; a missing
+// @@iterator is added as Web IDL defines it. Interfaces this global lacks, or
+// whose aliased member is missing, are skipped.
+fn iteratorScript() [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        const aliases = @import("iterator_aliases.zig");
+        const list = struct {
+            fn of(names: []const []const u8) []const u8 {
+                var out: []const u8 = "[";
+                for (names, 0..) |name, i| {
+                    out = out ++ (if (i == 0) "" else ",") ++ "\"" ++ name ++ "\"";
+                }
+                return out ++ "]";
+            }
+        }.of;
+        const script = "(function (av, all, entries, values, asyncValues, asyncEntries) { const g = globalThis; const A = Array.prototype; " ++
+            "const proto = (n) => { const d = Object.getOwnPropertyDescriptor(g, n); return d && typeof d.value === 'function' ? d.value.prototype : undefined; }; " ++
+            "const own = (p, k) => { const d = Object.getOwnPropertyDescriptor(p, k); return d && d.value; }; " ++
+            "const set = (p, k, v) => { if (typeof v !== 'function') return; if (Object.getOwnPropertyDescriptor(p, k)) Object.defineProperty(p, k, { value: v }); " ++
+            "else Object.defineProperty(p, k, { value: v, writable: true, enumerable: false, configurable: true }); }; " ++
+            "for (const n of av) { const p = proto(n); if (p) set(p, Symbol.iterator, A.values); } " ++
+            "for (const n of all) { const p = proto(n); if (!p) continue; for (const k of ['entries', 'keys', 'values', 'forEach']) if (own(p, k)) set(p, k, A[k]); set(p, Symbol.iterator, A.values); } " ++
+            "for (const n of entries) { const p = proto(n); if (p) set(p, Symbol.iterator, own(p, 'entries')); } " ++
+            "for (const n of values) { const p = proto(n); if (p) set(p, Symbol.iterator, own(p, 'values')); } " ++
+            "for (const n of asyncValues) { const p = proto(n); if (p) set(p, Symbol.asyncIterator, own(p, 'values')); } " ++
+            "for (const n of asyncEntries) { const p = proto(n); if (p) set(p, Symbol.asyncIterator, own(p, 'entries')); } })" ++
+            "(" ++ list(&aliases.array_values) ++ ", " ++ list(&aliases.array_all) ++ ", " ++ list(&aliases.entries) ++ ", " ++
+            list(&aliases.values) ++ ", " ++ list(&aliases.async_values) ++ ", " ++ list(&aliases.async_entries) ++ ")";
+        return script ++ "";
+    }
+}
+
+// Lays the window global's own properties out in Chrome's order. V8's own
+// globals (Object ... isNaN) come first in both; every later one is deleted and
+// redefined in Chrome's order, which moves it to the end. CSS gets a
+// placeholder for Context.installConsole to fill in place. Lightpanda's own
+// extras follow Chrome's. Window's non-configurable attributes (window,
+// document, location, top) were left configurable so they could move; they
+// are sealed here.
+fn windowOrderScript() [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const order = @import("../webapi/generated_interfaces.zig").window_globals;
+        var names: []const u8 = "";
+        for (order) |name| {
+            names = names ++ (if (names.len == 0) "" else ",") ++ "\"" ++ name ++ "\"";
+        }
+        var sealed: []const u8 = "";
+        for (@typeInfo(WindowJsApi).@"struct".decl_names) |decl_name| {
+            const value = @field(WindowJsApi, decl_name);
+            if (@TypeOf(value) == bridge.Accessor and value.deletable == false) {
+                sealed = sealed ++ (if (sealed.len == 0) "" else ",") ++ "\"" ++ decl_name ++ "\"";
+            }
+        }
+        // A namespace of constants is a plain object: read-only, enumerable,
+        // non-configurable members and its own toStringTag.
+        var namespaces: []const u8 = "";
+        for (@import("../webapi/generated_interfaces.zig").constant_namespaces) |ns| {
+            var constants: []const u8 = "";
+            for (ns.constants) |c| {
+                constants = constants ++ std.fmt.comptimePrint("{s}[\"{s}\",{d}]", .{ if (constants.len == 0) "" else ",", c[0], c[1] });
+            }
+            namespaces = namespaces ++ (if (namespaces.len == 0) "" else ",") ++ "[\"" ++ ns.name ++ "\",[" ++ constants ++ "]]";
+        }
+        const script = "(function (order, sealed, namespaces) { const g = globalThis; " ++
+            "Object.defineProperty(g, 'CSS', { value: undefined, writable: true, enumerable: false, configurable: true }); " ++
+            "for (const [name, constants] of namespaces) { const o = {}; " ++
+            "for (const [k, v] of constants) Object.defineProperty(o, k, { value: v, enumerable: true }); " ++
+            "Object.defineProperty(o, Symbol.toStringTag, { value: name, configurable: true }); " ++
+            "Object.defineProperty(g, name, { value: o, writable: true, configurable: true }); } " ++
+            "const own = Object.getOwnPropertyNames(g); const known = new Set(order); " ++
+            "const extra = own.slice(own.indexOf(order[0])).filter((k) => !known.has(k)); " ++
+            "for (const k of order.concat(extra)) { const d = Object.getOwnPropertyDescriptor(g, k); " ++
+            "if (d === undefined || !d.configurable) continue; delete g[k]; " ++
+            "if (sealed.includes(k)) d.configurable = false; Object.defineProperty(g, k, d); } })" ++
+            "([" ++ names ++ "], [" ++ sealed ++ "], [" ++ namespaces ++ "])";
+        return script ++ "";
+    }
+}
+
+// Blink installs a prototype's runtime-enabled members once the interface
+// object exists, so they follow its `constructor` among the prototype's
+// own keys. Meta.constructor_after names the member constructor follows;
+// those declared after it are re-added in order, which moves them past it.
+fn lateMembersScript(comptime JsApi: type) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        var names: []const u8 = "";
+        var seen = false;
+        for (@typeInfo(JsApi).@"struct".decl_names) |decl_name| {
+            if (std.mem.eql(u8, decl_name, JsApi.Meta.constructor_after)) {
+                seen = true;
+                continue;
+            }
+            if (!seen) continue;
+            const value = @field(JsApi, decl_name);
+            const T = @TypeOf(value);
+            const js_name: []const u8 = switch (T) {
+                bridge.Accessor => if (value.static) continue else decl_name,
+                bridge.Function => if (value.static) continue else (value.js_name orelse decl_name),
+                else => continue,
+            };
+            names = names ++ (if (names.len == 0) "" else ",") ++ "\"" ++ js_name ++ "\"";
+        }
+        if (!seen) @compileError(JsApi.Meta.name ++ ": no member named " ++ JsApi.Meta.constructor_after);
+        const script = "(function (P, names) { if (!P) return; for (const k of names) { " ++
+            "const d = Object.getOwnPropertyDescriptor(P, k); if (d) { delete P[k]; Object.defineProperty(P, k, d); } } })" ++
+            "(globalThis." ++ JsApi.Meta.name ++ " && globalThis." ++ JsApi.Meta.name ++ ".prototype, [" ++ names ++ "])";
+        return script ++ "";
+    }
 }
 
 fn hasGatedMember(comptime JsApi: type) bool {
@@ -432,6 +635,8 @@ fn countExternalReferences() comptime_int {
 
     // +1 for unknownWindowPropertyCallback used on Window's global template
     count += 1;
+
+    count += Temporal.callbacks.len;
 
     const wpt_extensions_enabled = lp.build_config.wpt_extensions;
 
@@ -519,6 +724,11 @@ fn collectExternalReferences() *const ExternalReferences {
 
     references[idx] = @bitCast(@intFromPtr(&bridge.unknownWindowPropertyCallback));
     idx += 1;
+
+    for (Temporal.callbacks) |callback| {
+        references[idx] = @bitCast(@intFromPtr(callback));
+        idx += 1;
+    }
 
     const wpt_extensions_enabled = lp.build_config.wpt_extensions;
 
@@ -671,7 +881,10 @@ fn illegalConstructorCallback(raw_info: ?*const v8.FunctionCallbackInfo) callcon
     // `new DOMException()` apart from `new MutationRecord()` in the warning.
     var name_buf: [128]u8 = undefined;
     var name: []const u8 = "<unknown>";
+    // Called without `new`: Chrome says only "Illegal constructor".
+    var constructing = false;
     if (v8.v8__FunctionCallbackInfo__NewTarget(raw_info)) |new_target| {
+        constructing = !v8.v8__Value__IsUndefined(new_target);
         if (v8.v8__Value__IsFunction(new_target)) {
             const func: *const v8.Function = @ptrCast(new_target);
             if (v8.v8__Function__GetName(func)) |name_value| {
@@ -685,7 +898,10 @@ fn illegalConstructorCallback(raw_info: ?*const v8.FunctionCallbackInfo) callcon
     }
     log.info(.js, "Illegal constructor call", .{ .name = name });
 
-    const message = v8.v8__String__NewFromUtf8(isolate, "Illegal Constructor", v8.kNormal, 19);
+    // Chrome's wording.
+    var message_buf: [300]u8 = undefined;
+    const text = if (!constructing) "Illegal constructor" else std.fmt.bufPrint(&message_buf, "Failed to construct '{s}': Illegal constructor", .{name}) catch "Illegal constructor";
+    const message = v8.v8__String__NewFromUtf8(isolate, text.ptr, v8.kNormal, @intCast(text.len));
     const js_exception = v8.v8__Exception__TypeError(message);
 
     _ = v8.v8__Isolate__ThrowException(isolate, js_exception);
@@ -712,14 +928,17 @@ fn protoIndexLookup(comptime JsApi: type) ?u16 {
     @setEvalBranchQuota(100_000);
     comptime {
         const T = JsApi.bridge.type;
-        const F = reflect.Proto(T) orelse return null;
-        // Look up in the provided API list
-        for (JsApis, 0..) |Api, i| {
-            if (Api == F.JsApi) {
-                return i;
+        const F = reflect.Proto(T) orelse {
+            // A parent only JS sees (WebGLObject): no member casts to it
+            if (@hasDecl(JsApi.Meta, "js_proto")) {
+                return bridge.JsApiLookup.getId(JsApi.Meta.js_proto);
             }
+            return null;
+        };
+        if (!bridge.JsApiLookup.has(F.JsApi)) {
+            @compileError("Prototype " ++ @typeName(F.JsApi) ++ " not found in API list");
         }
-        @compileError("Prototype " ++ @typeName(F.JsApi) ++ " not found in API list");
+        return bridge.JsApiLookup.getId(F.JsApi);
     }
 }
 
@@ -736,10 +955,14 @@ fn generateConstructor(comptime JsApi: type, isolate: *v8.Isolate) *const v8.Fun
         }
         break :blk .{ &illegalConstructorCallback, @as(c_int, 0) };
     };
+    // A Web IDL callback interface with constants (NodeFilter) is a plain
+    // function: no `prototype`, and `new` throws "is not a constructor".
+    const callback_interface = comptime @hasDecl(JsApi.Meta, "callback_interface") and JsApi.Meta.callback_interface;
     const template = v8.v8__FunctionTemplate__New__Config(isolate, &.{
         .length = arity,
         .callback = callback,
-        .behavior = v8.kConstructorBehavior_Allow,
+        .data = memberLabel(isolate, traceClass(JsApi)),
+        .behavior = if (callback_interface) v8.kConstructorBehavior_Throw else v8.kConstructorBehavior_Allow,
     }).?;
     {
         const internal_field_count = comptime countInternalFields(JsApi);
@@ -752,7 +975,9 @@ fn generateConstructor(comptime JsApi: type, isolate: *v8.Isolate) *const v8.Fun
     const class_name = v8.v8__String__NewFromUtf8(isolate, name_str.ptr, v8.kNormal, @intCast(name_str.len));
     v8.v8__FunctionTemplate__SetClassName(template, class_name);
     // Web IDL: interface object's `prototype` property is non-writable/non-configurable.
-    v8.v8__FunctionTemplate__ReadOnlyPrototype(template);
+    if (!callback_interface) {
+        v8.v8__FunctionTemplate__ReadOnlyPrototype(template);
+    }
     return template;
 }
 
@@ -765,6 +990,7 @@ fn generateLegacyFactoryFunction(comptime JsApi: type, isolate: *v8.Isolate, int
     const template = v8.v8__FunctionTemplate__New__Config(isolate, &.{
         .length = JsApi.constructor.arity,
         .callback = JsApi.constructor.func,
+        .data = memberLabel(isolate, alias),
         .behavior = v8.kConstructorBehavior_Allow,
     }).?;
     // Inherit so that the objects we construct pass the interface's
@@ -811,11 +1037,105 @@ fn isNamespace(comptime JsApi: type) bool {
 const Unforgeable = struct {
     Owner: type,
     name: [:0]const u8,
-    accessor: bridge.Accessor,
+    member: union(enum) {
+        accessor: bridge.Accessor,
+        function: bridge.Function,
+    },
 };
 
-fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolate, template: *const v8.FunctionTemplate, define_on: ?*const v8.ObjectTemplate) void {
+// The C++ V8 API the C binding doesn't wrap, called by its mangled name. A
+// method's `this` is the pointer the binding hands out (see ptr_to_local in
+// binding.cpp), so it's a C function of that pointer and its arguments. The
+// archive always has them. The prebuilt shared V8 exports them only once
+// relinked (`make relink-v8`), so a shared build looks them up when it runs,
+// and does without where they're missing.
+fn cppApi(comptime T: type, comptime name: [:0]const u8) ?T {
+    if (comptime !lp.build_config.shared_v8) {
+        return @extern(T, .{ .name = name });
+    }
+    // RTLD_DEFAULT: the exe and the libraries it loaded. A few lookups per
+    // isolate, from whichever thread makes it: no cache to guard.
+    const sym = std.c.dlsym(null, name) orelse return null;
+    return @ptrCast(@alignCast(sym));
+}
+
+// void v8::ObjectTemplate::SetCodeLike()
+fn setCodeLike() ?*const fn (*const v8.ObjectTemplate) callconv(.c) void {
+    return cppApi(*const fn (*const v8.ObjectTemplate) callconv(.c) void, "_ZN2v814ObjectTemplate11SetCodeLikeEv");
+}
+
+// v8::ModifyCodeGenerationFromStringsResult: a bool and a MaybeLocal<String>,
+// returned in registers.
+const CodegenResult = extern struct {
+    codegen_allowed: bool,
+    modified_source: ?*const v8.String,
+};
+const CodegenCallback = *const fn (?*const v8.Context, ?*const v8.Value, bool) callconv(.c) CodegenResult;
+
+// void v8::Isolate::SetModifyCodeGenerationFromStringsCallback(callback)
+fn setModifyCodegen() ?*const fn (*v8.Isolate, CodegenCallback) callconv(.c) void {
+    return cppApi(
+        *const fn (*v8.Isolate, CodegenCallback) callconv(.c) void,
+        "_ZN2v87Isolate42SetModifyCodeGenerationFromStringsCallbackEPFNS_37ModifyCodeGenerationFromStringsResultENS_5LocalINS_7ContextEEENS2_INS_5ValueEEEbE",
+    );
+}
+
+const HasInstance = *const fn (*const v8.FunctionTemplate, *const v8.Value) callconv(.c) bool;
+
+// 0: not looked up yet, 1: missing, else the function. Every thread finds the
+// same answer, so racing to store it is harmless.
+var has_instance_fn: std.atomic.Value(usize) = .init(0);
+
+/// bool v8::FunctionTemplate::HasInstance(Local<Value>): whether an object
+/// was made from the template, or one inheriting from it. Null where the
+/// linked V8 doesn't export it.
+pub fn templateHasInstance() ?HasInstance {
+    switch (has_instance_fn.load(.monotonic)) {
+        0 => {},
+        1 => return null,
+        else => |addr| return @ptrFromInt(addr),
+    }
+    const found = cppApi(HasInstance, "_ZN2v816FunctionTemplate11HasInstanceENS_5LocalINS_5ValueEEE");
+    has_instance_fn.store(if (found) |f| @intFromPtr(f) else 1, .monotonic);
+    return found;
+}
+
+/// Whether the linked V8 lets eval() compile a TrustedScript, as Chrome's
+/// does: its class is "code-like", and installCodegenCallback gives its
+/// string.
+pub fn codeLikeSupported() bool {
+    return setCodeLike() != null and setModifyCodegen() != null;
+}
+
+/// V8 asks the callback about each non-string given to eval() (with
+/// is_code_like false there: it's for Function(), which V8 15.5 doesn't
+/// consult). Blink's compiles a TrustedScript's own string, whatever the page
+/// made its toString; anything else goes through unchanged, and eval()
+/// returns it.
+pub fn installCodegenCallback(isolate: *v8.Isolate) void {
+    if (!codeLikeSupported()) return;
+    setModifyCodegen().?(isolate, codegenFromObject);
+}
+
+fn codegenFromObject(_: ?*const v8.Context, source: ?*const v8.Value, _: bool) callconv(.c) CodegenResult {
+    const pass: CodegenResult = .{ .codegen_allowed = true, .modified_source = null };
+    const value = source orelse return pass;
+    if (!v8.v8__Value__IsObject(value)) return pass;
+    const tao = TaggedOpaque.fromObject(@ptrCast(value)) orelse return pass;
+    const script = tao.as(TrustedScript) orelse return pass;
+    const isolate = v8.v8__Isolate__GetCurrent() orelse return pass;
+    const text = script._value;
+    const str = v8.v8__String__NewFromUtf8(isolate, text.ptr, v8.kNormal, @intCast(text.len)) orelse return pass;
+    return .{ .codegen_allowed = true, .modified_source = str };
+}
+
+// Attach JsApi members to its templates: the prototype's, or for a namespace
+// or a [Global] interface the instance's.
+fn attachClass(comptime JsApi: type, isolate: *v8.Isolate, template: *const v8.FunctionTemplate) void {
     const instance = v8.v8__FunctionTemplate__InstanceTemplate(template);
+    if (comptime @hasDecl(JsApi.Meta, "code_like") and JsApi.Meta.code_like) {
+        if (setCodeLike()) |set| set(instance.?);
+    }
     const prototype = v8.v8__FunctionTemplate__PrototypeTemplate(template);
     const signature = v8.v8__Signature__New(isolate, template);
 
@@ -823,7 +1143,23 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
     // of each instance rather than via the prototype, so Object.entries(...)
     // returns them. See https://console.spec.whatwg.org/#console-namespace.
     const own_properties = isNamespace(JsApi);
-    const member_template = if (own_properties) instance else prototype;
+    // Web IDL: a [Global] interface's regular attributes and operations are
+    // properties of the global object itself; its prototype object keeps only
+    // the constants (Window.prototype has TEMPORARY, PERSISTENT, constructor).
+    const member_template = if (own_properties or comptime isGlobalInterface(JsApi)) instance else prototype;
+    const tag_template = if (own_properties) instance else prototype;
+
+    // Set before the members: Chrome's prototypes list @@toStringTag ahead of
+    // @@iterator.
+    if (@hasDecl(JsApi.Meta, "name") or comptime iteratorTag(JsApi) != null) {
+        const js_name = v8.v8__Symbol__GetToStringTag(isolate);
+        // Namespace objects override the class string (e.g. console's is
+        // "console", not "Console").
+        const tag = comptime if (iteratorTag(JsApi)) |t| t else if (@hasDecl(JsApi.Meta, "class_string")) JsApi.Meta.class_string else JsApi.Meta.name;
+        const js_value = v8.v8__String__NewFromUtf8(isolate, tag.ptr, v8.kNormal, @intCast(tag.len));
+        // Interfaces inherit tags from prototypes; namespaces keep own tags.
+        v8.v8__Template__Set(@ptrCast(tag_template), js_name, js_value, v8.ReadOnly + v8.DontEnum);
+    }
 
     const decl_names = @typeInfo(JsApi).@"struct".decl_names;
     var has_named_index_getter = false;
@@ -834,44 +1170,49 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
         const value = @field(JsApi, name);
         const definition = @TypeOf(value);
 
-        if (comptime flatten) {
-            // [Global] flattening only mirrors non-static accessors/methods onto itself
-            switch (definition) {
-                bridge.Accessor, bridge.Function => if (value.static) continue,
-                else => continue,
-            }
-        }
-
         switch (definition) {
             bridge.Accessor => {
                 if (value.wpt_only and wpt_extensions_enabled == false) {
                     continue;
                 }
-
                 if (comptime value.unforgeable) {
                     // this accessor will be handled in the unforgeables loop
                     // later in this function.
                     continue;
                 }
+                // Window's non-configurable attributes start out configurable
+                // so that windowOrderScript can move them; it seals them.
+                var accessor = value;
+                if (comptime JsApi == WindowJsApi) {
+                    accessor.deletable = true;
+                }
                 // Namespaces keep accessors as own properties too, as they
                 // do functions (e.g. Object.keys(window.chrome) lists `app`).
-                attachAccessorProperty(name, value, isolate, template, signature, define_on orelse member_template);
+                // An inline loop can't `continue` on a runtime condition.
+                if (if (value.when) |when| when() else true) {
+                    attachAccessorProperty(traceClass(JsApi), name, accessor, isolate, template, signature, member_template);
+                }
             },
             bridge.Function => {
                 if (value.wpt_only and wpt_extensions_enabled == false) {
+                    continue;
+                }
+                if (comptime value.unforgeable) {
+                    // attached in the unforgeables loop, with the accessors
                     continue;
                 }
 
                 // For non-static functions, use the signature to validate the
                 // receiver, unless the operation has to reject rather than throw.
                 const func_signature = if (value.static or value.rejects_bad_receiver) null else signature;
+                // A member may override its JS-visible name (see Response.json_static)
+                const fn_name = value.js_name orelse name;
                 const function_template = v8.v8__FunctionTemplate__New__Config(isolate, &.{
                     .callback = value.func,
+                    .data = memberLabel(isolate, traceClass(JsApi) ++ "." ++ fn_name),
                     .length = value.arity,
                     .signature = func_signature,
                 }).?;
-                // A member may override its JS-visible name (see Response.json_static)
-                const fn_name = value.js_name orelse name;
                 const js_name = v8.v8__String__NewFromUtf8(isolate, fn_name.ptr, v8.kNormal, @intCast(fn_name.len));
                 v8.v8__FunctionTemplate__SetClassName(function_template, js_name);
                 if (value.static and !own_properties) {
@@ -879,7 +1220,7 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
                 } else {
                     // Web IDL: operations on the interface prototype object
                     // (and mirrored onto [Global] instances) are enumerable.
-                    v8.v8__Template__Set(@ptrCast(define_on orelse member_template), js_name, @ptrCast(function_template), v8.None);
+                    v8.v8__Template__Set(@ptrCast(member_template), js_name, @ptrCast(function_template), v8.None);
                 }
             },
             bridge.Indexed => {
@@ -944,34 +1285,32 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
         }
     }
 
-    if (comptime flatten == false) {
-        inline for (unforgeables) |u| {
-            if (comptime bridge.inheritsOrIs(JsApi, u.Owner)) {
-                // unforgeables attributes aren't only applied directly on the
-                // instance, they're also applied directly on every child instance
-                attachAccessorProperty(u.name, u.accessor, isolate, template, signature, instance);
+    inline for (unforgeables) |u| {
+        if (comptime bridge.inheritsOrIs(JsApi, u.Owner)) {
+            // unforgeables attributes aren't only applied directly on the
+            // instance, they're also applied directly on every child instance
+            switch (u.member) {
+                .accessor => |accessor| attachAccessorProperty(traceClass(JsApi), u.name, accessor, isolate, template, signature, instance),
+                // Web IDL: an unforgeable operation is read-only and
+                // non-configurable.
+                .function => |function| {
+                    const function_template = v8.v8__FunctionTemplate__New__Config(isolate, &.{
+                        .callback = function.func,
+                        .data = memberLabel(isolate, traceClass(u.Owner) ++ "." ++ u.name),
+                        .length = function.arity,
+                        .signature = signature,
+                    }).?;
+                    const js_name = v8.v8__String__NewFromUtf8(isolate, u.name.ptr, v8.kNormal, @intCast(u.name.len));
+                    v8.v8__FunctionTemplate__SetClassName(function_template, js_name);
+                    v8.v8__Template__Set(@ptrCast(instance), js_name, @ptrCast(function_template), v8.ReadOnly + v8.DontDelete);
+                },
             }
         }
-    }
-
-    // Flattening mirrors members onto a global, not per-interface setup.
-    if (comptime flatten) {
-        return;
     }
 
     if (@hasDecl(JsApi.Meta, "htmldda")) {
         v8.v8__ObjectTemplate__MarkAsUndetectable(instance);
         v8.v8__ObjectTemplate__SetCallAsFunctionHandler(instance, JsApi.Meta.callable.func);
-    }
-
-    if (@hasDecl(JsApi.Meta, "name")) {
-        const js_name = v8.v8__Symbol__GetToStringTag(isolate);
-        // Namespace objects override the class string (e.g. console's is
-        // "console", not "Console").
-        const tag = if (@hasDecl(JsApi.Meta, "class_string")) JsApi.Meta.class_string else JsApi.Meta.name;
-        const js_value = v8.v8__String__NewFromUtf8(isolate, tag.ptr, v8.kNormal, @intCast(tag.len));
-        // Interfaces inherit tags from prototypes; namespaces keep own tags.
-        v8.v8__Template__Set(@ptrCast(member_template), js_name, js_value, v8.ReadOnly + v8.DontEnum);
     }
 
     // @LOG-UNKNOWN-PROPERTY
@@ -995,17 +1334,26 @@ fn attachClass(comptime JsApi: type, comptime flatten: bool, isolate: *v8.Isolat
 
 // The chain of interface types reachable from a [Global] interface via WebIDL
 // inheritance, e.g. Window -> [Window.JsApi, EventTarget.JsApi].
-fn globalScopeChain(comptime GlobalScopeApi: type) []const type {
-    comptime {
-        var chain: []const type = &[_]type{};
-        var JsApi = GlobalScopeApi;
-        while (true) {
-            chain = chain ++ &[_]type{JsApi};
-            const proto_index = protoIndexLookup(JsApi) orelse break;
-            JsApi = JsApis[proto_index];
-        }
-        return chain;
-    }
+const WindowJsApi = @import("../webapi/Window.zig").JsApi;
+
+/// The interfaces whose single instance is a realm's global object. Only the
+/// most-derived one counts: like Chrome, WorkerGlobalScope keeps its members
+/// on WorkerGlobalScope.prototype, and EventTarget is never flattened.
+fn isGlobalInterface(comptime JsApi: type) bool {
+    return JsApi == WindowJsApi or
+        JsApi == @import("../webapi/DedicatedWorkerGlobalScope.zig").JsApi or
+        JsApi == @import("../webapi/SharedWorkerGlobalScope.zig").JsApi or
+        JsApi == @import("../webapi/ServiceWorkerGlobalScope.zig").JsApi;
+}
+
+fn windowPropertiesTemplate(isolate: *v8.Isolate) *const v8.FunctionTemplate {
+    const template = v8.v8__FunctionTemplate__New__DEFAULT(isolate).?;
+    const name = "WindowProperties";
+    const js_name = v8.v8__String__NewFromUtf8(isolate, name.ptr, v8.kNormal, name.len);
+    v8.v8__FunctionTemplate__SetClassName(template, js_name);
+    const prototype = v8.v8__FunctionTemplate__PrototypeTemplate(template);
+    v8.v8__Template__Set(@ptrCast(prototype), v8.v8__Symbol__GetToStringTag(isolate), js_name, v8.ReadOnly + v8.DontEnum);
+    return template;
 }
 
 // Every [LegacyUnforgeable] accessor. We collect this once so we don't need to
@@ -1017,24 +1365,35 @@ const unforgeables: []const Unforgeable = blk: {
         for (@typeInfo(Api).@"struct".decl_names) |decl_name| {
             const value = @field(Api, decl_name);
             if (@TypeOf(value) == bridge.Accessor and value.unforgeable and !value.static) {
-                list = list ++ &[_]Unforgeable{.{ .Owner = Api, .name = decl_name, .accessor = value }};
+                list = list ++ &[_]Unforgeable{.{ .Owner = Api, .name = decl_name, .member = .{ .accessor = value } }};
+            } else if (@TypeOf(value) == bridge.Function and value.unforgeable and !value.static) {
+                list = list ++ &[_]Unforgeable{.{ .Owner = Api, .name = decl_name, .member = .{ .function = value } }};
             }
         }
     }
     break :blk list;
 };
 
-// Attach JsApi members to a template (public for reuse). This is called on all
-// types. But, for globals (window, WGS) it's called twice. The first time, it's
-// called like any other interface. The 2nd time, it's called with flatten == true
-// and define_on != null. This is the "flattening" pass, and it defines all of
-// the functions/accessors on directly on the global instance. Thus, globals have
-// it defined on both their prototype (first pass) and their own instance (2nd pass).
-fn attachAccessorProperty(comptime name: [:0]const u8, value: bridge.Accessor, isolate: *v8.Isolate, template: *const v8.FunctionTemplate, signature: anytype, target: anytype) void {
+/// An operation's callback carries its "Interface.member" label (a
+/// constructor's, "Interface") as its data: Caller names it in a missing
+/// argument's TypeError, and -Dapi_trace prints it the first time it runs.
+fn memberLabel(isolate: *v8.Isolate, comptime label: []const u8) ?*const v8.Value {
+    return @ptrCast(v8.v8__String__NewFromUtf8(isolate, label.ptr, v8.kNormal, @intCast(label.len)));
+}
+
+fn traceClass(comptime JsApi: type) []const u8 {
+    // A namespace's JS name (CSS, console) can differ from its Meta.name.
+    if (@hasDecl(JsApi.Meta, "namespace") and @hasDecl(JsApi.Meta, "class_string")) return JsApi.Meta.class_string;
+    return if (@hasDecl(JsApi.Meta, "name")) JsApi.Meta.name else @typeName(JsApi);
+}
+
+fn attachAccessorProperty(comptime class: []const u8, comptime name: [:0]const u8, value: bridge.Accessor, isolate: *v8.Isolate, template: *const v8.FunctionTemplate, signature: anytype, target: anytype) void {
     const js_name = v8.v8__String__NewFromUtf8(isolate, name.ptr, v8.kNormal, @intCast(name.len));
     const getter_signature = if (value.static) null else signature;
     const getter_callback = v8.v8__FunctionTemplate__New__Config(isolate, &.{
         .callback = value.getter,
+        // "?" marks a getter, as "=" does a setter.
+        .data = memberLabel(isolate, class ++ "." ++ name ++ "?"),
         .signature = getter_signature,
     }).?;
     // WebIDL: getter function's .name should be "get X"
@@ -1045,6 +1404,7 @@ fn attachAccessorProperty(comptime name: [:0]const u8, value: bridge.Accessor, i
     const setter_callback = if (value.setter) |setter| blk: {
         const cb = v8.v8__FunctionTemplate__New__Config(isolate, &.{
             .callback = setter,
+            .data = memberLabel(isolate, class ++ "." ++ name ++ "="),
             .signature = getter_signature,
             .length = 1,
         }).?;
@@ -1060,6 +1420,9 @@ fn attachAccessorProperty(comptime name: [:0]const u8, value: bridge.Accessor, i
     }
     if (value.deletable == false) {
         attribute |= v8.DontDelete;
+    }
+    if (value.enumerable == false) {
+        attribute |= v8.DontEnum;
     }
 
     if (value.static) {

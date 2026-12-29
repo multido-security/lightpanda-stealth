@@ -20,18 +20,19 @@ const std = @import("std");
 
 const js = @import("../js/js.zig");
 const Frame = @import("../Frame.zig");
-const text_measure = @import("../text_measure.zig");
+const Layout = @import("../layout/Layout.zig");
 
 const Node = @import("Node.zig");
 const DOMRect = @import("DOMRect.zig");
 const AbstractRange = @import("AbstractRange.zig");
+const NodeRange = @import("NodeRange.zig");
 const DocumentFragment = @import("DocumentFragment.zig");
 
 const Range = @This();
 
-pub const Proto = AbstractRange;
+pub const Proto = NodeRange;
 
-_proto: *AbstractRange,
+_proto: *NodeRange,
 
 pub fn init(frame: *Frame) !*Range {
     return initIn(frame.document.asNode(), frame);
@@ -44,17 +45,38 @@ pub fn initIn(container: *Node, frame: *Frame) !*Range {
     const arena = try frame.getArena(.medium, "Range");
     errdefer arena.release();
     const range = try frame._factory.abstractRange(arena, Range{ ._proto = undefined }, frame);
-    range._proto._start_container = container;
-    range._proto._end_container = container;
+    range._proto._proto._start_container = container;
+    range._proto._proto._end_container = container;
     return range;
 }
 
 pub fn asAbstractRange(self: *Range) *AbstractRange {
-    return self._proto;
+    return self._proto._proto;
 }
 
 fn getCommonAncestorContainer(self: *const Range) *Node {
-    return self._proto.getCommonAncestorContainer();
+    return self._proto._proto.getCommonAncestorContainer();
+}
+
+// setStart and setEnd from JS, with Blink's reason for an offset past the end.
+fn setStartChecked(self: *Range, node: *Node, offset: u32, frame: *const Frame) !void {
+    try checkOffset(node, offset, frame);
+    return self.setStart(node, offset);
+}
+
+fn setEndChecked(self: *Range, node: *Node, offset: u32, frame: *const Frame) !void {
+    try checkOffset(node, offset, frame);
+    return self.setEnd(node, offset);
+}
+
+fn checkOffset(node: *Node, offset: u32, frame: *const Frame) !void {
+    if (node._type == .document_type or offset <= node.getLength()) {
+        return;
+    }
+    if (node._type == .cdata) {
+        return frame.js.fail(error.IndexSizeError, "The offset {d} is larger than the node's length ({d}).", .{ offset, node.getLength() });
+    }
+    return frame.js.fail(error.IndexSizeError, "There is no child at offset {d}.", .{offset});
 }
 
 pub fn setStart(self: *Range, node: *Node, offset: u32) !void {
@@ -66,15 +88,15 @@ pub fn setStart(self: *Range, node: *Node, offset: u32) !void {
         return error.IndexSizeError;
     }
 
-    self._proto._start_container = node;
-    self._proto._start_offset = offset;
+    self._proto._proto._start_container = node;
+    self._proto._proto._start_offset = offset;
 
     // If start is now after end, or nodes are in different trees, collapse to start
-    const end_root = self._proto._end_container.getRootNode(.{});
+    const end_root = self._proto._proto._end_container.getRootNode(.{});
     const start_root = node.getRootNode(.{});
-    if (end_root != start_root or self._proto.isStartAfterEnd()) {
-        self._proto._end_container = self._proto._start_container;
-        self._proto._end_offset = self._proto._start_offset;
+    if (end_root != start_root or self._proto._proto.isStartAfterEnd()) {
+        self._proto._proto._end_container = self._proto._proto._start_container;
+        self._proto._proto._end_offset = self._proto._proto._start_offset;
     }
 }
 
@@ -88,15 +110,15 @@ pub fn setEnd(self: *Range, node: *Node, offset: u32) !void {
         return error.IndexSizeError;
     }
 
-    self._proto._end_container = node;
-    self._proto._end_offset = offset;
+    self._proto._proto._end_container = node;
+    self._proto._proto._end_offset = offset;
 
     // If end is now before start, or nodes are in different trees, collapse to end
-    const start_root = self._proto._start_container.getRootNode(.{});
+    const start_root = self._proto._proto._start_container.getRootNode(.{});
     const end_root = node.getRootNode(.{});
-    if (start_root != end_root or self._proto.isStartAfterEnd()) {
-        self._proto._start_container = self._proto._end_container;
-        self._proto._start_offset = self._proto._end_offset;
+    if (start_root != end_root or self._proto._proto.isStartAfterEnd()) {
+        self._proto._proto._start_container = self._proto._proto._end_container;
+        self._proto._proto._start_offset = self._proto._proto._end_offset;
     }
 }
 
@@ -140,17 +162,24 @@ fn selectNodeContents(self: *Range, node: *Node) !void {
 pub fn collapse(self: *Range, to_start: ?bool) void {
     // Per spec, toStart defaults to false: collapse to the end point.
     if (to_start orelse false) {
-        self._proto._end_container = self._proto._start_container;
-        self._proto._end_offset = self._proto._start_offset;
+        self._proto._proto._end_container = self._proto._proto._start_container;
+        self._proto._proto._end_offset = self._proto._proto._start_offset;
     } else {
-        self._proto._start_container = self._proto._end_container;
-        self._proto._start_offset = self._proto._end_offset;
+        self._proto._proto._start_container = self._proto._proto._end_container;
+        self._proto._proto._start_offset = self._proto._proto._end_offset;
     }
 }
 
 pub fn detach(_: *Range) void {
     // Legacy no-op method kept for backwards compatibility
     // Modern spec: "The detach() method must do nothing."
+}
+
+// Blink's non-standard expand(unit): grows the range to the enclosing word,
+// sentence, block or document. Without text segmentation it leaves the
+// range as it is; like Chrome, an unknown unit is ignored.
+fn expand(_: *Range, unit: ?[]const u8) void {
+    _ = unit;
 }
 
 fn compareBoundaryPoints(self: *const Range, how_raw: i32, source_range: *const Range) !i16 {
@@ -165,8 +194,8 @@ fn compareBoundaryPoints(self: *const Range, how_raw: i32, source_range: *const 
     }
 
     // If the two ranges' root is different, throw WrongDocumentError
-    const this_root = self._proto._start_container.getRootNode(.{});
-    const source_root = source_range._proto._start_container.getRootNode(.{});
+    const this_root = self._proto._proto._start_container.getRootNode(.{});
+    const source_root = source_range._proto._proto._start_container.getRootNode(.{});
     if (this_root != source_root) {
         return error.WrongDocument;
     }
@@ -174,28 +203,28 @@ fn compareBoundaryPoints(self: *const Range, how_raw: i32, source_range: *const 
     // Determine which boundary points to compare based on how parameter
     const result = switch (how) {
         0 => AbstractRange.compareBoundaryPoints( // START_TO_START
-            self._proto._start_container,
-            self._proto._start_offset,
-            source_range._proto._start_container,
-            source_range._proto._start_offset,
+            self._proto._proto._start_container,
+            self._proto._proto._start_offset,
+            source_range._proto._proto._start_container,
+            source_range._proto._proto._start_offset,
         ),
         1 => AbstractRange.compareBoundaryPoints( // START_TO_END
-            self._proto._end_container,
-            self._proto._end_offset,
-            source_range._proto._start_container,
-            source_range._proto._start_offset,
+            self._proto._proto._end_container,
+            self._proto._proto._end_offset,
+            source_range._proto._proto._start_container,
+            source_range._proto._proto._start_offset,
         ),
         2 => AbstractRange.compareBoundaryPoints( // END_TO_END
-            self._proto._end_container,
-            self._proto._end_offset,
-            source_range._proto._end_container,
-            source_range._proto._end_offset,
+            self._proto._proto._end_container,
+            self._proto._proto._end_offset,
+            source_range._proto._proto._end_container,
+            source_range._proto._proto._end_offset,
         ),
         3 => AbstractRange.compareBoundaryPoints( // END_TO_START
-            self._proto._start_container,
-            self._proto._start_offset,
-            source_range._proto._end_container,
-            source_range._proto._end_offset,
+            self._proto._proto._start_container,
+            self._proto._proto._start_offset,
+            source_range._proto._proto._end_container,
+            source_range._proto._proto._end_offset,
         ),
         else => unreachable,
     };
@@ -210,7 +239,7 @@ fn compareBoundaryPoints(self: *const Range, how_raw: i32, source_range: *const 
 pub fn comparePoint(self: *const Range, node: *Node, offset: u32) !i16 {
     // Check if node is in a different tree than the range
     const node_root = node.getRootNode(.{});
-    const start_root = self._proto._start_container.getRootNode(.{});
+    const start_root = self._proto._proto._start_container.getRootNode(.{});
     if (node_root != start_root) {
         return error.WrongDocument;
     }
@@ -227,8 +256,8 @@ pub fn comparePoint(self: *const Range, node: *Node, offset: u32) !i16 {
     const cmp_start = AbstractRange.compareBoundaryPoints(
         node,
         offset,
-        self._proto._start_container,
-        self._proto._start_offset,
+        self._proto._proto._start_container,
+        self._proto._proto._start_offset,
     );
 
     if (cmp_start == .before) {
@@ -238,8 +267,8 @@ pub fn comparePoint(self: *const Range, node: *Node, offset: u32) !i16 {
     const cmp_end = AbstractRange.compareBoundaryPoints(
         node,
         offset,
-        self._proto._end_container,
-        self._proto._end_offset,
+        self._proto._proto._end_container,
+        self._proto._proto._end_offset,
     );
 
     return if (cmp_end == .after) 1 else 0;
@@ -248,7 +277,7 @@ pub fn comparePoint(self: *const Range, node: *Node, offset: u32) !i16 {
 fn isPointInRange(self: *const Range, node: *Node, offset: u32) !bool {
     // If node's root is different from the context object's root, return false
     const node_root = node.getRootNode(.{});
-    const start_root = self._proto._start_container.getRootNode(.{});
+    const start_root = self._proto._proto._start_container.getRootNode(.{});
     if (node_root != start_root) {
         return false;
     }
@@ -266,8 +295,8 @@ fn isPointInRange(self: *const Range, node: *Node, offset: u32) !bool {
     const cmp_start = AbstractRange.compareBoundaryPoints(
         node,
         offset,
-        self._proto._start_container,
-        self._proto._start_offset,
+        self._proto._proto._start_container,
+        self._proto._proto._start_offset,
     );
 
     if (cmp_start == .before) {
@@ -277,8 +306,8 @@ fn isPointInRange(self: *const Range, node: *Node, offset: u32) !bool {
     const cmp_end = AbstractRange.compareBoundaryPoints(
         node,
         offset,
-        self._proto._end_container,
-        self._proto._end_offset,
+        self._proto._proto._end_container,
+        self._proto._proto._end_offset,
     );
 
     return cmp_end != .after;
@@ -287,7 +316,7 @@ fn isPointInRange(self: *const Range, node: *Node, offset: u32) !bool {
 pub fn intersectsNode(self: *const Range, node: *Node) bool {
     // If node's root is different from the context object's root, return false
     const node_root = node.getRootNode(.{});
-    const start_root = self._proto._start_container.getRootNode(.{});
+    const start_root = self._proto._proto._start_container.getRootNode(.{});
     if (node_root != start_root) {
         return false;
     }
@@ -308,15 +337,15 @@ pub fn intersectsNode(self: *const Range, node: *Node) bool {
     const before_end = AbstractRange.compareBoundaryPoints(
         parent,
         offset,
-        self._proto._end_container,
-        self._proto._end_offset,
+        self._proto._proto._end_container,
+        self._proto._proto._end_offset,
     );
 
     const after_start = AbstractRange.compareBoundaryPoints(
         parent,
         offset + 1,
-        self._proto._start_container,
-        self._proto._start_offset,
+        self._proto._proto._start_container,
+        self._proto._proto._start_offset,
     );
 
     if (before_end == .before and after_start == .after) {
@@ -332,22 +361,22 @@ fn cloneRange(self: *const Range, frame: *Frame) !*Range {
     errdefer arena.release();
 
     const clone = try frame._factory.abstractRange(arena, Range{ ._proto = undefined }, frame);
-    clone._proto._end_offset = self._proto._end_offset;
-    clone._proto._start_offset = self._proto._start_offset;
-    clone._proto._end_container = self._proto._end_container;
-    clone._proto._start_container = self._proto._start_container;
+    clone._proto._proto._end_offset = self._proto._proto._end_offset;
+    clone._proto._proto._start_offset = self._proto._proto._start_offset;
+    clone._proto._proto._end_container = self._proto._proto._end_container;
+    clone._proto._proto._start_container = self._proto._proto._start_container;
     return clone;
 }
 
 fn insertNode(self: *Range, node: *Node, frame: *Frame) !void {
     // Insert node at the start of the range
-    const container = self._proto._start_container;
-    const offset = self._proto._start_offset;
+    const container = self._proto._proto._start_container;
+    const offset = self._proto._proto._start_offset;
 
     // Per spec: if range is collapsed, end offset should extend to include
     // the inserted node. Capture before insertion since live range updates
     // in the insert path will adjust non-collapsed ranges automatically.
-    const was_collapsed = self._proto.getCollapsed();
+    const was_collapsed = self._proto._proto.getCollapsed();
 
     if (container.is(Node.CData)) |_| {
         // If container is a text node, we need to split it
@@ -379,7 +408,7 @@ fn insertNode(self: *Range, node: *Node, frame: *Frame) !void {
     // Per spec step 11: if range was collapsed, extend end to include inserted node.
     // Non-collapsed ranges are already handled by the live range update in the insert path.
     if (was_collapsed) {
-        self._proto._end_offset = self._proto._start_offset + 1;
+        self._proto._proto._end_offset = self._proto._proto._start_offset + 1;
     }
 }
 
@@ -394,15 +423,15 @@ fn byteOffset(data: []const u8, utf16_offset: u32) usize {
 }
 
 pub fn deleteContents(self: *Range, frame: *Frame) !void {
-    if (self._proto.getCollapsed()) {
+    if (self._proto._proto.getCollapsed()) {
         return;
     }
     frame.domChanged();
 
-    const start_node = self._proto._start_container;
-    const start_offset = self._proto._start_offset;
-    const end_node = self._proto._end_container;
-    const end_offset = self._proto._end_offset;
+    const start_node = self._proto._proto._start_container;
+    const start_offset = self._proto._proto._start_offset;
+    const end_node = self._proto._proto._end_container;
+    const end_offset = self._proto._proto._end_offset;
 
     // Same CharacterData container: replace the data in place.
     if (start_node == end_node) {
@@ -416,7 +445,7 @@ pub fn deleteContents(self: *Range, frame: *Frame) !void {
 
     // Contained nodes whose parent isn't also contained, in tree order.
     var to_remove: std.ArrayList(*Node) = .empty;
-    try self.collectContained(self._proto.getCommonAncestorContainer(), &to_remove, frame.call_arena);
+    try self.collectContained(self._proto._proto.getCommonAncestorContainer(), &to_remove, frame.call_arena);
 
     // Where the collapsed range ends up: the start point if the start node
     // is an inclusive ancestor of the end node; otherwise just after the
@@ -460,7 +489,7 @@ fn collectContained(self: *const Range, node: *Node, list: *std.ArrayList(*Node)
     while (it.next()) |c| {
         if (self.nodeContained(c)) {
             try list.append(arena, c);
-        } else if (c.contains(self._proto._start_container) or c.contains(self._proto._end_container)) {
+        } else if (c.contains(self._proto._proto._start_container) or c.contains(self._proto._proto._end_container)) {
             // A non-contained child either straddles a boundary point or lies
             // entirely outside the range; only the former can have contained
             // descendants, so don't descend into the rest.
@@ -472,24 +501,24 @@ fn collectContained(self: *const Range, node: *Node, list: *std.ArrayList(*Node)
 fn nodeContained(self: *const Range, node: *Node) bool {
     return containedBetween(
         node,
-        self._proto._start_container,
-        self._proto._start_offset,
-        self._proto._end_container,
-        self._proto._end_offset,
+        self._proto._proto._start_container,
+        self._proto._proto._start_offset,
+        self._proto._proto._end_container,
+        self._proto._proto._end_offset,
     );
 }
 
 fn cloneContents(self: *const Range, frame: *Frame) !*DocumentFragment {
-    const fragment = try DocumentFragment.init(self._proto._start_container.getDocument(frame), frame);
-    if (self._proto.getCollapsed()) return fragment;
+    const fragment = try DocumentFragment.init(self._proto._proto._start_container.getDocument(frame), frame);
+    if (self._proto._proto.getCollapsed()) return fragment;
 
     try cloneContentsBetween(
         frame,
         fragment.asNode(),
-        self._proto._start_container,
-        self._proto._start_offset,
-        self._proto._end_container,
-        self._proto._end_offset,
+        self._proto._proto._start_container,
+        self._proto._proto._start_offset,
+        self._proto._proto._end_container,
+        self._proto._proto._end_offset,
     );
     return fragment;
 }
@@ -561,15 +590,15 @@ fn containedBetween(node: *Node, start_node: *Node, start_offset: u32, end_node:
 }
 
 fn extractContents(self: *Range, frame: *Frame) !*DocumentFragment {
-    const fragment = try DocumentFragment.init(self._proto._start_container.getDocument(frame), frame);
-    if (self._proto.getCollapsed()) return fragment;
+    const fragment = try DocumentFragment.init(self._proto._proto._start_container.getDocument(frame), frame);
+    if (self._proto._proto.getCollapsed()) return fragment;
 
     frame.domChanged();
 
-    const start_node = self._proto._start_container;
-    const start_offset = self._proto._start_offset;
-    const end_node = self._proto._end_container;
-    const end_offset = self._proto._end_offset;
+    const start_node = self._proto._proto._start_container;
+    const start_offset = self._proto._proto._start_offset;
+    const end_node = self._proto._proto._end_container;
+    const end_offset = self._proto._proto._end_offset;
 
     // Where the range collapses to afterwards; same rule as deleteContents.
     var new_node = start_node;
@@ -683,7 +712,7 @@ fn surroundContents(self: *Range, new_parent: *Node, frame: *Frame) !void {
 }
 
 fn createContextualFragment(self: *const Range, html: []const u8, frame: *Frame) !*DocumentFragment {
-    var context_node = self._proto._start_container;
+    var context_node = self._proto._proto._start_container;
 
     // If start container is a text node, use its parent as context
     if (context_node.is(Node.CData)) |_| {
@@ -733,12 +762,12 @@ pub fn toSelectionString(self: *const Range, frame: *Frame) ![]const u8 {
 }
 
 fn writeTextContent(self: *const Range, writer: *std.Io.Writer, skip_inert: ?*const Frame) !void {
-    if (self._proto.getCollapsed()) return;
+    if (self._proto._proto.getCollapsed()) return;
 
-    const start_node = self._proto._start_container;
-    const end_node = self._proto._end_container;
-    const start_offset = self._proto._start_offset;
-    const end_offset = self._proto._end_offset;
+    const start_node = self._proto._proto._start_container;
+    const end_node = self._proto._proto._end_container;
+    const start_offset = self._proto._proto._start_offset;
+    const end_offset = self._proto._proto._end_offset;
 
     // Same text node — just substring
     if (start_node == end_node) {
@@ -753,7 +782,7 @@ fn writeTextContent(self: *const Range, writer: *std.Io.Writer, skip_inert: ?*co
         }
     }
 
-    const root = self._proto.getCommonAncestorContainer();
+    const root = self._proto._proto.getCommonAncestorContainer();
 
     // Partial start: if start container is a text node, write from offset to end
     if (start_node.is(Node.CData)) |cdata| {
@@ -838,13 +867,13 @@ pub fn getBoundingClientRect(self: *const Range, frame: *Frame) !*DOMRect {
 // One rect per selected element whose parent isn't selected, and one per
 // selected piece of text, including text inside those elements.
 fn getClientRects(self: *const Range, frame: *Frame) ![]*DOMRect {
-    if (self._proto.getCollapsed()) {
+    if (self._proto._proto.getCollapsed()) {
         return &.{};
     }
-    const start_node = self._proto._start_container;
-    const end_node = self._proto._end_container;
-    const start_offset = self._proto._start_offset;
-    const end_offset = self._proto._end_offset;
+    const start_node = self._proto._proto._start_container;
+    const end_node = self._proto._proto._end_container;
+    const start_offset = self._proto._proto._start_offset;
+    const end_offset = self._proto._proto._end_offset;
 
     var rects: std.ArrayList(*DOMRect) = .empty;
 
@@ -859,7 +888,7 @@ fn getClientRects(self: *const Range, frame: *Frame) ![]*DOMRect {
         try appendTextRect(&rects, cdata, start_offset, null, frame);
     }
 
-    const root = self._proto.getCommonAncestorContainer();
+    const root = self._proto._proto.getCommonAncestorContainer();
     var current: ?*Node = if (start_node.is(Node.CData) != null)
         nextInTreeOrder(start_node, root)
     else
@@ -891,9 +920,7 @@ fn getClientRects(self: *const Range, frame: *Frame) ![]*DOMRect {
             continue;
         }
         covering = node;
-        if (el.isVisible(frame)) {
-            try rects.append(frame.local_arena, try DOMRect.create(el.boundingClientRectValuesForVisible(frame), frame._factory));
-        }
+        try rects.appendSlice(frame.local_arena, try el.getClientRects(frame));
     }
 
     if (start_node != end_node) {
@@ -904,118 +931,54 @@ fn getClientRects(self: *const Range, frame: *Frame) ![]*DOMRect {
     return rects.items;
 }
 
-// The rect of cdata's text between two UTF-16 offsets; a null end is its end.
+// The rects of cdata's text between two UTF-16 offsets, one per line; a null
+// end is its end.
 fn appendTextRect(rects: *std.ArrayList(*DOMRect), cdata: *Node.CData, start: u32, end: ?u32, frame: *Frame) !void {
     if (isCommentOrPI(cdata)) {
         return;
     }
-    const parent = cdata.asNode().parentNode() orelse return;
-    const element = layoutElement(parent) orelse return;
+    const node = cdata.asNode();
+    const owner = (node.ownerDocument(frame) orelse return)._frame orelse return;
+    const l = Layout.of(owner) orelse return;
+    const box = l.textBox(node) orelse return;
     const data = cdata.getData().str();
     const s = byteOffset(data, start);
     const e = if (end) |offset| byteOffset(data, offset) else data.len;
-    const rect = measureText(element, data[s..e], frame) orelse return;
-    try rects.append(frame.local_arena, try DOMRect.create(rect, frame._factory));
+    var list: std.ArrayList(Layout.Rect) = .empty;
+    try l.textRects(owner, box, @intCast(s), @intCast(e), &list, frame.local_arena);
+    for (list.items) |r| {
+        try rects.append(frame.local_arena, try DOMRect.create(.{ .x = r.x, .y = r.y, .width = r.w, .height = r.h }, frame._factory));
+    }
 }
 
 // null when nothing in the range has a box
 fn clientRect(self: *const Range, frame: *Frame) !?DOMRect.Data {
-    if (self._proto.getCollapsed()) {
+    if (self._proto._proto.getCollapsed()) {
         return null;
     }
-
-    if (self.textParent()) |parent| {
-        // The range is over text that is covered by a single element
-        return measureText(parent, try self.toString(frame), frame);
+    // The union of its client rects.
+    const rects = try self.getClientRects(frame);
+    var out: ?DOMRect.Data = null;
+    for (rects) |r| {
+        const d = dataOf(r);
+        if (d.width == 0 and d.height == 0) continue;
+        out = if (out) |u| unite(u, d) else d;
     }
-    const element = self.getContainerElement(frame) orelse return null;
-    if (element.isVisible(frame) == false) {
-        return null;
-    }
-    return element.boundingClientRectValuesForVisible(frame);
+    if (out == null and rects.len > 0) out = dataOf(rects[0]);
+    return out;
 }
 
-// null if the range is contained within a single element
-fn textParent(self: *const Range) ?*Node.Element {
-    const start = self._proto._start_container;
-    const end = self._proto._end_container;
-    const start_is_text = start.is(Node.CData) != null;
-    const end_is_text = end.is(Node.CData) != null;
-
-    const parent = (if (start_is_text) start.parentNode() else start) orelse return null;
-    const end_parent = (if (end_is_text) end.parentNode() else end) orelse return null;
-    if (parent != end_parent) {
-        return null;
-    }
-    const element = layoutElement(parent) orelse return null;
-    if (start == end and start_is_text) {
-        return element;
-    }
-
-    // Every child between the boundaries must be text
-    const until: ?*Node = if (end_is_text) end else end.getChildAt(self._proto._end_offset);
-    var current = if (start_is_text) start.nextSibling() else start.getChildAt(self._proto._start_offset);
-    while (current) |node| : (current = node.nextSibling()) {
-        if (node == until) {
-            break;
-        }
-        if (node.is(Node.CData) == null) {
-            return null;
-        }
-    }
-    return element;
+fn dataOf(r: *DOMRect) DOMRect.Data {
+    const p = r._proto;
+    return .{ .x = p._x, .y = p._y, .width = p._width, .height = p._height };
 }
 
-// Text inside a `display: contents` element has a box even though the element
-// doesn't.
-fn measureText(parent: *Node.Element, text: []const u8, frame: *Frame) ?DOMRect.Data {
-    if (parent.isVisible(frame) == false) {
-        return null;
-    }
-    const owner = parent.ownerFrame(frame) orelse return null;
-    const style_manager = &owner._style_manager;
-    const box = style_manager.boxElement(parent) orelse return null;
-
-    const font_size = style_manager.computedFontSize(parent);
-    const lines = text_measure.layout(text, font_size, lineWidth(box, owner), style_manager.whiteSpace(parent));
-    if (lines.count == 0) {
-        return null;
-    }
-
-    const origin = box.clientOrigin(frame);
-    return .{
-        .x = origin.x,
-        .y = origin.y,
-        .width = lines.width,
-        .height = lines.height(font_size),
-    };
-}
-
-fn lineWidth(box: *Node.Element, owner: *Frame) f64 {
-    const block = owner._style_manager.blockContainer(box) orelse {
-        return @floatFromInt(owner.page.getViewport().width);
-    };
-    return block.boxAxis(owner, .width);
-}
-
-fn getContainerElement(self: *const Range, frame: *Frame) ?*Node.Element {
-    const container = self._proto.getCommonAncestorContainer();
-    const el = layoutElement(container) orelse blk: {
-        const parent = container.parentNode() orelse return null;
-        break :blk layoutElement(parent) orelse return null;
-    };
-    const owner = el.ownerFrame(frame) orelse return el;
-    return owner._style_manager.boxElement(el);
-}
-
-// The element a node's children are laid out in: a shadow root's are its
-// host's.
-fn layoutElement(node: *Node) ?*Node.Element {
-    if (node.is(Node.Element)) |el| {
-        return el;
-    }
-    const shadow_root = node.is(Node.ShadowRoot) orelse return null;
-    return shadow_root.getHost();
+fn unite(a: DOMRect.Data, b: DOMRect.Data) DOMRect.Data {
+    const x0 = @min(a.x, b.x);
+    const y0 = @min(a.y, b.y);
+    const x1 = @max(a.x + a.width, b.x + b.width);
+    const y1 = @max(a.y + a.height, b.y + b.height);
+    return .{ .x = x0, .y = y0, .width = x1 - x0, .height = y1 - y0 };
 }
 
 pub const JsApi = struct {
@@ -1026,38 +989,41 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const constructor = bridge.constructor(Range.init, .{});
+
+    pub const commonAncestorContainer = bridge.accessor(Range.getCommonAncestorContainer, null, .{});
+
     // Constants for compareBoundaryPoints
     pub const START_TO_START = bridge.property(0, .{ .template = true });
+
     pub const START_TO_END = bridge.property(1, .{ .template = true });
     pub const END_TO_END = bridge.property(2, .{ .template = true });
     pub const END_TO_START = bridge.property(3, .{ .template = true });
-
-    pub const constructor = bridge.constructor(Range.init, .{});
-    pub const commonAncestorContainer = bridge.accessor(Range.getCommonAncestorContainer, null, .{});
-    pub const setStart = bridge.function(Range.setStart, .{});
-    pub const setEnd = bridge.function(Range.setEnd, .{});
-    pub const setStartBefore = bridge.function(Range.setStartBefore, .{});
-    pub const setStartAfter = bridge.function(Range.setStartAfter, .{});
-    pub const setEndBefore = bridge.function(Range.setEndBefore, .{});
-    pub const setEndAfter = bridge.function(Range.setEndAfter, .{});
-    pub const selectNode = bridge.function(Range.selectNode, .{});
-    pub const selectNodeContents = bridge.function(Range.selectNodeContents, .{});
+    pub const cloneContents = bridge.function(Range.cloneContents, .{ .ce_reactions = true });
+    pub const cloneRange = bridge.function(Range.cloneRange, .{});
     pub const collapse = bridge.function(Range.collapse, .{});
-    pub const detach = bridge.function(Range.detach, .{});
     pub const compareBoundaryPoints = bridge.function(Range.compareBoundaryPoints, .{});
     pub const comparePoint = bridge.function(Range.comparePoint, .{});
-    pub const isPointInRange = bridge.function(Range.isPointInRange, .{});
-    pub const intersectsNode = bridge.function(Range.intersectsNode, .{});
-    pub const cloneRange = bridge.function(Range.cloneRange, .{});
-    pub const insertNode = bridge.function(Range.insertNode, .{ .ce_reactions = true });
-    pub const deleteContents = bridge.function(Range.deleteContents, .{ .ce_reactions = true });
-    pub const cloneContents = bridge.function(Range.cloneContents, .{ .ce_reactions = true });
-    pub const extractContents = bridge.function(Range.extractContents, .{ .ce_reactions = true });
-    pub const surroundContents = bridge.function(Range.surroundContents, .{ .ce_reactions = true });
     pub const createContextualFragment = bridge.function(Range.createContextualFragment, .{ .ce_reactions = true });
-    pub const toString = bridge.function(Range.toString, .{});
+    pub const deleteContents = bridge.function(Range.deleteContents, .{ .ce_reactions = true });
+    pub const detach = bridge.function(Range.detach, .{});
+    pub const expand = bridge.function(Range.expand, .{});
+    pub const extractContents = bridge.function(Range.extractContents, .{ .ce_reactions = true });
     pub const getBoundingClientRect = bridge.function(Range.getBoundingClientRect, .{});
     pub const getClientRects = bridge.function(Range.getClientRects, .{});
+    pub const insertNode = bridge.function(Range.insertNode, .{ .ce_reactions = true });
+    pub const intersectsNode = bridge.function(Range.intersectsNode, .{});
+    pub const isPointInRange = bridge.function(Range.isPointInRange, .{});
+    pub const selectNode = bridge.function(Range.selectNode, .{});
+    pub const selectNodeContents = bridge.function(Range.selectNodeContents, .{});
+    pub const setEnd = bridge.function(Range.setEndChecked, .{});
+    pub const setEndAfter = bridge.function(Range.setEndAfter, .{});
+    pub const setEndBefore = bridge.function(Range.setEndBefore, .{});
+    pub const setStart = bridge.function(Range.setStartChecked, .{});
+    pub const setStartAfter = bridge.function(Range.setStartAfter, .{});
+    pub const setStartBefore = bridge.function(Range.setStartBefore, .{});
+    pub const surroundContents = bridge.function(Range.surroundContents, .{ .ce_reactions = true });
+    pub const toString = bridge.function(Range.toString, .{});
 };
 
 const testing = @import("../../testing.zig");

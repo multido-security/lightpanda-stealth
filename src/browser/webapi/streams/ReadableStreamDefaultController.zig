@@ -276,10 +276,10 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const enqueue = bridge.function(ReadableStreamDefaultController.enqueueValue, .{});
-    pub const close = bridge.function(ReadableStreamDefaultController.close, .{});
-    pub const @"error" = bridge.function(ReadableStreamDefaultController.doError, .{});
     pub const desiredSize = bridge.accessor(ReadableStreamDefaultController.getDesiredSize, null, .{});
+    pub const close = bridge.function(ReadableStreamDefaultController.close, .{});
+    pub const enqueue = bridge.function(ReadableStreamDefaultController.enqueueValue, .{ .length = 0 });
+    pub const @"error" = bridge.function(ReadableStreamDefaultController.doError, .{});
 };
 
 const testing = @import("../../../testing.zig");

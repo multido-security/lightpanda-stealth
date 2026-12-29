@@ -396,3 +396,32 @@
   }
 </script>
 
+
+<form id="range-messages">
+  <input id="rm-d1" type=date max="2001-11-23" value="2001-11-24">
+  <input id="rm-d2" type=date min="2001-11-25" value="2001-11-24">
+  <input id="rm-t1" type=time max="23:25:49" step=1 value="23:26:49">
+  <input id="rm-t2" type=time min="23:25" value="23:20">
+  <input id="rm-dt1" type=datetime-local max="2001-11-23T10:00" value="2001-11-24T10:00">
+  <input id="rm-m1" type=month max="2001-10" value="2001-11">
+  <input id="rm-w1" type=week max="2001-W40" value="2001-W45">
+  <input id="rm-n1" type=number max=5 value=7>
+  <input id="rm-n2" type=number min=5 value=2>
+</form>
+<script id="range_messages">
+  {
+    // Chrome 155, en-US.
+    const messages = ['rm-d1', 'rm-d2', 'rm-t1', 'rm-t2', 'rm-dt1', 'rm-m1', 'rm-w1', 'rm-n1', 'rm-n2'].map((id) => $('#' + id).validationMessage);
+    testing.expectEqual([
+      'Value must be 11/23/2001 or earlier.',
+      'Value must be 11/25/2001 or later.',
+      'Value must be 11:25:49\u202fPM or earlier.',
+      'Value must be 11:25\u202fPM or later.',
+      'Value must be 11/23/2001, 10:00\u202fAM or earlier.',
+      'Value must be October 2001 or earlier.',
+      'Value must be Week 40, 2001 or earlier.',
+      'Value must be less than or equal to 5.',
+      'Value must be greater than or equal to 5.',
+    ], messages);
+  }
+</script>

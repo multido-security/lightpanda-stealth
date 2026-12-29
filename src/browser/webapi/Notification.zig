@@ -16,12 +16,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
 
 const EventTarget = @import("EventTarget.zig");
+const PermissionsPolicy = @import("PermissionsPolicy.zig");
 
 const Execution = js.Execution;
 
@@ -43,10 +45,14 @@ _dir: []const u8 = "auto",
 _silent: bool = false,
 _require_interaction: bool = false,
 _renotify: bool = false,
+_timestamp: f64 = 0,
+_vibrate: []const u32 = &.{},
+_data: ?js.Value.Global = null,
 
 const Options = struct {
     badge: ?[]const u8 = null,
     body: ?[]const u8 = null,
+    data: ?js.Value = null,
     dir: ?[]const u8 = null,
     icon: ?[]const u8 = null,
     image: ?[]const u8 = null,
@@ -55,7 +61,27 @@ const Options = struct {
     requireInteraction: ?bool = null,
     silent: ?bool = null,
     tag: ?[]const u8 = null,
+    vibrate: ?VibratePattern = null,
 };
+
+const VibratePattern = union(enum) {
+    one: u32,
+    many: []const u32,
+};
+
+// https://w3c.github.io/vibration/#dfn-validate-and-normalize: at most 100
+// entries of at most 10s each, and no trailing pause.
+fn normalizeVibration(arena: std.mem.Allocator, pattern: VibratePattern) ![]const u32 {
+    const given: []const u32 = switch (pattern) {
+        .one => |ms| &.{ms},
+        .many => |list| list,
+    };
+    var len = @min(given.len, 100);
+    if (len % 2 == 0 and len > 0) len -= 1;
+    const out = try arena.alloc(u32, len);
+    for (out, given[0..len]) |*o, ms| o.* = @min(ms, 10_000);
+    return out;
+}
 
 pub fn init(title: []const u8, options_: ?Options, exec: *const Execution) !*Notification {
     const arena = try exec.getArena(.small, "Notification");
@@ -76,10 +102,14 @@ pub fn init(title: []const u8, options_: ?Options, exec: *const Execution) !*Not
         ._silent = options.silent orelse false,
         ._require_interaction = options.requireInteraction orelse false,
         ._renotify = options.renotify orelse false,
+        ._timestamp = @floatFromInt(lp.datetime.milliTimestamp(.real)),
+        ._vibrate = if (options.vibrate) |v| try normalizeVibration(arena.allocator(), v) else &.{},
+        ._data = if (options.data) |d| try d.persist() else null,
     });
 }
 
 pub fn deinit(self: *Notification, page: *Page) void {
+    if (self._data) |data| data.release();
     page.removeTarget(self._proto);
     self._arena.release();
 }
@@ -92,10 +122,17 @@ pub fn acquireRef(self: *Notification) void {
     self._rc.acquire();
 }
 
+pub fn asEventTarget(self: *Notification) *EventTarget {
+    return self._proto;
+}
+
 pub fn close(_: *Notification) void {}
 
-fn getPermission() []const u8 {
-    return "default";
+// Chrome denies notifications to a document cross-origin to the top-level
+// one, and never asks for it.
+fn getPermission(exec: *const Execution) []const u8 {
+    const frame = PermissionsPolicy.executionFrame(exec) orelse return "default";
+    return if (PermissionsPolicy.crossOriginToTop(frame)) "denied" else "default";
 }
 
 fn getMaxActions() u32 {
@@ -103,7 +140,7 @@ fn getMaxActions() u32 {
 }
 
 fn requestPermission(_: ?js.Function, exec: *const Execution) !js.Promise {
-    return exec.js.local.?.resolvePromise("default");
+    return exec.js.local.?.resolvePromise(getPermission(exec));
 }
 
 fn getTitle(self: *const Notification) []const u8 {
@@ -139,6 +176,20 @@ fn getRequireInteraction(self: *const Notification) bool {
 fn getRenotify(self: *const Notification) bool {
     return self._renotify;
 }
+fn getTimestamp(self: *const Notification) f64 {
+    return self._timestamp;
+}
+fn getVibrate(self: *const Notification) []const u32 {
+    return self._vibrate;
+}
+fn getData(self: *const Notification) ?js.Value.Global {
+    return self._data;
+}
+// Actions are for persistent notifications (ServiceWorkerRegistration's
+// showNotification) only.
+fn getActions(_: *const Notification) []const u32 {
+    return &.{};
+}
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Notification);
@@ -153,20 +204,26 @@ pub const JsApi = struct {
     pub const permission = bridge.accessor(getPermission, null, .{ .static = true });
     pub const maxActions = bridge.accessor(getMaxActions, null, .{ .static = true });
     pub const requestPermission = bridge.function(Notification.requestPermission, .{ .static = true });
-
-    pub const close = bridge.function(Notification.close, .{ .noop = true });
-
+    pub const onclick = EventTarget.handlerAccessor(Notification, "click");
+    pub const onshow = EventTarget.handlerAccessor(Notification, "show");
+    pub const onerror = EventTarget.handlerAccessor(Notification, "error");
+    pub const onclose = EventTarget.handlerAccessor(Notification, "close");
     pub const title = bridge.accessor(getTitle, null, .{});
-    pub const body = bridge.accessor(getBody, null, .{});
-    pub const icon = bridge.accessor(getIcon, null, .{});
-    pub const image = bridge.accessor(getImage, null, .{});
-    pub const badge = bridge.accessor(getBadge, null, .{});
-    pub const tag = bridge.accessor(getTag, null, .{});
-    pub const lang = bridge.accessor(getLang, null, .{});
     pub const dir = bridge.accessor(getDir, null, .{});
+    pub const lang = bridge.accessor(getLang, null, .{});
+    pub const body = bridge.accessor(getBody, null, .{});
+    pub const tag = bridge.accessor(getTag, null, .{});
+    pub const icon = bridge.accessor(getIcon, null, .{});
+    pub const badge = bridge.accessor(getBadge, null, .{});
+    pub const vibrate = bridge.accessor(getVibrate, null, .{ .cache = .{ .private = "notification_vibrate" } });
+    pub const timestamp = bridge.accessor(getTimestamp, null, .{});
+    pub const renotify = bridge.accessor(getRenotify, null, .{});
     pub const silent = bridge.accessor(getSilent, null, .{});
     pub const requireInteraction = bridge.accessor(getRequireInteraction, null, .{});
-    pub const renotify = bridge.accessor(getRenotify, null, .{});
+    pub const data = bridge.accessor(getData, null, .{});
+    pub const actions = bridge.accessor(getActions, null, .{ .cache = .{ .private = "notification_actions" } });
+    pub const close = bridge.function(Notification.close, .{ .noop = true });
+    pub const image = bridge.accessor(getImage, null, .{});
 };
 
 const testing = @import("../../testing.zig");

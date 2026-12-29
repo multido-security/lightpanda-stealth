@@ -240,11 +240,10 @@ pub const JsApi = struct {
     pub const constructor = bridge.constructor(BroadcastChannel.init, .{});
 
     pub const name = bridge.accessor(BroadcastChannel.getName, null, .{});
-    pub const postMessage = bridge.function(BroadcastChannel.postMessage, .{});
-    pub const close = bridge.function(BroadcastChannel.close, .{});
-
     pub const onmessage = EventTarget.handlerAccessor(BroadcastChannel, "message");
     pub const onmessageerror = EventTarget.handlerAccessor(BroadcastChannel, "messageerror");
+    pub const close = bridge.function(BroadcastChannel.close, .{});
+    pub const postMessage = bridge.function(BroadcastChannel.postMessage, .{});
 };
 
 const testing = @import("../../testing.zig");

@@ -66,6 +66,24 @@ pub fn init(frame: *Frame) !*Animation {
     });
 }
 
+// new Animation(effect, timeline). No AnimationEffect can be made here, so only
+// a null effect is taken. A timeline left out is the document's.
+fn construct(effect: ?js.Value, timeline: ?js.Value, frame: *Frame) !*Animation {
+    if (effect) |e| if (!e.isNull()) {
+        return frame.js.fail(error.TypeError, "parameter 1 is not of type 'AnimationEffect'.", .{});
+    };
+    const local = frame.js.local.?;
+    const tl = timeline orelse try local.zigValueToJs(try frame.document.getTimeline(frame), .{});
+    if (!tl.isNull() and !tl.isObject()) {
+        return frame.js.fail(error.TypeError, "parameter 2 is not of type 'AnimationTimeline'.", .{});
+    }
+    const self = try init(frame);
+    if (tl.isObject()) {
+        self._timeline = try tl.toObject().persist();
+    }
+    return self;
+}
+
 pub fn deinit(self: *Animation, page: *Page) void {
     page.event_listeners.removeTarget(self.asEventTarget());
     self._arena.release();
@@ -264,20 +282,22 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const play = bridge.function(Animation.play, .{});
-    pub const pause = bridge.function(Animation.pause, .{});
-    pub const cancel = bridge.function(Animation.cancel, .{});
-    pub const finish = bridge.function(Animation.finish, .{});
-    pub const reverse = bridge.function(Animation.reverse, .{});
-    pub const playState = bridge.accessor(Animation.playState, null, .{});
-    pub const pending = bridge.property(false, .{ .template = false });
-    pub const finished = bridge.accessor(Animation.getFinished, null, .{});
-    pub const ready = bridge.accessor(Animation.getReady, null, .{});
+    pub const constructor = bridge.constructor(Animation.construct, .{});
+
     pub const effect = bridge.accessor(Animation.getEffect, Animation.setEffect, .{});
     pub const timeline = bridge.accessor(Animation.getTimeline, Animation.setTimeline, .{});
     pub const startTime = bridge.accessor(Animation.getStartTime, Animation.setStartTime, .{});
+    pub const playState = bridge.accessor(Animation.playState, null, .{});
+    pub const pending = bridge.fixed(false, .{});
     pub const onfinish = EventTarget.handlerAccessor(Animation, "finish");
     pub const oncancel = EventTarget.handlerAccessor(Animation, "cancel");
+    pub const finished = bridge.accessor(Animation.getFinished, null, .{});
+    pub const ready = bridge.accessor(Animation.getReady, null, .{});
+    pub const cancel = bridge.function(Animation.cancel, .{});
+    pub const finish = bridge.function(Animation.finish, .{});
+    pub const pause = bridge.function(Animation.pause, .{});
+    pub const play = bridge.function(Animation.play, .{});
+    pub const reverse = bridge.function(Animation.reverse, .{});
 };
 
 const testing = @import("../../../testing.zig");

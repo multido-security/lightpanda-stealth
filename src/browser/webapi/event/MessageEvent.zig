@@ -146,12 +146,48 @@ fn getPorts(self: *const MessageEvent) []const *MessagePort {
     return self._ports;
 }
 
+// Not sent by a user gesture's frame, so no activation is passed along.
+fn getUserActivation(_: *const MessageEvent) ?*@import("../NavigatorFeatures.zig").UserActivation {
+    return null;
+}
+
+fn initMessageEvent(
+    self: *MessageEvent,
+    typ: []const u8,
+    bubbles: ?bool,
+    cancelable: ?bool,
+    data: ?js.Value,
+    origin: ?[]const u8,
+    last_event_id: ?[]const u8,
+    source: ?Source,
+    ports: ?[]const *MessagePort,
+    page: *Page,
+) !void {
+    const event = self._proto;
+    if (event._event_phase != .none) return;
+    try event.initEvent(typ, bubbles, cancelable);
+    const arena = event._arena.allocator();
+    const new_data: ?Data = if (data) |value| .{ .value = try value.persist() } else null;
+    if (self._data) |old| switch (old) {
+        .value => |js_val| js_val.release(),
+        .blob => |blob| blob.releaseRef(page),
+        .string, .arraybuffer => {},
+    };
+    self._data = new_data;
+    self._origin = try arena.dupe(u8, origin orelse "");
+    self._last_event_id = try arena.dupe(u8, last_event_id orelse "");
+    self._source = source;
+    const p = ports orelse &.{};
+    self._ports = if (p.len == 0) &.{} else try arena.dupe(*MessagePort, p);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(MessageEvent);
 
     pub const Meta = struct {
         pub const name = "MessageEvent";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "initMessageEvent";
     };
 
     pub const constructor = bridge.constructor(MessageEvent.init, .{});
@@ -160,6 +196,8 @@ pub const JsApi = struct {
     pub const lastEventId = bridge.accessor(MessageEvent.getLastEventId, null, .{});
     pub const source = bridge.accessor(MessageEvent.getSource, null, .{});
     pub const ports = bridge.accessor(MessageEvent.getPorts, null, .{});
+    pub const userActivation = bridge.accessor(MessageEvent.getUserActivation, null, .{});
+    pub const initMessageEvent = bridge.function(MessageEvent.initMessageEvent, .{ .length = 1 });
 };
 
 const testing = @import("../../../testing.zig");

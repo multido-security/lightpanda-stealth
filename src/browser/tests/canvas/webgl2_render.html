@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<script src="webgl_helpers.js"></script>
+
+<!-- WebGL 2 rendering, compared with Chrome 155 with antialias: false.
+     Each check records a result; the last script compares them with what
+     Chrome gave for the same code (summarize() hashes long pixel dumps). -->
+<script id=draw>
+// Window coords to NDC for a w x h canvas.
+// Coverage count: each primitive adds 0.25 red.
+// Lines in every octant, color red -> green along the line.
+// Points: sizes and fractional centers, gl_PointCoord as color.
+// Errors, each on a fresh context.
+// Link status and logs.
+// Active uniforms and attributes, getUniform values.
+// WebGL2: restart, instancing, VAO, MRT, int textures, blit, float readback.
+rec('w2_restart', () => {
+  const gl = mk(8, 8, 2);
+  const p = prog(gl, VS_POS, FS_COL);
+  gl.uniform4f(gl.getUniformLocation(p, 'col'), 0, 1, 0, 1);
+  buf(gl, W(8, 8, [0.5, 0.5, 3.5, 0.5, 0.5, 3.5, 4.5, 4.5, 7.5, 4.5, 4.5, 7.5])); attr(gl, p, 'p', 2);
+  buf(gl, new Uint16Array([0, 1, 2, 0xFFFF, 3, 4, 5]), gl.ELEMENT_ARRAY_BUFFER);
+  gl.drawElements(gl.TRIANGLE_STRIP, 7, gl.UNSIGNED_SHORT, 0);
+  return img(gl);
+});
+rec('w2_instanced', () => {
+  const gl = mk(8, 8, 2);
+  const p = prog(gl, '#version 300 es\nin vec2 p;in vec2 off;flat out int id;void main(){id=gl_InstanceID;gl_Position=vec4(p+off,0.0,1.0);}', '#version 300 es\nprecision mediump float;flat in int id;out vec4 o;void main(){o=vec4(float(id)/3.0,1.0-float(id)/3.0,0.5,1.0);}');
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  buf(gl, new Float32Array([-1, -1, -0.5, -1, -1, -0.5])); attr(gl, p, 'p', 2);
+  buf(gl, new Float32Array([0, 0, 0.5, 0.5, 1, 1, 1.5, 0.25])); const l = attr(gl, p, 'off', 2); gl.vertexAttribDivisor(l, 1);
+  gl.bindVertexArray(null);
+  gl.bindVertexArray(vao);
+  gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 4);
+  return img(gl);
+});
+rec('w2_mrt', () => {
+  const gl = mk(4, 4, 2);
+  const mkTex = () => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 4, 4); return t; };
+  const t0 = mkTex(), t1 = mkTex();
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t0, 0);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, t1, 0);
+  gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+  const p = prog(gl, '#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}', '#version 300 es\nprecision mediump float;layout(location=0) out vec4 a;layout(location=1) out vec4 b;void main(){a=vec4(gl_FragCoord.xy/4.0,0.0,1.0);b=vec4(0.0,0.0,gl_FragCoord.x/4.0,0.5);}');
+  buf(gl, QUAD); attr(gl, p, 'p', 2);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  const o = { status: gl.checkFramebufferStatus(gl.FRAMEBUFFER) };
+  gl.readBuffer(gl.COLOR_ATTACHMENT0); o.a = hex(read(gl, 0, 0, 4, 4));
+  gl.readBuffer(gl.COLOR_ATTACHMENT1); o.b = hex(read(gl, 0, 0, 4, 4));
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+  gl.blitFramebuffer(0, 0, 4, 4, 0, 0, 2, 4, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  o.blit = hex(read(gl, 0, 0, 4, 4)); o.err = gl.getError();
+  return o;
+});
+rec('w2_int_tex', () => {
+  const gl = mk(4, 4, 2);
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8UI, 2, 2, 0, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  const p = prog(gl, '#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}', '#version 300 es\nprecision mediump float;precision highp usampler2D;uniform usampler2D t;out vec4 o;void main(){uvec4 v=texelFetch(t,ivec2(gl_FragCoord.xy)/2,0);o=vec4(v)/255.0;}');
+  buf(gl, QUAD); attr(gl, p, 'p', 2);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  return img(gl);
+});
+rec('w2_float_fbo', () => {
+  const gl = mk(2, 2, 2); const o = {};
+  o.ext = !!gl.getExtension('EXT_color_buffer_float');
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 2, 2);
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+  o.status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  o.fmt = gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT) + ',' + gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE);
+  gl.clearBufferfv(gl.COLOR, 0, [1.5, -2, 0.25, 3]);
+  const f = new Float32Array(16); gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.FLOAT, f); o.px = Array.from(f.slice(0, 4)).join(',');
+  const p = prog(gl, '#version 300 es\nin vec2 p;void main(){gl_Position=vec4(p,0.0,1.0);}', '#version 300 es\nprecision highp float;out vec4 o;void main(){o=vec4(gl_FragCoord.xy*1.5,-7.0,1e5);}');
+  buf(gl, QUAD); attr(gl, p, 'p', 2); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.FLOAT, f); o.drawn = Array.from(f).join(',');
+  const u = new Uint8Array(16); gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, u); o.ubyte_err = gl.getError();
+  o.err = gl.getError();
+  return o;
+});
+rec('w2_tex3d', () => {
+  const gl = mk(4, 4, 2);
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
+  const d = new Uint8Array(2 * 2 * 3 * 4); for (let i = 0; i < d.length; i++) d[i] = (i * 37) & 255;
+  gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, 2, 2, 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, d);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  const p = prog(gl, '#version 300 es\nin vec2 p;out vec2 uv;void main(){uv=p*0.5+0.5;gl_Position=vec4(p,0.0,1.0);}', '#version 300 es\nprecision mediump float;precision mediump sampler2DArray;uniform sampler2DArray t;in vec2 uv;out vec4 o;void main(){o=texture(t,vec3(uv,uv.x*2.0));}');
+  buf(gl, QUAD); attr(gl, p, 'p', 2);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  return img(gl);
+});
+// Textures: mipmaps, NPOT, unpack flags, sub-image, copy, cube.
+// Stencil through an FBO with a DEPTH_STENCIL renderbuffer.
+// Depth: gl_FragCoord, depthRange, polygonOffset, near clipping, front facing.
+
+// Chrome's results for the same code.
+check({
+  "w2_restart": "{\"w\":8,\"h\":8,\"err\":0,\"px\":\"fnv:701116c5\"}",
+  "w2_instanced": "{\"w\":8,\"h\":8,\"err\":0,\"px\":\"fnv:4208ec75\"}",
+  "w2_mrt": "{\"status\":36053,\"a\":\"fnv:9fa05639\",\"b\":\"fnv:e699b535\",\"blit\":\"fnv:bfead3e5\",\"err\":0}",
+  "w2_int_tex": "{\"w\":4,\"h\":4,\"err\":0,\"px\":\"fnv:db346aa5\"}",
+  "w2_float_fbo": "{\"ext\":true,\"status\":36053,\"fmt\":\"6408,5126\",\"px\":\"1.5,-2,0.25,3\",\"drawn\":\"0.75,0.75,-7,100000,2.25,0.75,-7,100000,0.75,2.25,-7,100000,2.25,2.25,-7,100000\",\"ubyte_err\":1282,\"err\":0}",
+  "w2_tex3d": "{\"w\":4,\"h\":4,\"err\":0,\"px\":\"fnv:398aece5\"}"
+});
+</script>

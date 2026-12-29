@@ -119,9 +119,9 @@ pub const JsApi = struct {
 
     pub const length = bridge.accessor(TextTrackList.getLength, null, .{});
     pub const @"[]" = bridge.indexed(TextTrackList.item, getIndexes, .{ .null_as_undefined = true });
-    pub const getTrackById = bridge.function(TextTrackList.getTrackById, .{});
     pub const onchange = EventTarget.handlerAccessor(TextTrackList, "change");
     pub const onaddtrack = EventTarget.handlerAccessor(TextTrackList, "addtrack");
+
     pub const onremovetrack = EventTarget.handlerAccessor(TextTrackList, "removetrack");
 
     fn getIndexes(self: *TextTrackList, frame: *Frame) !js.Array {
@@ -132,4 +132,6 @@ pub const JsApi = struct {
         }
         return arr;
     }
+
+    pub const getTrackById = bridge.function(TextTrackList.getTrackById, .{});
 };

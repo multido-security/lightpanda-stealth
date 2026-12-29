@@ -331,7 +331,7 @@ pub fn getBody(self: *Response, exec: *const Execution) !?*ReadableStream {
                 return stream;
             }
             const stream = try ReadableStream.init(null, null, exec);
-            try stream._controller.typeError("Failed to read response body");
+            try stream._controller.typeError("network error");
             self._body_stream = stream;
             if (self._body_used) {
                 try lockStream(stream, exec);
@@ -408,7 +408,7 @@ pub fn consumeBytes(self: *Response, exec: *const Execution) ![]const u8 {
         .empty => "",
         .bytes => |b| b,
         .stream => exec.js.local.?.typeError("Response with a ReadableStream body is unsupported"),
-        .errored => exec.js.local.?.typeError("Failed to read response body"),
+        .errored => exec.js.local.?.typeError("network error"),
     };
 }
 
@@ -471,7 +471,7 @@ fn consumeAs(self: *Response, kind: Package, exec: *const Execution) !js.Promise
         .stream => |stream| return StreamConsumer.start(stream, kind, content_type, exec),
         .errored => {
             var resolver = local.createPromiseResolver();
-            resolver.rejectError("response body", .{ .type_error = "Failed to read response body" });
+            resolver.rejectError("response body", .{ .type_error = "network error" });
             return resolver.promise();
         },
         .bytes, .empty => {},
@@ -663,26 +663,27 @@ pub const JsApi = struct {
 
     pub const @"error" = bridge.function(Response.createError, .{ .static = true });
     pub const redirect = bridge.function(Response.createRedirect, .{ .static = true });
+
     // Response.json (staticc) conflicts with resposne.json, hence the `js_name` option
     pub const json_static = bridge.function(Response.createJson, .{ .static = true, .js_name = "json" });
 
-    pub const ok = bridge.accessor(Response.isOK, null, .{});
-    pub const status = bridge.accessor(Response.getStatus, null, .{});
-    pub const statusText = bridge.accessor(Response.getStatusText, null, .{});
     pub const @"type" = bridge.accessor(Response.getType, null, .{});
-    pub const text = bridge.function(Response.getText, .{});
-    pub const json = bridge.function(Response.getJson, .{});
+    pub const url = bridge.accessor(Response.getURL, null, .{});
+    pub const redirected = bridge.accessor(Response.isRedirected, null, .{});
+    pub const status = bridge.accessor(Response.getStatus, null, .{});
+    pub const ok = bridge.accessor(Response.isOK, null, .{});
+    pub const statusText = bridge.accessor(Response.getStatusText, null, .{});
     pub const headers = bridge.accessor(Response.getHeaders, null, .{});
     pub const body = bridge.accessor(Response.getBody, null, .{});
     pub const bodyUsed = bridge.accessor(Response.getBodyUsed, null, .{});
-    pub const url = bridge.accessor(Response.getURL, null, .{});
-    pub const redirected = bridge.accessor(Response.isRedirected, null, .{});
     pub const arrayBuffer = bridge.function(Response.arrayBuffer, .{});
     pub const blob = bridge.function(Response.blob, .{});
-    pub const bytes = bridge.function(Response.bytes, .{});
-    pub const formData = bridge.function(Response.formData, .{});
-    pub const textStream = bridge.function(Response.textStream, .{});
     pub const clone = bridge.function(Response.clone, .{});
+    pub const formData = bridge.function(Response.formData, .{});
+    pub const json = bridge.function(Response.getJson, .{});
+    pub const text = bridge.function(Response.getText, .{});
+    pub const bytes = bridge.function(Response.bytes, .{});
+    pub const textStream = bridge.function(Response.textStream, .{});
 };
 
 const testing = @import("../../../testing.zig");

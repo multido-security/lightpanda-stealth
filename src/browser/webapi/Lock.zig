@@ -51,6 +51,6 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const mode = bridge.accessor(Lock.getMode, null, .{});
     pub const name = bridge.accessor(Lock.getName, null, .{});
+    pub const mode = bridge.accessor(Lock.getMode, null, .{});
 };

@@ -38,6 +38,9 @@ const AudioBuffer = @import("AudioBuffer.zig");
 const PeriodicWave = @import("PeriodicWave.zig");
 const OscillatorNode = @import("OscillatorNode.zig");
 const ConstantSourceNode = @import("ConstantSourceNode.zig");
+const AudioContext = @import("AudioContext.zig");
+const AudioListener = @import("AudioListener.zig");
+const Worklet = @import("../Worklet.zig");
 const OfflineAudioContext = @import("OfflineAudioContext.zig");
 const AudioBufferSourceNode = @import("AudioBufferSourceNode.zig");
 const AudioDestinationNode = @import("AudioDestinationNode.zig");
@@ -71,14 +74,18 @@ _waves: [@typeInfo(Wavetable.Shape).@"enum".field_names.len]?*Wavetable = @splat
 // sources that finished in the quanta rendered since the last `ended` events
 _finished: std.ArrayList(*AudioScheduledSourceNode) = .empty,
 _silence: Bus = .{},
+_listener: ?*AudioListener = null,
+_audio_worklet: ?*Worklet.AudioWorklet = null,
 
 pub const Type = enum(u8) {
     offline,
+    realtime,
 };
 
 pub fn Subtype(comptime tag: Type) type {
     return switch (tag) {
         .offline => OfflineAudioContext,
+        .realtime => AudioContext,
     };
 }
 
@@ -118,6 +125,7 @@ pub fn deinit(self: *BaseAudioContext, page: *Page) void {
     }
     switch (self._type) {
         .offline => self.subtype(OfflineAudioContext).deinit(page),
+        .realtime => self.subtype(AudioContext).deinit(page),
     }
     page.removeTarget(self.asEventTarget());
     self._arena.release();
@@ -274,6 +282,32 @@ fn getState(self: *const BaseAudioContext) []const u8 {
     return @tagName(self._state);
 }
 
+fn getListener(self: *BaseAudioContext) !*AudioListener {
+    if (self._listener) |listener| {
+        return listener;
+    }
+    const listener = try AudioListener.create(self);
+    self._listener = listener;
+    return listener;
+}
+
+fn getRenderQuantumSize(_: *const BaseAudioContext) u32 {
+    return Bus.quantum;
+}
+
+// Frame-lifetime, so it doesn't hold the context.
+fn getAudioWorklet(self: *BaseAudioContext) !*Worklet.AudioWorklet {
+    if (self._audio_worklet) |worklet| {
+        return worklet;
+    }
+    const worklet = try self._frame._factory.chained(.{
+        Worklet{ ._type = .audio },
+        Worklet.AudioWorklet{ ._proto = undefined },
+    });
+    self._audio_worklet = worklet;
+    return worklet;
+}
+
 fn createBuffer(_: *BaseAudioContext, number_of_channels: u32, length: u32, sample_rate: f32, frame: *Frame) !*AudioBuffer {
     return AudioBuffer.create(number_of_channels, length, sample_rate, frame.js.local.?, frame.page);
 }
@@ -317,11 +351,14 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "BaseAudioContext";
         pub var class_id: bridge.ClassId = undefined;
+        // In Chrome these follow the constructor.
+        pub const constructor_after = "createPeriodicWave";
     };
 
     pub const destination = bridge.accessor(BaseAudioContext.getDestination, null, .{});
     pub const sampleRate = bridge.accessor(BaseAudioContext.getSampleRate, null, .{});
     pub const currentTime = bridge.accessor(BaseAudioContext.getCurrentTime, null, .{});
+    pub const listener = bridge.accessor(BaseAudioContext.getListener, null, .{});
     pub const state = bridge.accessor(BaseAudioContext.getState, null, .{});
     pub const onstatechange = EventTarget.handlerAccessor(BaseAudioContext, "statechange");
     pub const createBuffer = bridge.function(BaseAudioContext.createBuffer, .{});
@@ -331,4 +368,6 @@ pub const JsApi = struct {
     pub const createGain = bridge.function(BaseAudioContext.createGain, .{});
     pub const createOscillator = bridge.function(BaseAudioContext.createOscillator, .{});
     pub const createPeriodicWave = bridge.function(BaseAudioContext.createPeriodicWave, .{});
+    pub const renderQuantumSize = bridge.accessor(BaseAudioContext.getRenderQuantumSize, null, .{});
+    pub const audioWorklet = bridge.accessor(BaseAudioContext.getAudioWorklet, null, .{});
 };

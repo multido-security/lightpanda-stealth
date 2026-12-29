@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
@@ -23,6 +24,7 @@ const Frame = @import("../../Frame.zig");
 
 const Event = @import("../Event.zig");
 const Window = @import("../Window.zig");
+const InputDeviceCapabilities = @import("../InputDeviceCapabilities.zig");
 
 const String = lp.String;
 
@@ -34,6 +36,8 @@ _type: Type,
 _proto: *Event,
 _detail: u32 = 0,
 _view: ?*Window = null,
+// from the init dictionary; a trusted event's comes from its device
+_source_capabilities: ?*InputDeviceCapabilities = null,
 
 pub const Type = union(enum) {
     generic,
@@ -48,6 +52,7 @@ pub const Type = union(enum) {
 
 const UIEventOptions = struct {
     detail: u32 = 0,
+    sourceCapabilities: ?*InputDeviceCapabilities = null,
     view: ?*Window = null,
 };
 
@@ -101,6 +106,9 @@ pub fn is(self: *UIEvent, comptime T: type) ?*T {
 pub fn populateFromOptions(self: *UIEvent, opts: anytype) void {
     self._detail = opts.detail;
     self._view = opts.view;
+    if (@hasField(@TypeOf(opts), "sourceCapabilities")) {
+        self._source_capabilities = opts.sourceCapabilities;
+    }
 }
 
 pub fn asEvent(self: *UIEvent) *Event {
@@ -126,9 +134,33 @@ fn getView(self: *UIEvent, frame: *Frame) ?*Window {
 }
 
 // Legacy: see https://w3c.github.io/uievents/#dom-uievent-which
+// A script's event has what its init dictionary gave. A trusted mouse,
+// pointer or keyboard event has its device's: a touch pointer's fires touch
+// events, the mouse's and keyboard's don't.
+fn getSourceCapabilities(self: *UIEvent, frame: *Frame) !?*InputDeviceCapabilities {
+    if (self._source_capabilities) |caps| return caps;
+    if (!self._proto._is_trusted) return null;
+    const fires_touch_events = switch (self._type) {
+        .mouse_event => |mouse| blk: {
+            const pointer = mouse.is(@import("PointerEvent.zig")) orelse break :blk false;
+            break :blk std.mem.eql(u8, pointer.getPointerType(), "touch");
+        },
+        .keyboard_event => false,
+        .touch_event => true,
+        else => return null,
+    };
+    return try InputDeviceCapabilities.forWindow(frame.window, fires_touch_events, frame);
+}
+
+// No pseudo-element is ever an event's target.
+fn getPseudoTarget(_: *const UIEvent) ?*@import("../css/CSSPseudoElement.zig") {
+    return null;
+}
+
 fn getWhich(self: *const UIEvent) u32 {
     return switch (self._type) {
         .mouse_event => |me| blk: {
+            if (me._no_button) break :blk 0;
             const button = me.getButton();
             break :blk if (button < 0) 0 else @as(u32, @intCast(button)) + 1;
         },
@@ -164,16 +196,24 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "UIEvent";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "initUIEvent";
     };
 
     pub const constructor = bridge.constructor(UIEvent.init, .{});
-    pub const detail = bridge.accessor(UIEvent.getDetail, null, .{});
+
     pub const view = bridge.accessor(UIEvent.getView, null, .{});
+    pub const detail = bridge.accessor(UIEvent.getDetail, null, .{});
+    pub const sourceCapabilities = bridge.accessor(UIEvent.getSourceCapabilities, null, .{});
     pub const which = bridge.accessor(UIEvent.getWhich, null, .{});
     pub const initUIEvent = bridge.function(UIEvent.initUIEvent, .{});
+    pub const pseudoTarget = bridge.accessor(UIEvent.getPseudoTarget, null, .{});
 };
 
 const testing = @import("../../../testing.zig");
 test "WebApi: UIEvent" {
     try testing.htmlRunner("event/ui.html", .{});
+}
+
+test "WebApi: event chrome members" {
+    try testing.htmlRunner("event/chrome_members.html", .{});
 }

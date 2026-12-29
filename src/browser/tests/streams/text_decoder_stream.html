@@ -123,7 +123,7 @@
     shift_jis: await decode([bytes(0x82), bytes(0xA0)], 'shift_jis'),
     // An ArrayBuffer and any view, of a SharedArrayBuffer too.
     sources: await decode([bytes(0x61).buffer, new DataView(bytes(0x62).buffer), new Uint16Array([0x6463])]),
-    shared: await decode([new Uint8Array(new SharedArrayBuffer(1)).fill(0x61)]),
+    shared: await decode([new Uint8Array(new testing.SharedArrayBuffer(1)).fill(0x61)]),
     // What's left of a split character at the end is U+FFFD.
     truncated: await decode([bytes(0x61, 0xE2, 0x82)]),
     invalid: await decode([bytes(0x61, 0xFF, 0x62)]),

@@ -20,6 +20,7 @@ const std = @import("std");
 const CDP = @import("../CDP.zig");
 const Frame = @import("../../../browser/Frame.zig");
 const Touch = @import("../../../browser/webapi/event/Touch.zig");
+const Fingerprint = @import("../../../browser/Fingerprint.zig");
 
 const dom_button = Frame.user_input.mouse_button;
 
@@ -900,15 +901,15 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     const leaf_x = try (try ls.local.compileAndRun("document.getElementById('innerleaf').getBoundingClientRect().x", null)).toF64();
     const leaf_y = try (try ls.local.compileAndRun("document.getElementById('innerleaf').getBoundingClientRect().y", null)).toF64();
 
-    // #outerscroll is a 100px box over 500px of content. A wheel latches to one
-    // scroller: the container takes the whole delta and keeps what doesn't fit,
-    // rather than passing the rest on.
+    // #outerscroll is a 100px box over 500px and more of content. A wheel
+    // latches to one scroller: the container takes the whole delta and keeps
+    // what doesn't fit, rather than passing the rest on.
     try ctx.processMessage(.{
         .id = 1,
         .method = "Input.dispatchMouseEvent",
         .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 1000 },
     });
-    const latched = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 0", null);
+    const latched = try ls.local.compileAndRun("(o => o.scrollTop === o.scrollHeight - o.clientHeight)(document.getElementById('outerscroll')) && window.scrollY === 0", null);
     try testing.expect(latched.isTrue());
 
     // Saturated now, so the next wheel latches to the viewport instead.
@@ -917,18 +918,21 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
         .method = "Input.dispatchMouseEvent",
         .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 100 },
     });
-    const chained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 100", null);
+    const chained = try ls.local.compileAndRun("(o => o.scrollTop === o.scrollHeight - o.clientHeight)(document.getElementById('outerscroll')) && window.scrollY === 100", null);
     try testing.expect(chained.isTrue());
 
     // overscroll-behavior keeps the latch on a container that can't move, so
     // nothing scrolls at all.
     _ = try ls.local.compileAndRun("document.getElementById('outerscroll').style.overscrollBehavior = 'contain'", null);
+    // The viewport scrolled: the container is 100px higher on screen now.
+    const over_x = try (try ls.local.compileAndRun("document.getElementById('outerscroll').getBoundingClientRect().x + 10", null)).toF64();
+    const over_y = try (try ls.local.compileAndRun("document.getElementById('outerscroll').getBoundingClientRect().y + 10", null)).toF64();
     try ctx.processMessage(.{
         .id = 3,
         .method = "Input.dispatchMouseEvent",
-        .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = 100 },
+        .params = .{ .type = "mouseWheel", .x = over_x, .y = over_y, .deltaY = 100 },
     });
-    const contained = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 400 && window.scrollY === 100", null);
+    const contained = try ls.local.compileAndRun("(o => o.scrollTop === o.scrollHeight - o.clientHeight)(document.getElementById('outerscroll')) && window.scrollY === 100", null);
     try testing.expect(contained.isTrue());
 
     // Reversing direction latches back to the container, which can move again.
@@ -937,7 +941,7 @@ test "cdp.input: dispatchMouseEvent mouseWheel chains once the container is satu
     try ctx.processMessage(.{
         .id = 4,
         .method = "Input.dispatchMouseEvent",
-        .params = .{ .type = "mouseWheel", .x = leaf_x, .y = leaf_y, .deltaY = -500 },
+        .params = .{ .type = "mouseWheel", .x = over_x, .y = over_y, .deltaY = -500 },
     });
     const upward = try ls.local.compileAndRun("document.getElementById('outerscroll').scrollTop === 0 && window.scrollY === 100", null);
     try testing.expect(upward.isTrue());
@@ -1765,9 +1769,10 @@ test "cdp.input: mouse events carry realistic, self-consistent properties" {
     try expectRealMouse(struct {
         fn run(ctx: *testing.TestContext, local: *const lp.js.Local) !void {
             _ = try local.compileAndRun("window.scrollTo(0, 3)", null);
-            // #a's padding edge, which offsetX/Y count from.
-            try testing.expectEqual(0, try jsNumber(local, "document.getElementById('a').getBoundingClientRect().x"));
-            try testing.expectEqual(22, try jsNumber(local, "document.getElementById('a').getBoundingClientRect().y"));
+            // #a's padding edge, which offsetX/Y count from: body's margin in,
+            // 3px scrolled up.
+            try testing.expectEqual(8, try jsNumber(local, "document.getElementById('a').getBoundingClientRect().x"));
+            try testing.expectEqual(5, try jsNumber(local, "document.getElementById('a').getBoundingClientRect().y"));
 
             try ctx.processMessage(.{
                 .id = 1,
@@ -1786,24 +1791,29 @@ test "cdp.input: mouse events carry realistic, self-consistent properties" {
                 \\window.describe = (type) => {
                 \\  const all = events.filter((e) => e.type === type);
                 \\  const e = all[all.length - 1];
-                \\  const fields = [e.clientX, e.clientY, e.screenX, e.screenY, e.pageX, e.pageY, e.offsetX, e.offsetY,
+                \\  const fields = [e.clientX, e.clientY, e.screenX - e.clientX, e.screenY - e.clientY, e.pageX, e.pageY, e.offsetX, e.offsetY,
                 \\    e.movementX, e.movementY, e.button, e.buttons, e.detail, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey];
                 \\  if (e instanceof PointerEvent) fields.push(e.pointerId, e.pointerType, e.width, e.height, e.pressure, e.isPrimary);
                 \\  return fields.join(' ');
                 \\};
             , null);
 
+            // The screen point is the viewport point inset by the window's
+            // frame, as in Chrome.
+            const inset = comptime std.fmt.comptimePrint("{d} {d}", .{ Fingerprint.viewport_inset_left, Fingerprint.viewport_inset_top });
             // The first message ever has nothing to move from.
-            try expectJsString(local, "describe('pointerover')", "10 30 10 30 10 33 10 8 0 0 -1 0 0 false false false false 1 mouse 1 1 0 true");
+            try expectJsString(local, "describe('pointerover')", "10 30 " ++ inset ++ " 10 33 2 25 0 0 -1 0 0 false false false false 1 mouse 1 1 0 true");
             // The second: pointer coordinates stay fractional, mouse ones are
-            // whole, and each moves by the change in its own coordinates.
-            try expectJsString(local, "describe('pointermove')", "13.5 26.25 13.5 26.25 13.5 29.25 13.5 4.25 3.5 -3.75 -1 0 0 false false false false 1 mouse 1 1 0 true");
-            try expectJsString(local, "describe('mousemove')", "13 26 13 26 13 29 13 4 3 -4 0 0 0 false false false false");
-            try expectJsString(local, "describe('pointerdown')", "13.5 26.25 13.5 26.25 13.5 29.25 13.5 4.25 0 0 0 1 0 true true false false 1 mouse 1 1 0.5 true");
-            try expectJsString(local, "describe('mousedown')", "13 26 13 26 13 29 13 4 0 0 0 1 1 true true false false");
-            try expectJsString(local, "describe('pointerup')", "13.5 26.25 13.5 26.25 13.5 29.25 13.5 4.25 0 0 0 0 0 true true false false 1 mouse 1 1 0 true");
-            try expectJsString(local, "describe('mouseup')", "13 26 13 26 13 29 13 4 0 0 0 0 1 true true false false");
-            try expectJsString(local, "describe('click')", "13 26 13 26 13 29 13 4 0 0 0 0 1 true true false false 1 mouse 1 1 0 true");
+            // whole (offsetX/Y rounded, the rest floored, as in Chrome), and
+            // each moves by the change in its own coordinates.
+            try expectJsString(local, "describe('pointermove')", "13.5 26.25 " ++ inset ++ " 13.5 29.25 5.5 21.25 3.5 -3.75 -1 0 0 false false false false 1 mouse 1 1 0 true");
+            try expectJsString(local, "describe('mousemove')", "13 26 " ++ inset ++ " 13 29 6 21 3 -4 0 0 0 false false false false");
+            try expectJsString(local, "describe('pointerdown')", "13.5 26.25 " ++ inset ++ " 13.5 29.25 5.5 21.25 0 0 0 1 0 true true false false 1 mouse 1 1 0.5 true");
+            try expectJsString(local, "describe('mousedown')", "13 26 " ++ inset ++ " 13 29 6 21 0 0 0 1 1 true true false false");
+            try expectJsString(local, "describe('pointerup')", "13.5 26.25 " ++ inset ++ " 13.5 29.25 5.5 21.25 0 0 0 0 0 true true false false 1 mouse 1 1 0 true");
+            try expectJsString(local, "describe('mouseup')", "13 26 " ++ inset ++ " 13 29 6 21 0 0 0 0 1 true true false false");
+            // Chrome's click is not the primary pointer's.
+            try expectJsString(local, "describe('click')", "13 26 " ++ inset ++ " 13 29 6 21 0 0 0 0 1 true true false false 1 mouse 1 1 0 false");
         }
     }.run);
 }
@@ -4060,18 +4070,14 @@ test "cdp.input: pressing a button again mid-chord re-arms its auxclick" {
 }
 
 test "cdp.input: a release that misses every element consumes the latest press" {
+    // Outside the viewport: inside it, a blank point is the root's, as in Chrome.
     const points = [_]struct { x: f64, y: f64 }{
         .{ .x = -1000, .y = -1000 },
-        .{ .x = 700, .y = 500 },
+        .{ .x = 5000, .y = 5000 },
     };
     for (points) |point| {
         try expectMouseSequence(
-            // Bound the fixture's root boxes so (700,500) is a genuine miss.
-            \\document.body.lastElementChild.remove();
-            \\for (const el of [document.documentElement, document.body]) {
-            \\  el.style.width = '200px'; el.style.height = '100px';
-            \\}
-            \\if (document.elementFromPoint(700, 500) !== null) throw new Error('expected an empty hit-test point');
+            \\if (document.elementFromPoint(5000, 5000) !== null) throw new Error('expected an empty hit-test point');
             \\document.getElementById('btn').addEventListener('dblclick', e => window.seq.push(`dblclick:${e.detail}`));
         , &.{
             .{ .type = "mousePressed", .button = "left" },

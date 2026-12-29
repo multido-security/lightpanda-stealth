@@ -24,6 +24,7 @@ const U = @import("../../sys/url.zig");
 const Page = @import("../Page.zig");
 const URLSearchParams = @import("net/URLSearchParams.zig");
 const Blob = @import("Blob.zig");
+const MediaSource = @import("media/MediaSource.zig");
 const Execution = js.Execution;
 
 const URL = @This();
@@ -44,9 +45,9 @@ pub fn init(url: []const u8, maybe_base: ?[]const u8, exec: *const Execution) !*
     var err: i32 = 0;
     const u = blk: {
         if (maybe_base) |base| {
-            break :blk U.url_parse_with_base(base.ptr, base.len, url.ptr, url.len, &err) orelse return error.TypeError;
+            break :blk U.url_parse_with_base(base.ptr, base.len, url.ptr, url.len, &err) orelse return exec.js.fail(error.TypeError, "Invalid URL", .{});
         }
-        break :blk U.url_parse(url.ptr, url.len, &err) orelse return error.TypeError;
+        break :blk U.url_parse(url.ptr, url.len, &err) orelse return exec.js.fail(error.TypeError, "Invalid URL", .{});
     };
     errdefer U.url_free(u);
 
@@ -293,8 +294,19 @@ pub fn toString(self: *const URL, _: *const Execution) ![]const u8 {
 
 const canParse = @import("../URL.zig").canParse;
 
-fn createObjectURL(blob: *Blob, exec: *const Execution) ![]const u8 {
-    return exec.page.createBlobUrl(blob, exec.origin(), exec.frameId());
+fn createObjectURL(object: js.Value, exec: *const Execution) ![]const u8 {
+    if (object.isObject()) {
+        if (object.toZig(*Blob)) |blob| {
+            return exec.page.createBlobUrl(blob, exec.origin(), exec.frameId());
+        } else |_| {}
+        // A MediaSource's URL resolves to no resource: nothing attaches it.
+        if (object.toZig(*MediaSource)) |_| {
+            var uuid: [36]u8 = undefined;
+            @import("../../id.zig").uuidv4(&uuid);
+            return exec.page.arena.print("blob:{s}/{s}", .{ exec.origin() orelse "null", uuid });
+        } else |_| {}
+    }
+    return exec.js.fail(error.TypeError, "Overload resolution failed.", .{});
 }
 
 fn revokeObjectURL(url: []const u8, exec: *const Execution) void {
@@ -311,28 +323,30 @@ pub const JsApi = struct {
 
     pub const Meta = struct {
         pub const name = "URL";
+        pub const global_alias = "webkitURL";
         pub var class_id: bridge.ClassId = undefined;
     };
 
     pub const constructor = bridge.constructor(URL.init, .{});
+
     pub const parse = bridge.function(URL.parse, .{ .static = true });
     pub const canParse = bridge.function(URL.canParse, .{ .static = true });
     pub const createObjectURL = bridge.function(URL.createObjectURL, .{ .static = true });
     pub const revokeObjectURL = bridge.function(URL.revokeObjectURL, .{ .static = true });
-    pub const toString = bridge.function(URL.toString, .{});
-    pub const toJSON = bridge.function(URL.toString, .{});
-    pub const href = bridge.accessor(URL.toString, URL.setHref, .{});
-    pub const search = bridge.accessor(URL.getSearch, URL.setSearch, .{});
-    pub const hash = bridge.accessor(URL.getHash, URL.setHash, .{});
-    pub const pathname = bridge.accessor(URL.getPathname, URL.setPathname, .{});
-    pub const username = bridge.accessor(URL.getUsername, URL.setUsername, .{});
-    pub const password = bridge.accessor(URL.getPassword, URL.setPassword, .{});
-    pub const hostname = bridge.accessor(URL.getHostname, URL.setHostname, .{});
-    pub const host = bridge.accessor(URL.getHost, URL.setHost, .{});
-    pub const port = bridge.accessor(URL.getPort, URL.setPort, .{});
     pub const origin = bridge.accessor(URL.getOrigin, null, .{});
     pub const protocol = bridge.accessor(URL.getProtocol, URL.setProtocol, .{});
+    pub const username = bridge.accessor(URL.getUsername, URL.setUsername, .{});
+    pub const password = bridge.accessor(URL.getPassword, URL.setPassword, .{});
+    pub const host = bridge.accessor(URL.getHost, URL.setHost, .{});
+    pub const hostname = bridge.accessor(URL.getHostname, URL.setHostname, .{});
+    pub const port = bridge.accessor(URL.getPort, URL.setPort, .{});
+    pub const pathname = bridge.accessor(URL.getPathname, URL.setPathname, .{});
+    pub const search = bridge.accessor(URL.getSearch, URL.setSearch, .{});
     pub const searchParams = bridge.accessor(URL.getSearchParams, null, .{});
+    pub const hash = bridge.accessor(URL.getHash, URL.setHash, .{});
+    pub const href = bridge.accessor(URL.toString, URL.setHref, .{});
+    pub const toJSON = bridge.function(URL.toString, .{});
+    pub const toString = bridge.function(URL.toString, .{});
 };
 
 const testing = @import("../../testing.zig");

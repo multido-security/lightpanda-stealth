@@ -57,6 +57,8 @@ _signal: ?*AbortSignal,
 _referrer: ReferrerValue,
 _referrer_policy: ?referrer.Policy,
 _body_used: bool = false,
+_integrity: []const u8 = "",
+_keepalive: bool = false,
 
 pub const Input = union(enum) {
     request: *Request,
@@ -67,7 +69,11 @@ pub const InitOpts = struct {
     body: ?BodyInit = null,
     cache: ?Cache = null,
     credentials: ?Credentials = null,
+    // No `duplex`: reading it tells a feature probe (ky's) that uploads can
+    // stream, and they can't here.
     headers: ?Headers.InitOpts = null,
+    integrity: ?[]const u8 = null,
+    keepalive: ?bool = null,
     method: ?[]const u8 = null,
     mode: ?Mode = null,
     priority: ?[]const u8 = null,
@@ -254,6 +260,14 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         ._signal = signal,
         ._referrer = referrer_value,
         ._referrer_policy = referrer_policy,
+        ._integrity = if (opts.integrity) |i| try arena.dupe(u8, i) else switch (input) {
+            .url => "",
+            .request => |r| try arena.dupe(u8, r._integrity),
+        },
+        ._keepalive = opts.keepalive orelse switch (input) {
+            .url => false,
+            .request => |r| r._keepalive,
+        },
     };
     arena.report();
     return self;
@@ -513,6 +527,8 @@ pub fn clone(self: *Request, exec: *const Execution) !*Request {
             else => self._referrer,
         },
         ._referrer_policy = self._referrer_policy,
+        ._integrity = try arena.dupe(u8, self._integrity),
+        ._keepalive = self._keepalive,
     };
     arena.report();
     return request;
@@ -540,6 +556,14 @@ pub fn getReferrerPolicy(self: *Request) []const u8 {
     };
 }
 
+fn getIntegrity(self: *const Request) []const u8 {
+    return self._integrity;
+}
+
+fn getKeepalive(self: *const Request) bool {
+    return self._keepalive;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Request);
 
@@ -549,26 +573,37 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(Request.init, .{});
-    pub const url = bridge.accessor(Request.getUrl, null, .{});
+
     pub const method = bridge.accessor(Request.getMethod, null, .{});
+    pub const url = bridge.accessor(Request.getUrl, null, .{});
     pub const headers = bridge.accessor(Request.getHeaders, null, .{});
-    pub const cache = bridge.accessor(Request.getCache, null, .{});
-    pub const credentials = bridge.accessor(Request.getCredentials, null, .{});
-    pub const redirect = bridge.accessor(Request.getRedirect, null, .{});
-    pub const mode = bridge.accessor(Request.getMode, null, .{});
-    pub const signal = bridge.accessor(Request.getSignal, null, .{});
-    pub const bodyUsed = bridge.accessor(Request.getBodyUsed, null, .{});
-    pub const body = bridge.accessor(Request.getBody, null, .{});
-    pub const blob = bridge.function(Request.blob, .{});
-    pub const text = bridge.function(Request.text, .{});
-    pub const json = bridge.function(Request.json, .{});
-    pub const arrayBuffer = bridge.function(Request.arrayBuffer, .{});
-    pub const bytes = bridge.function(Request.bytes, .{});
-    pub const formData = bridge.function(Request.formData, .{});
-    pub const textStream = bridge.function(Request.textStream, .{});
-    pub const clone = bridge.function(Request.clone, .{});
+
+    // A script's request has no destination and isn't a navigation.
+    pub const destination = bridge.fixed("", .{});
+
     pub const referrer = bridge.accessor(Request.getReferrer, null, .{});
     pub const referrerPolicy = bridge.accessor(Request.getReferrerPolicy, null, .{});
+    pub const mode = bridge.accessor(Request.getMode, null, .{});
+    pub const credentials = bridge.accessor(Request.getCredentials, null, .{});
+    pub const cache = bridge.accessor(Request.getCache, null, .{});
+    pub const redirect = bridge.accessor(Request.getRedirect, null, .{});
+    pub const integrity = bridge.accessor(Request.getIntegrity, null, .{});
+    pub const keepalive = bridge.accessor(Request.getKeepalive, null, .{});
+    pub const signal = bridge.accessor(Request.getSignal, null, .{});
+    pub const duplex = bridge.fixed("half", .{});
+    pub const isHistoryNavigation = bridge.fixed(false, .{});
+    pub const bodyUsed = bridge.accessor(Request.getBodyUsed, null, .{});
+    pub const arrayBuffer = bridge.function(Request.arrayBuffer, .{});
+    pub const blob = bridge.function(Request.blob, .{});
+    pub const clone = bridge.function(Request.clone, .{});
+    pub const formData = bridge.function(Request.formData, .{});
+    pub const json = bridge.function(Request.json, .{});
+    pub const text = bridge.function(Request.text, .{});
+    pub const targetAddressSpace = bridge.fixed("unknown", .{});
+    pub const isReloadNavigation = bridge.fixed(false, .{});
+    pub const body = bridge.accessor(Request.getBody, null, .{});
+    pub const bytes = bridge.function(Request.bytes, .{});
+    pub const textStream = bridge.function(Request.textStream, .{});
 };
 
 const testing = @import("../../../testing.zig");

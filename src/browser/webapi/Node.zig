@@ -169,7 +169,7 @@ const AdjacentVariant = enum { html, node };
 /// insertAdjacentHTML, insertAdjacentElement and insertAdjacentText.
 /// * `target_node` is `*Node` (where we actually insert),
 /// * `previous_node` is `?*Node`.
-pub fn findAdjacentNodes(self: *Node, position: []const u8, variant: AdjacentVariant) !struct { *Node, ?*Node } {
+pub fn findAdjacentNodes(self: *Node, position: []const u8, variant: AdjacentVariant, frame: *const Frame) !struct { *Node, ?*Node } {
     // Case-insensitive match per HTML spec.
     // "beforeend" was the most common case in my tests; we might adjust the order
     // depending on which ones websites prefer most.
@@ -183,29 +183,29 @@ pub fn findAdjacentNodes(self: *Node, position: []const u8, variant: AdjacentVar
     }
 
     if (std.ascii.eqlIgnoreCase(position, "beforebegin")) {
-        return .{ try self.adjacentParent(variant), self };
+        return .{ try self.adjacentParent(variant, frame), self };
     }
 
     if (std.ascii.eqlIgnoreCase(position, "afterend")) {
         // Get the next sibling or null; null indicates our node is the only one.
-        return .{ try self.adjacentParent(variant), self.nextSibling() };
+        return .{ try self.adjacentParent(variant, frame), self.nextSibling() };
     }
 
     // Returned if:
     // * position is not one of the four listed values.
     // * The input is XML that is not well-formed.
-    return error.SyntaxError;
+    return frame.js.fail(error.SyntaxError, "The value provided ('{s}') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.", .{position});
 }
 
 // beforebegin/afterend insert into the parent, which must exist and, for the
 // html variant, cannot be a document.
-fn adjacentParent(self: *Node, variant: AdjacentVariant) !*Node {
+fn adjacentParent(self: *Node, variant: AdjacentVariant, frame: *const Frame) !*Node {
     const parent_node = self.parentNode() orelse switch (variant) {
-        .html => return error.NoModificationAllowed,
+        .html => return frame.js.fail(error.NoModificationAllowed, "The element has no parent.", .{}),
         .node => return error.AdjacentNoParent,
     };
     if (variant == .html and parent_node._type == .document) {
-        return error.NoModificationAllowed;
+        return frame.js.fail(error.NoModificationAllowed, "The element has no parent.", .{});
     }
     return parent_node;
 }
@@ -246,35 +246,38 @@ pub fn parentElement(self: *const Node) ?*Element {
 // node type, then the document-parent structure rules.
 const PreInsertMode = enum { insert, replace };
 
-fn ensurePreInsertValidity(parent: *Node, node: *Node, child: ?*Node, comptime mode: PreInsertMode) !void {
+fn ensurePreInsertValidity(parent: *Node, node: *Node, child: ?*Node, comptime mode: PreInsertMode, frame: *const Frame) !void {
     switch (parent._type) {
         .document, .document_fragment, .element => {},
-        else => return error.HierarchyError,
+        else => return frame.js.fail(error.HierarchyError, "This node type does not support this method.", .{}),
     }
 
     if (node.isHostIncludingInclusiveAncestorOf(parent)) {
-        return error.HierarchyError;
+        return frame.js.fail(error.HierarchyError, "The new child element contains the parent.", .{});
     }
 
     if (child) |c| {
         if (c._parent == null or c._parent.? != parent) {
-            return error.NotFound;
+            return switch (mode) {
+                .insert => frame.js.fail(error.NotFound, "The node before which the new node is to be inserted is not a child of this node.", .{}),
+                .replace => frame.js.fail(error.NotFound, "The node to be replaced is not a child of this node.", .{}),
+            };
         }
     }
 
     switch (node._type) {
-        .document, .attribute => return error.HierarchyError,
+        .document, .attribute => return notAcceptedType(parent, node, frame),
         .cdata => {
             const cd = node.subtype(CData);
             if ((cd._type == .text or cd._type == .cdata_section) and parent._type == .document) {
                 // A Text node (CDATASection included) cannot be a child of a
                 // document.
-                return error.HierarchyError;
+                return notAcceptedType(parent, node, frame);
             }
         },
         .document_type => {
             if (parent._type != .document) {
-                return error.HierarchyError;
+                return notAcceptedType(parent, node, frame);
             }
         },
         else => {},
@@ -296,26 +299,26 @@ fn ensurePreInsertValidity(parent: *Node, node: *Node, child: ?*Node, comptime m
                         // A Text node (CDATASection included) cannot be a
                         // child of a document.
                         if (cd._type == .text or cd._type == .cdata_section) {
-                            return error.HierarchyError;
+                            return notAcceptedType(parent, frag_child, frame);
                         }
                     },
                     else => {},
                 }
             }
             if (element_count > 1) {
-                return error.HierarchyError;
+                return frame.js.fail(error.HierarchyError, "Only one element on document allowed.", .{});
             }
             if (element_count == 1) {
-                try checkDocumentElementRules(parent, node, child, mode);
+                try checkDocumentElementRules(parent, node, child, mode, frame);
             }
         },
-        .element => try checkDocumentElementRules(parent, node, child, mode),
+        .element => try checkDocumentElementRules(parent, node, child, mode, frame),
         .document_type => {
             var it = parent.childrenIterator();
             while (it.next()) |existing| {
                 if (existing._type == .document_type and existing != node) {
                     if (mode == .replace and existing == child) continue;
-                    return error.HierarchyError;
+                    return frame.js.fail(error.HierarchyError, "Only one doctype on document allowed.", .{});
                 }
             }
             if (child) |c| {
@@ -339,13 +342,13 @@ fn ensurePreInsertValidity(parent: *Node, node: *Node, child: ?*Node, comptime m
     }
 }
 
-fn checkDocumentElementRules(parent: *Node, node: *Node, child: ?*Node, comptime mode: PreInsertMode) !void {
+fn checkDocumentElementRules(parent: *Node, node: *Node, child: ?*Node, comptime mode: PreInsertMode, frame: *const Frame) !void {
     // A document can have at most one element child.
     var it = parent.childrenIterator();
     while (it.next()) |existing| {
         if (existing._type == .element and existing != node) {
             if (mode == .replace and existing == child) continue;
-            return error.HierarchyError;
+            return frame.js.fail(error.HierarchyError, "Only one element on document allowed.", .{});
         }
     }
     if (child) |c| {
@@ -362,8 +365,16 @@ fn checkDocumentElementRules(parent: *Node, node: *Node, child: ?*Node, comptime
     }
 }
 
+// Nodes of type '#text' may not be inserted inside nodes of type '#document'.
+fn notAcceptedType(parent: *const Node, node: *const Node, frame: *const Frame) error{HierarchyError} {
+    return frame.js.fail(error.HierarchyError, "Nodes of type '{s}' may not be inserted inside nodes of type '{s}'.", .{
+        node.getNodeName(frame.local_arena),
+        parent.getNodeName(frame.local_arena),
+    });
+}
+
 pub fn appendChild(self: *Node, child: *Node, frame: *Frame) !*Node {
-    try ensurePreInsertValidity(self, child, null, .insert);
+    try ensurePreInsertValidity(self, child, null, .insert, frame);
 
     if (child.is(DocumentFragment)) |_| {
         try frame.appendAllChildren(child, self);
@@ -761,11 +772,11 @@ pub fn removeChild(self: *Node, child: *Node, frame: *Frame) !*Node {
             return child;
         }
     }
-    return error.NotFound;
+    return frame.js.fail(error.NotFound, "The node to be removed is not a child of this node.", .{});
 }
 
 pub fn insertBefore(self: *Node, new_node: *Node, ref_node_: ?*Node, frame: *Frame) !*Node {
-    try ensurePreInsertValidity(self, new_node, ref_node_, .insert);
+    try ensurePreInsertValidity(self, new_node, ref_node_, .insert, frame);
     return self.insertBeforeInner(new_node, ref_node_, frame);
 }
 
@@ -829,7 +840,7 @@ fn insertBeforeInner(self: *Node, new_node: *Node, ref_node_: ?*Node, frame: *Fr
 }
 
 pub fn replaceChild(self: *Node, new_child: *Node, old_child: *Node, frame: *Frame) !*Node {
-    try ensurePreInsertValidity(self, new_child, old_child, .replace);
+    try ensurePreInsertValidity(self, new_child, old_child, .replace, frame);
 
     frame.domChanged();
     const notify = Frame.observers.hasMutationObservers(frame);
@@ -1379,24 +1390,42 @@ fn _normalize(self: *Node, allocator: Allocator, buffer: *std.ArrayList(u8), fra
 
         if (text_node.asCData().getData().len == 0) {
             frame.removeNode(self, current_node, .{ .reconnect_to = null });
+            frame.domChanged();
             child = next_node;
             continue;
         }
 
         if (next_node) |next| {
             if (next.is(CData.Text)) |_| {
-                try buffer.appendSlice(allocator, text_node.ownData());
-
-                while (next_node) |node_to_merge| {
-                    const next_text_node = node_to_merge.is(CData.Text) orelse break;
-                    try buffer.appendSlice(allocator, next_text_node.ownData());
-
-                    const to_remove = node_to_merge;
-                    next_node = node_to_merge.nextSibling();
-                    frame.removeNode(self, to_remove, .{ .reconnect_to = null });
+                // The data of the Text nodes that follow, appended (a
+                // characterData mutation, as replaceData makes it).
+                var merging = next_node;
+                while (merging) |n| {
+                    const t = n.is(CData.Text) orelse break;
+                    try buffer.appendSlice(allocator, t.ownData());
+                    merging = n.nextSibling();
                 }
-                text_node.asCData()._data = try frame.dupeSSO(buffer.items);
+                const cdata = text_node.asCData();
+                var length: u32 = @intCast(cdata.getLength());
+                try cdata.replaceData(length, 0, buffer.items, frame);
                 buffer.clearRetainingCapacity();
+
+                // Live ranges in, or between, the merged nodes move into
+                // this one, before the merged nodes go.
+                var index: u32 = if (self.getChildIndex(current_node)) |i| @intCast(i + 1) else 0;
+                merging = next_node;
+                while (merging) |n| : (index += 1) {
+                    const t = n.is(CData.Text) orelse break;
+                    frame.updateRangesForNormalize(current_node, n, self, index, length);
+                    length += @intCast(t.asCData().getLength());
+                    merging = n.nextSibling();
+                }
+                while (next_node) |node_to_merge| {
+                    if (node_to_merge.is(CData.Text) == null) break;
+                    next_node = node_to_merge.nextSibling();
+                    frame.removeNode(self, node_to_merge, .{ .reconnect_to = null });
+                    frame.domChanged();
+                }
             }
         }
 
@@ -1410,6 +1439,21 @@ pub const GetElementsByTagNameResult = union(enum) {
     all_elements: collections.NodeLive(.all_elements),
 };
 // Not exposed in the WebAPI, but used by both Element and Document
+// getElementsByTagName() and its siblings give one collection per root, kind
+// and name, as Chrome does: the collection is live, so it is always current.
+pub fn cachedCollection(self: *Node, comptime kind: []const u8, name: []const u8, comptime func: anytype, args: anytype, frame: *Frame) !js.Value {
+    const local = frame.js.local.?;
+    const key = try std.fmt.allocPrint(frame.call_arena, "{s}:{x}:{s}", .{ kind, @intFromPtr(self), name });
+    if (local.getCachedValue(key)) |cached| return cached;
+    const js_value = try local.zigValueToJs(try @call(.auto, func, args), .{});
+    try local.putCachedValue(key, js_value);
+    return js_value;
+}
+
+pub fn collectionNsName(namespace: ?[]const u8, local_name: []const u8, frame: *Frame) ![]const u8 {
+    return std.fmt.allocPrint(frame.call_arena, "{s}\x00{s}\x00{s}", .{ if (namespace == null) "n" else "s", namespace orelse "", local_name });
+}
+
 pub fn getElementsByTagName(self: *Node, tag_name: []const u8, frame: *Frame) !GetElementsByTagNameResult {
     if (tag_name.len > 256) {
         // 256 seems generous.
@@ -1567,7 +1611,7 @@ pub fn replaceChildren(self: *Node, nodes: []const NodeOrText, frame: *Frame) !v
 // and added node, so per-node notification is suppressed.
 fn replaceAll(self: *Node, node_: ?*Node, frame: *Frame) !void {
     if (node_) |node| {
-        try ensurePreInsertValidity(self, node, null, .insert);
+        try ensurePreInsertValidity(self, node, null, .insert, frame);
     }
 
     frame.domChanged();
@@ -1807,6 +1851,17 @@ pub fn isOutsideFlatTree(self: *const Node) bool {
     return slot._assigned.items.len > 0;
 }
 
+/// Whether the node is in the flat tree: neither it nor a flat-tree ancestor
+/// is outside it (see isOutsideFlatTree). A shadow host's unslotted child is
+/// outside, with its subtree and any shadow tree in it.
+pub fn isInFlatTree(self: *Node, frame: *const Frame) bool {
+    var current: ?*Node = self;
+    while (current) |node| : (current = node.flatTreeParent(frame)) {
+        if (node.isOutsideFlatTree()) return false;
+    }
+    return true;
+}
+
 /// The flat-tree parent element: shadow content inherits from its host, a
 /// slotted node from its slot.
 pub fn flatTreeParentElement(self: *Node, frame: *const Frame) ?*Element {
@@ -1866,32 +1921,33 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const ELEMENT_NODE = bridge.property(1, .{ .template = true });
-    pub const ATTRIBUTE_NODE = bridge.property(2, .{ .template = true });
-    pub const TEXT_NODE = bridge.property(3, .{ .template = true });
-    pub const CDATA_SECTION_NODE = bridge.property(4, .{ .template = true });
-    pub const ENTITY_REFERENCE_NODE = bridge.property(5, .{ .template = true });
-    pub const ENTITY_NODE = bridge.property(6, .{ .template = true });
-    pub const PROCESSING_INSTRUCTION_NODE = bridge.property(7, .{ .template = true });
-    pub const COMMENT_NODE = bridge.property(8, .{ .template = true });
-    pub const DOCUMENT_NODE = bridge.property(9, .{ .template = true });
-    pub const DOCUMENT_TYPE_NODE = bridge.property(10, .{ .template = true });
-    pub const DOCUMENT_FRAGMENT_NODE = bridge.property(11, .{ .template = true });
-    pub const NOTATION_NODE = bridge.property(12, .{ .template = true });
-
-    pub const DOCUMENT_POSITION_DISCONNECTED = bridge.property(0x01, .{ .template = true });
-    pub const DOCUMENT_POSITION_PRECEDING = bridge.property(0x02, .{ .template = true });
-    pub const DOCUMENT_POSITION_FOLLOWING = bridge.property(0x04, .{ .template = true });
-    pub const DOCUMENT_POSITION_CONTAINS = bridge.property(0x08, .{ .template = true });
-    pub const DOCUMENT_POSITION_CONTAINED_BY = bridge.property(0x10, .{ .template = true });
-    pub const DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = bridge.property(0x20, .{ .template = true });
+    pub const nodeType = bridge.accessor(Node.getNodeType, null, .{});
 
     pub const nodeName = bridge.accessor(struct {
         fn wrap(self: *const Node, frame: *Frame) []const u8 {
             return self.getNodeName(frame.local_arena);
         }
     }.wrap, null, .{});
-    pub const nodeType = bridge.accessor(Node.getNodeType, null, .{});
+
+    pub const baseURI = bridge.accessor(_baseURI, null, .{});
+    fn _baseURI(self: *Node, frame: *const Frame) []const u8 {
+        const doc = self.getDocument(frame);
+        if (doc._frame) |doc_frame| {
+            return doc_frame.base();
+        }
+        return doc.getURL(frame);
+    }
+
+    pub const isConnected = bridge.accessor(Node.isConnected, null, .{});
+    pub const ownerDocument = bridge.accessor(Node.ownerDocument, null, .{});
+    pub const parentNode = bridge.accessor(Node.parentNode, null, .{});
+    pub const parentElement = bridge.accessor(Node.parentElement, null, .{});
+    pub const childNodes = bridge.accessor(Node.childNodes, null, .{ .cache = .{ .private = "child_nodes" } });
+    pub const firstChild = bridge.accessor(Node.firstChild, null, .{});
+    pub const lastChild = bridge.accessor(Node.lastChild, null, .{});
+    pub const previousSibling = bridge.accessor(Node.previousSibling, null, .{});
+    pub const nextSibling = bridge.accessor(Node.nextSibling, null, .{});
+    pub const nodeValue = bridge.accessor(Node.getNodeValue, Node.setNodeValue, .{ .ce_reactions = true });
 
     pub const textContent = bridge.accessor(_textContext, _setTextContent, .{ .ce_reactions = true });
     // textContent is a nullable DOMString: null (and undefined) mean the empty string.
@@ -1915,66 +1971,75 @@ pub const JsApi = struct {
         }
     }
 
-    pub const firstChild = bridge.accessor(Node.firstChild, null, .{});
-    pub const lastChild = bridge.accessor(Node.lastChild, null, .{});
-    pub const nextSibling = bridge.accessor(Node.nextSibling, null, .{});
-    pub const previousSibling = bridge.accessor(Node.previousSibling, null, .{});
-    pub const parentNode = bridge.accessor(Node.parentNode, null, .{});
-    pub const parentElement = bridge.accessor(Node.parentElement, null, .{});
+    pub const ELEMENT_NODE = bridge.property(1, .{ .template = true });
+    pub const ATTRIBUTE_NODE = bridge.property(2, .{ .template = true });
+    pub const TEXT_NODE = bridge.property(3, .{ .template = true });
+    pub const CDATA_SECTION_NODE = bridge.property(4, .{ .template = true });
+    pub const ENTITY_REFERENCE_NODE = bridge.property(5, .{ .template = true });
+    pub const ENTITY_NODE = bridge.property(6, .{ .template = true });
+    pub const PROCESSING_INSTRUCTION_NODE = bridge.property(7, .{ .template = true });
+    pub const COMMENT_NODE = bridge.property(8, .{ .template = true });
+    pub const DOCUMENT_NODE = bridge.property(9, .{ .template = true });
+    pub const DOCUMENT_TYPE_NODE = bridge.property(10, .{ .template = true });
+    pub const DOCUMENT_FRAGMENT_NODE = bridge.property(11, .{ .template = true });
+    pub const NOTATION_NODE = bridge.property(12, .{ .template = true });
+    pub const DOCUMENT_POSITION_DISCONNECTED = bridge.property(0x01, .{ .template = true });
+    pub const DOCUMENT_POSITION_PRECEDING = bridge.property(0x02, .{ .template = true });
+    pub const DOCUMENT_POSITION_FOLLOWING = bridge.property(0x04, .{ .template = true });
+    pub const DOCUMENT_POSITION_CONTAINS = bridge.property(0x08, .{ .template = true });
+    pub const DOCUMENT_POSITION_CONTAINED_BY = bridge.property(0x10, .{ .template = true });
+    pub const DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = bridge.property(0x20, .{ .template = true });
     pub const appendChild = bridge.function(Node.appendChild, .{ .ce_reactions = true });
-    pub const childNodes = bridge.accessor(Node.childNodes, null, .{ .cache = .{ .private = "child_nodes" } });
-    pub const isConnected = bridge.accessor(Node.isConnected, null, .{});
-    pub const ownerDocument = bridge.accessor(Node.ownerDocument, null, .{});
-    pub const hasChildNodes = bridge.function(Node.hasChildNodes, .{});
-    pub const isSameNode = bridge.function(_isSameNode, .{});
-    fn _isSameNode(self: *const Node, other: js.Nullable(*Node)) bool {
-        return self.isSameNode(other.value);
-    }
+    pub const cloneNode = bridge.function(Node.cloneNode, .{ .ce_reactions = true });
+    pub const compareDocumentPosition = bridge.function(Node.compareDocumentPosition, .{});
+
     pub const contains = bridge.function(_contains, .{});
     fn _contains(self: *const Node, other: js.Nullable(*const Node)) bool {
         return self.contains(other.value);
     }
-    pub const removeChild = bridge.function(Node.removeChild, .{ .ce_reactions = true });
-    pub const nodeValue = bridge.accessor(Node.getNodeValue, Node.setNodeValue, .{ .ce_reactions = true });
-    pub const insertBefore = bridge.function(_insertBefore, .{ .ce_reactions = true });
-    fn _insertBefore(self: *Node, new_node: *Node, ref_node: js.Nullable(*Node), frame: *Frame) !*Node {
-        return self.insertBefore(new_node, ref_node.value, frame);
-    }
-    pub const replaceChild = bridge.function(Node.replaceChild, .{ .ce_reactions = true });
-    pub const normalize = bridge.function(Node.normalize, .{ .ce_reactions = true });
-    pub const cloneNode = bridge.function(Node.cloneNode, .{ .ce_reactions = true });
-    pub const compareDocumentPosition = bridge.function(Node.compareDocumentPosition, .{});
+
     pub const getRootNode = bridge.function(_getRootNode, .{});
     // The `options` argument is optional in JS; default it before calling the
     // (non-optional) Node.getRootNode.
     fn _getRootNode(self: *Node, opts: ?GetRootNodeOpts) *Node {
         return self.getRootNode(opts orelse .{});
     }
-    pub const isEqualNode = bridge.function(_isEqualNode, .{});
-    fn _isEqualNode(self: *Node, other: js.Nullable(*Node), frame: *Frame) bool {
-        return self.isEqualNode(other.value orelse return false, frame);
+
+    pub const hasChildNodes = bridge.function(Node.hasChildNodes, .{});
+
+    pub const insertBefore = bridge.function(_insertBefore, .{ .ce_reactions = true });
+    fn _insertBefore(self: *Node, new_node: *Node, ref_node: js.Nullable(*Node), frame: *Frame) !*Node {
+        return self.insertBefore(new_node, ref_node.value, frame);
     }
-    pub const lookupNamespaceURI = bridge.function(_lookupNamespaceURI, .{});
-    fn _lookupNamespaceURI(self: *Node, prefix: js.Nullable([]const u8), frame: *Frame) ?[]const u8 {
-        return self.lookupNamespaceURI(prefix.value, frame);
-    }
-    pub const lookupPrefix = bridge.function(_lookupPrefix, .{});
-    fn _lookupPrefix(self: *Node, namespace: js.Nullable([]const u8), frame: *Frame) ?[]const u8 {
-        return self.lookupPrefix(namespace.value, frame);
-    }
+
     pub const isDefaultNamespace = bridge.function(_isDefaultNamespace, .{});
     fn _isDefaultNamespace(self: *Node, namespace: js.Nullable([]const u8), frame: *Frame) bool {
         return self.isDefaultNamespace(namespace.value, frame);
     }
 
-    pub const baseURI = bridge.accessor(_baseURI, null, .{});
-    fn _baseURI(self: *Node, frame: *const Frame) []const u8 {
-        const doc = self.getDocument(frame);
-        if (doc._frame) |doc_frame| {
-            return doc_frame.base();
-        }
-        return doc.getURL(frame);
+    pub const isEqualNode = bridge.function(_isEqualNode, .{});
+    fn _isEqualNode(self: *Node, other: js.Nullable(*Node), frame: *Frame) bool {
+        return self.isEqualNode(other.value orelse return false, frame);
     }
+
+    pub const isSameNode = bridge.function(_isSameNode, .{});
+    fn _isSameNode(self: *const Node, other: js.Nullable(*Node)) bool {
+        return self.isSameNode(other.value);
+    }
+
+    pub const lookupNamespaceURI = bridge.function(_lookupNamespaceURI, .{});
+    fn _lookupNamespaceURI(self: *Node, prefix: js.Nullable([]const u8), frame: *Frame) ?[]const u8 {
+        return self.lookupNamespaceURI(prefix.value, frame);
+    }
+
+    pub const lookupPrefix = bridge.function(_lookupPrefix, .{});
+    fn _lookupPrefix(self: *Node, namespace: js.Nullable([]const u8), frame: *Frame) ?[]const u8 {
+        return self.lookupPrefix(namespace.value, frame);
+    }
+
+    pub const normalize = bridge.function(Node.normalize, .{ .ce_reactions = true });
+    pub const removeChild = bridge.function(Node.removeChild, .{ .ce_reactions = true });
+    pub const replaceChild = bridge.function(Node.replaceChild, .{ .ce_reactions = true });
 };
 
 pub const Build = struct {

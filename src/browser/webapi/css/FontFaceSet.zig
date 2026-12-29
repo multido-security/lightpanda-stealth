@@ -26,14 +26,26 @@ const Event = @import("../Event.zig");
 const EventTarget = @import("../EventTarget.zig");
 
 const FontFace = @import("FontFace.zig");
+const Slots = @import("Highlight.zig").Slots;
+const GenericIterator = @import("../collections/iterator.zig").Entry;
+const IteratorParent = @import("../collections/iterator.zig").IteratorPrototype;
+
+const log = lp.log;
+const Execution = js.Execution;
 
 const FontFaceSet = @This();
+
+pub fn registerTypes() []const type {
+    return &.{ FontFaceSet, ValueIterator, EntryIterator };
+}
 
 pub const Proto = EventTarget;
 
 _rc: lp.RC = .{},
 _proto: *EventTarget,
 _arena: *lp.Arena,
+// The FontFaces added, by identity, in insertion order (a setlike).
+_faces: Slots(js.Value.Global) = .{},
 
 pub fn init(frame: *Frame) !*FontFaceSet {
     const arena = try frame.getArena(.tiny, "FontFaceSet");
@@ -96,10 +108,88 @@ pub fn load(self: *FontFaceSet, font: []const u8, frame: *Frame) !js.Promise {
     return frame.js.local.?.resolvePromise({});
 }
 
-// add(fontFace) - no-op; headless browser does not track loaded fonts.
-pub fn add(self: *FontFaceSet, _: *FontFace) *FontFaceSet {
+fn indexOf(self: *const FontFaceSet, face: js.Value) ?usize {
+    for (self._faces.items.items, 0..) |item, i| {
+        const existing = item orelse continue;
+        if (existing.local(face.local).strictEquals(face)) return i;
+    }
+    return null;
+}
+
+// add(fontFace): a setlike add. Nothing is loaded from it.
+pub fn add(self: *FontFaceSet, face: js.Value) !*FontFaceSet {
+    _ = try face.toZig(*FontFace);
+    if (self.indexOf(face) == null) {
+        try self._faces.append(self._arena.allocator(), try face.persist());
+    }
     return self;
 }
+
+fn getSize(self: *const FontFaceSet) u32 {
+    return self._faces.size;
+}
+
+fn has(self: *const FontFaceSet, face: js.Value) bool {
+    return self.indexOf(face) != null;
+}
+
+fn delete(self: *FontFaceSet, face: js.Value) bool {
+    self._faces.remove(self.indexOf(face) orelse return false);
+    return true;
+}
+
+fn clear(self: *FontFaceSet) void {
+    self._faces.clear();
+}
+
+fn values(self: *FontFaceSet, exec: *const Execution) !*ValueIterator {
+    return .init(.{ .set = self }, exec);
+}
+
+fn entries(self: *FontFaceSet, exec: *const Execution) !*EntryIterator {
+    return .init(.{ .set = self }, exec);
+}
+
+fn forEach(self: *FontFaceSet, cb_: js.Function, js_this_: ?js.Object, exec: *const Execution) !void {
+    const cb = if (js_this_) |js_this| try cb_.withThis(js_this) else cb_;
+    var it = Iterator{ .set = self };
+    it.acquireRef();
+    defer it.releaseRef(exec.page);
+    while (it.next(exec)) |entry| {
+        var caught: js.TryCatch.Caught = .{};
+        cb.tryCall(void, .{ entry.@"0", entry.@"1", self }, &caught) catch {
+            log.debug(.js, "forEach callback", .{ .caught = caught, .source = "FontFaceSet" });
+        };
+    }
+}
+
+pub const Iterator = struct {
+    pub const iterator_tag = "FontFaceSet Iterator";
+    pub const iterator_parent: IteratorParent = .set;
+
+    index: usize = 0,
+    done: bool = false,
+    set: *FontFaceSet,
+
+    pub const Entry = struct { js.Value, js.Value };
+
+    pub fn next(self: *Iterator, exec: *const Execution) ?Iterator.Entry {
+        const face = self.set._faces.next(&self.index, &self.done) orelse return null;
+        const value = face.local(exec.js.local.?);
+        return .{ value, value };
+    }
+
+    pub fn acquireRef(self: *Iterator) void {
+        self.set._faces.iterators += 1;
+    }
+
+    pub fn releaseRef(self: *Iterator, _: *Page) void {
+        self.set._faces.iterators -= 1;
+    }
+};
+
+const ValueIterator = GenericIterator(Iterator, "0");
+const EntryIterator = GenericIterator(Iterator, null);
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(FontFaceSet);
@@ -109,12 +199,23 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const size = bridge.property(0, .{ .template = false, .readonly = true });
-    pub const status = bridge.property("loaded", .{ .template = false, .readonly = true });
+    pub const onloading = EventTarget.handlerAccessor(FontFaceSet, "loading");
+    pub const onloadingdone = EventTarget.handlerAccessor(FontFaceSet, "loadingdone");
+    pub const onloadingerror = EventTarget.handlerAccessor(FontFaceSet, "loadingerror");
     pub const ready = bridge.accessor(FontFaceSet.getReady, null, .{});
+    pub const status = bridge.fixed("loaded", .{});
+    pub const size = bridge.accessor(FontFaceSet.getSize, null, .{});
     pub const check = bridge.function(FontFaceSet.check, .{});
     pub const load = bridge.function(FontFaceSet.load, .{});
     pub const add = bridge.function(FontFaceSet.add, .{});
+    pub const clear = bridge.function(FontFaceSet.clear, .{});
+    pub const delete = bridge.function(FontFaceSet.delete, .{});
+    pub const entries = bridge.function(FontFaceSet.entries, .{});
+    pub const forEach = bridge.function(FontFaceSet.forEach, .{});
+    pub const has = bridge.function(FontFaceSet.has, .{});
+    // A setlike's keys is its values.
+    pub const keys = bridge.function(FontFaceSet.values, .{});
+    pub const values = bridge.function(FontFaceSet.values, .{});
 };
 
 const testing = @import("../../../testing.zig");

@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<script id=keys>
+  {
+    // In Chrome's Object.keys(window) order.
+    const keys = Object.keys(window);
+    const after = (a, b) => testing.expectEqual(keys.indexOf(a) + 1, keys.indexOf(b));
+    after('screenTop', 'styleMedia');
+    after('chrome', 'crashReport');
+    after('caches', 'documentPictureInPicture');
+    after('fetchLater', 'getScreenDetails');
+    after('getScreenDetails', 'queryLocalFonts');
+    after('originAgentCluster', 'viewport');
+    after('credentialless', 'fence');
+    after('fence', 'launchQueue');
+    after('ongamepaddisconnected', 'requestResize');
+    after('requestResize', 'webkitRequestFileSystem');
+    after('webkitRequestFileSystem', 'webkitResolveLocalFileSystemURL');
+  }
+</script>
+
+<script id=style_media>
+  {
+    testing.expectEqual('[object StyleMedia]', Object.prototype.toString.call(styleMedia));
+    testing.expectEqual(undefined, window.StyleMedia);
+    testing.expectEqual(['type', 'matchMedium'], Object.getOwnPropertyNames(Object.getPrototypeOf(styleMedia)));
+    testing.expectEqual('screen', styleMedia.type);
+    testing.expectEqual(true, styleMedia.matchMedium('screen'));
+    testing.expectEqual(false, styleMedia.matchMedium('print'));
+    testing.expectEqual(true, styleMedia.matchMedium('(min-width: 1px)'));
+    testing.expectEqual(false, styleMedia.matchMedium());
+  }
+</script>
+
+<script id=simple_members>
+  {
+    testing.expectEqual(null, window.fence);
+    testing.expectEqual('[object LaunchQueue]', Object.prototype.toString.call(launchQueue));
+    testing.expectEqual(undefined, launchQueue.setConsumer(() => {}));
+    testing.expectError("TypeError: Failed to execute 'setConsumer' on 'LaunchQueue': parameter 1 is not of type 'Function'.", () => launchQueue.setConsumer(5));
+    const segments = viewport.segments;
+    testing.expectEqual(1, segments.length);
+    testing.expectEqual(innerWidth, segments[0].width);
+    testing.expectEqual(innerHeight, segments[0].height);
+    window.viewport = 5;
+    testing.expectEqual(5, window.viewport);
+    testing.expectEqual(null, documentPictureInPicture.window);
+    testing.expectTrue(documentPictureInPicture instanceof EventTarget);
+    testing.expectError("NotAllowedError: Failed to execute 'requestResize' on 'Window': Requesting resize is allowed only from HTML documents with `responsive-embedded-sizing` meta tags.", () => requestResize());
+    testing.expectError("TypeError: Failed to construct 'CrashReportContext': Illegal constructor", () => new CrashReportContext());
+  }
+</script>
+
+<script id=promises type=module>
+  {
+    const state = await testing.async();
+    const outcome = (p) => p.then((v) => 'resolved:' + v, (e) => e.name + ': ' + e.message);
+    const r = {};
+    r.pip = await outcome(documentPictureInPicture.requestWindow());
+    r.screens = await outcome(getScreenDetails());
+    r.fonts = await outcome(queryLocalFonts());
+    r.fonts_bad = await outcome(queryLocalFonts(5));
+    r.init = await outcome(crashReport.initialize(4));
+    r.init_again = await outcome(crashReport.initialize(4));
+    try { crashReport.set('key', 'value'); r.set = 'ok'; } catch (e) { r.set = e.name; }
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual("NotAllowedError: Failed to execute 'requestWindow' on 'DocumentPictureInPicture': Document PiP requires user activation", r.pip);
+      testing.expectEqual('NotAllowedError: Transient activation is required to request permission.', r.screens);
+      testing.expectEqual('SecurityError: User activation is required.', r.fonts);
+      testing.expectEqual("TypeError: Failed to execute 'queryLocalFonts' on 'Window': The provided value is not of type 'QueryOptions'.", r.fonts_bad);
+      testing.expectEqual('resolved:undefined', r.init);
+      testing.expectEqual("InvalidStateError: Failed to execute 'initialize' on 'CrashReportContext': The initialize() method has already been called.", r.init_again);
+      testing.expectEqual('NotAllowedError', r.set);
+    });
+  }
+</script>
+
+<script id=file_system type=module>
+  {
+    const state = await testing.async();
+    let sync = true;
+    const fs = await new Promise((resolve, reject) => {
+      webkitRequestFileSystem(TEMPORARY, 1024, resolve, reject);
+      sync = false;
+    });
+    const persistent = await new Promise((resolve) => webkitRequestFileSystem(PERSISTENT, 1, resolve));
+    const bad = await new Promise((resolve) => webkitRequestFileSystem(7, 1, () => resolve('ok'), (e) => resolve(e.name)));
+    const resolved = await new Promise((resolve) => webkitResolveLocalFileSystemURL('x', () => resolve('ok'), (e) => resolve(e.name)));
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(false, sync);
+      testing.expectEqual('[object DOMFileSystem]', Object.prototype.toString.call(fs));
+      testing.expectEqual('http_127.0.0.1_9582:Temporary', fs.name);
+      testing.expectEqual('http_127.0.0.1_9582:Persistent', persistent.name);
+      testing.expectEqual('[object DirectoryEntry]', Object.prototype.toString.call(fs.root));
+      testing.expectTrue(fs.root === fs.root);
+      testing.expectTrue(fs.root.filesystem === fs);
+      testing.expectEqual([false, true, '', '/'], [fs.root.isFile, fs.root.isDirectory, fs.root.name, fs.root.fullPath]);
+      testing.expectEqual('filesystem:http://127.0.0.1:9582/temporary/', fs.root.toURL());
+      testing.expectEqual('InvalidModificationError', bad);
+      testing.expectEqual('SecurityError', resolved);
+      testing.expectEqual(undefined, window.DirectoryEntry);
+    });
+    testing.expectError("TypeError: Failed to execute 'webkitRequestFileSystem' on 'Window': 3 arguments required, but only 2 present.", () => webkitRequestFileSystem(0, 1));
+    testing.expectError("TypeError: Failed to execute 'webkitRequestFileSystem' on 'Window': parameter 3 is not of type 'Object'.", () => webkitRequestFileSystem(0, 1, 5));
+  }
+</script>

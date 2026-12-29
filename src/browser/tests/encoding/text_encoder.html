@@ -190,7 +190,7 @@
     testing.expectEqual(0, res.written);
 
     // [AllowShared]: a SharedArrayBuffer-backed view is written like any other.
-    const shared = new Uint8Array(new SharedArrayBuffer(4));
+    const shared = new Uint8Array(new testing.SharedArrayBuffer(4));
     res = encoder.encodeInto('ab', shared);
     testing.expectEqual(2, res.read);
     testing.expectEqual(2, res.written);

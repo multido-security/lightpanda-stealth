@@ -192,7 +192,7 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const onended = EventTarget.handlerAccessor(AudioScheduledSourceNode, "ended");
     pub const start = bridge.function(AudioScheduledSourceNode.start, .{});
     pub const stop = bridge.function(AudioScheduledSourceNode.stop, .{});
-    pub const onended = EventTarget.handlerAccessor(AudioScheduledSourceNode, "ended");
 };

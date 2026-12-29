@@ -80,6 +80,7 @@ pub const TestContext = struct {
         target_id: ?[14]u8 = null,
         session_id: ?[]const u8 = null,
         url: ?[:0]const u8 = null,
+        experimental_features: ?@import("../../Config.zig").ExperimentalFeatures = null,
     };
     pub fn loadBrowserContext(self: *TestContext, opts: BrowserContextOpts) !*CDP.BrowserContext {
         var c = self.cdp();
@@ -106,6 +107,9 @@ pub const TestContext = struct {
             }
             if (bc.target_id == null) {
                 bc.target_id = "TID-000000000Z".*;
+            }
+            if (opts.experimental_features) |features| {
+                bc.session.experimental_features = features;
             }
             const page = try bc.session.createPage();
             const full_url = try base.arena_allocator.printSentinel(

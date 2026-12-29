@@ -36,6 +36,16 @@ fn getHighWaterMark(self: *const CountQueuingStrategy) f64 {
     return self._high_water_mark;
 }
 
+// `size` is an attribute: every strategy of a realm hands out the same
+// function, which ignores `this`.
+fn getSize(_: *const CountQueuingStrategy, exec: *const Execution) !js.Function {
+    return exec.js.local.?.cachedFunction("CountQueuingStrategy.size", "size", 0, countSize);
+}
+
+fn countSize() u32 {
+    return 1;
+}
+
 pub fn size(_: *const CountQueuingStrategy) u32 {
     return 1;
 }
@@ -50,5 +60,5 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(CountQueuingStrategy.init, .{});
     pub const highWaterMark = bridge.accessor(CountQueuingStrategy.getHighWaterMark, null, .{});
-    pub const size = bridge.function(CountQueuingStrategy.size, .{});
+    pub const size = bridge.accessor(CountQueuingStrategy.getSize, null, .{});
 };

@@ -175,14 +175,15 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(Touch.init, .{});
+
     pub const identifier = bridge.accessor(Touch.getIdentifier, null, .{});
     pub const target = bridge.accessor(Touch.getTarget, null, .{});
+    pub const screenX = bridge.accessor(Touch.getScreenX, null, .{});
+    pub const screenY = bridge.accessor(Touch.getScreenY, null, .{});
     pub const clientX = bridge.accessor(Touch.getClientX, null, .{});
     pub const clientY = bridge.accessor(Touch.getClientY, null, .{});
     pub const pageX = bridge.accessor(Touch.getPageX, null, .{});
     pub const pageY = bridge.accessor(Touch.getPageY, null, .{});
-    pub const screenX = bridge.accessor(Touch.getScreenX, null, .{});
-    pub const screenY = bridge.accessor(Touch.getScreenY, null, .{});
     pub const radiusX = bridge.accessor(Touch.getRadiusX, null, .{});
     pub const radiusY = bridge.accessor(Touch.getRadiusY, null, .{});
     pub const rotationAngle = bridge.accessor(Touch.getRotationAngle, null, .{});

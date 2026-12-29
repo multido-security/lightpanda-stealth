@@ -78,3 +78,35 @@
     testing.expectEqual(true, true);
 }
 </script>
+
+<script id="setlike">
+{
+    // A setlike of FontFaces, as in Chrome.
+    const fonts = document.fonts;
+    const f = new FontFace("Q", "url(q.woff)");
+    const before = fonts.size;
+    testing.expectEqual(fonts, fonts.add(f));
+    fonts.add(f);
+    testing.expectEqual(before + 1, fonts.size);
+    testing.expectEqual(true, fonts.has(f));
+    testing.expectEqual(true, [...fonts.keys()].includes(f));
+    testing.expectEqual(true, [...fonts].includes(f));
+    testing.expectEqual(f, [...fonts.entries()].find((e) => e[0] === f)[1]);
+    let seen = 0;
+    fonts.forEach((a, b, s) => { if (a === f && b === f && s === fonts) seen++; });
+    testing.expectEqual(1, seen);
+    testing.expectEqual(true, fonts.delete(f));
+    testing.expectEqual(false, fonts.delete(f));
+    testing.expectEqual(before, fonts.size);
+    fonts.add(f);
+    fonts.clear();
+    testing.expectEqual(0, fonts.size);
+    testing.expectError('TypeError', () => fonts.add({}));
+    testing.expectEqual(true, FontFaceSet.prototype[Symbol.iterator] === FontFaceSet.prototype.values);
+    testing.expectEqual(false, FontFaceSet.prototype.keys === FontFaceSet.prototype.values);
+    testing.expectEqual('[object FontFaceSet Iterator]', Object.prototype.toString.call(fonts.values()));
+    testing.expectEqual(null, fonts.onloading);
+    testing.expectEqual(null, fonts.onloadingdone);
+    testing.expectEqual(null, fonts.onloadingerror);
+}
+</script>

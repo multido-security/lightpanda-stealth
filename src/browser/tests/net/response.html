@@ -563,7 +563,7 @@
 </script>
 
 <script id=shared_array_buffer_body>
-  const sab = new SharedArrayBuffer(4);
+  const sab = new testing.SharedArrayBuffer(4);
   testing.expectError('TypeError', () => new Response(sab));
   testing.expectError('TypeError', () => new Response(new Uint8Array(sab)));
   testing.expectError('TypeError', () => new Response(new DataView(sab)));

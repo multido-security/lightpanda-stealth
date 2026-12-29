@@ -21,6 +21,7 @@ const std = @import("std");
 
 const js = @import("../../../js/js.zig");
 const Factory = @import("../../../Factory.zig");
+const URL = @import("../../../URL.zig");
 const Frame = @import("../../../Frame.zig");
 
 const Node = @import("../../Node.zig");
@@ -28,6 +29,7 @@ const Window = @import("../../Window.zig");
 const Element = @import("../../Element.zig");
 const Document = @import("../../Document.zig");
 const DOMTokenList = @import("../../collections.zig").DOMTokenList;
+const PermissionsPolicy = @import("../../PermissionsPolicy.zig");
 
 const HtmlElement = @import("../Html.zig");
 
@@ -37,6 +39,8 @@ const IFrame = @This();
 pub const Proto = HtmlElement;
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 _executed: bool = false,
+// iframe.featurePolicy, the same object each time
+_permissions_policy: ?*PermissionsPolicy = null,
 _window: ?*Window = null,
 
 pub fn asElement(self: *IFrame) *Element {
@@ -53,7 +57,31 @@ fn getContentWindow(self: *const IFrame, frame: *Frame) ?Window.Access {
 
 pub fn getContentDocument(self: *const IFrame) ?*Document {
     const window = self._window orelse return null;
+    if (comptime lp.build_config.api_trace) traceEarly(self, window, "contentDocument");
     return window._document;
+}
+
+/// The API trace: a script holding an iframe's document before the iframe's
+/// first load replaces it, as Chrome's initial about:blank document is.
+pub fn traceEarly(self: *const IFrame, window: *const Window, comptime what: []const u8) void {
+    const child = window._frame;
+    const element = @constCast(self).asElement();
+    const src = element.getAttributeSafe(comptime .wrap("src")) orelse "";
+    const srcdoc = element.getAttributeSafe(comptime .wrap("srcdoc")) != null;
+    if (src.len == 0 and !srcdoc) return;
+    if (child._parse_state == .complete and child._load_state != .parsing and child._load_state != .waiting) return;
+    std.debug.print("API-IFRAME-EARLY " ++ what ++ " frame={s} src={s} srcdoc={} parse={s} load={s} ready={s}\n", .{
+        child.url,                    src[0..@min(src.len, 100)],  srcdoc,
+        @tagName(child._parse_state), @tagName(child._load_state), @tagName(child.document._ready_state),
+    });
+}
+
+/// Whether it has anything to load: an iframe without a src, or with an
+/// about:blank or javascript: one, only gets the initial about:blank document.
+pub fn hasContent(self: *IFrame) bool {
+    if (self.hasSrcdoc()) return true;
+    const src = self.asElement().getAttributeInterned("src") orelse return false;
+    return src.len > 0 and !URL.isAboutBlank(src) and URL.javascriptUrlSource(src) == null;
 }
 
 // loading=lazy iframes are still but don't delay the page's "load" event
@@ -87,6 +115,15 @@ pub fn hasSrcdoc(self: *IFrame) bool {
     return self.asElement().getAttributeSafe(comptime .wrap("srcdoc")) != null;
 }
 
+// The policy the iframe's document would get, from its src and allow
+// attribute as they are when it is asked.
+fn getFeaturePolicy(self: *IFrame, frame: *Frame) !*PermissionsPolicy {
+    if (self._permissions_policy) |policy| return policy;
+    const policy = try PermissionsPolicy.initContainer(self, frame);
+    self._permissions_policy = policy;
+    return policy;
+}
+
 fn getSrcdoc(self: *IFrame) []const u8 {
     return self.asElement().getAttributeSafe(comptime .wrap("srcdoc")) orelse "";
 }
@@ -109,30 +146,29 @@ fn setSandbox(self: *IFrame, value: String, frame: *Frame) !void {
     return list.setValue(value, frame);
 }
 
+fn getSVGDocument(_: *const IFrame) ?*Element {
+    return null;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(IFrame);
 
     pub const Meta = struct {
         pub const name = "HTMLIFrameElement";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "allowPaymentRequest";
     };
 
     const reflect = Element.Reflect(IFrame);
-    pub const referrerPolicy = reflect.referrerPolicy();
-    pub const longDesc = reflect.url("longdesc");
-    pub const allowFullscreen = reflect.boolean("allowfullscreen");
-    pub const width = reflect.string("width");
-    pub const scrolling = reflect.string("scrolling");
-    pub const marginWidth = reflect.stringNullToEmpty("marginwidth");
-    pub const marginHeight = reflect.stringNullToEmpty("marginheight");
-    pub const height = reflect.string("height");
-    pub const frameBorder = reflect.string("frameborder");
-    pub const @"align" = reflect.string("align");
 
     pub const src = bridge.accessor(IFrame.getSrc, IFrame.setSrc, .{ .ce_reactions = true });
     pub const srcdoc = bridge.accessor(IFrame.getSrcdoc, IFrame.setSrcdoc, .{ .ce_reactions = true });
     pub const name = reflect.string("name");
-    pub const contentWindow = bridge.accessor(IFrame.getContentWindow, null, .{});
+    pub const sandbox = bridge.accessor(IFrame.getSandbox, IFrame.setSandbox, .{ .null_as_undefined = true, .ce_reactions = true });
+    pub const allowFullscreen = reflect.boolean("allowfullscreen");
+    pub const width = reflect.string("width");
+    pub const height = reflect.string("height");
+
     pub const contentDocument = bridge.accessor(struct {
         fn wrap(self: *const IFrame, frame: *Frame) ?*Document {
             // specific JS implementation which is origin-aware.
@@ -140,10 +176,28 @@ pub const JsApi = struct {
             if (window._frame.js.origin != frame.js.origin) {
                 return null;
             }
+            if (comptime lp.build_config.api_trace) traceEarly(self, window, "contentDocument");
             return window._document;
         }
     }.wrap, null, .{});
-    pub const sandbox = bridge.accessor(IFrame.getSandbox, IFrame.setSandbox, .{ .null_as_undefined = true, .ce_reactions = true });
+
+    pub const contentWindow = bridge.accessor(IFrame.getContentWindow, null, .{});
+    pub const referrerPolicy = reflect.referrerPolicy();
+    pub const csp = reflect.string("csp");
+    pub const allow = reflect.string("allow");
+    pub const featurePolicy = bridge.accessor(IFrame.getFeaturePolicy, null, .{});
+    pub const loading = reflect.enumerated("loading", &.{ "lazy", "eager", "auto" }, .{ .missing = "auto" });
+    pub const @"align" = reflect.string("align");
+    pub const scrolling = reflect.string("scrolling");
+    pub const frameBorder = reflect.string("frameborder");
+    pub const longDesc = reflect.url("longdesc");
+    pub const marginHeight = reflect.stringNullToEmpty("marginheight");
+    pub const marginWidth = reflect.stringNullToEmpty("marginwidth");
+    pub const getSVGDocument = bridge.function(IFrame.getSVGDocument, .{});
+    pub const credentialless = reflect.boolean("credentialless");
+    pub const allowPaymentRequest = reflect.boolean("allowpaymentrequest");
+    pub const privateToken = reflect.string("privatetoken");
+    pub const adAuctionHeaders = reflect.boolean("adauctionheaders");
 };
 
 pub const Build = struct {

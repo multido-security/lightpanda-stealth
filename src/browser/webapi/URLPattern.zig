@@ -1926,6 +1926,7 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(URLPattern.init, .{});
+
     pub const protocol = bridge.accessor(URLPattern.getProtocol, null, .{});
     pub const username = bridge.accessor(URLPattern.getUsername, null, .{});
     pub const password = bridge.accessor(URLPattern.getPassword, null, .{});
@@ -1935,10 +1936,10 @@ pub const JsApi = struct {
     pub const search = bridge.accessor(URLPattern.getSearch, null, .{});
     pub const hash = bridge.accessor(URLPattern.getHash, null, .{});
     pub const hasRegExpGroups = bridge.accessor(URLPattern.getHasRegExpGroups, null, .{});
-    pub const @"test" = bridge.function(URLPattern.testFn, .{});
     pub const exec = bridge.function(URLPattern.execFn, .{});
     pub const compareComponent = bridge.function(URLPattern.compareComponent, .{ .static = true });
     pub const generate = bridge.function(URLPattern.generate, .{});
+    pub const @"test" = bridge.function(URLPattern.testFn, .{});
 };
 
 const testing = @import("../../testing.zig");

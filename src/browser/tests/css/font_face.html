@@ -21,11 +21,45 @@
 }
 </script>
 
-<script id="status_is_loaded">
+<script id="status_before_load">
 {
     const face = new FontFace("F", "url(f.woff)");
-    testing.expectEqual("loaded", face.status);
+    testing.expectEqual("unloaded", face.status);
 }
+</script>
+
+<script id="load_settles" type=module>
+    // As in Chrome: load() and loaded are one promise, which resolves with
+    // the face.
+    const state = await testing.async();
+    const face = new FontFace("F", "url(f.woff)");
+    const same = face.loaded === face.load();
+    const loaded = await face.loaded;
+    state.resolve();
+    await state.done(() => {
+        testing.expectTrue(same);
+        testing.expectTrue(loaded === face);
+        testing.expectEqual("loaded", face.status);
+    });
+</script>
+
+<script id="load_rejects_missing_local" type=module>
+    // A local() source that names no installed face rejects with a
+    // NetworkError.
+    const state = await testing.async();
+    const missing = new FontFace("M", 'local("Not An Installed Font"), local(Nor This One)');
+    let error = null;
+    try {
+        await missing.load();
+    } catch (e) {
+        error = e;
+    }
+    state.resolve();
+    await state.done(() => {
+        testing.expectEqual("NetworkError", error && error.name);
+        testing.expectEqual("A network error occurred.", error && error.message);
+        testing.expectEqual("error", missing.status);
+    });
 </script>
 
 <script id="loaded_is_promise">
@@ -60,4 +94,55 @@
     const result = document.fonts.add(face);
     testing.expectTrue(result === document.fonts);
 }
+</script>
+
+<script id="given_descriptors">
+{
+    // As in Chrome: the third argument's descriptors are kept, and width is
+    // another name for stretch.
+    const face = new FontFace("G", "url(g.woff)", { ascentOverride: "90%", sizeAdjust: "50%", variationSettings: '"wght" 400', width: "condensed" });
+    testing.expectEqual("90%", face.ascentOverride);
+    testing.expectEqual("normal", face.descentOverride);
+    testing.expectEqual("normal", face.lineGapOverride);
+    testing.expectEqual("50%", face.sizeAdjust);
+    testing.expectEqual('"wght" 400', face.variationSettings);
+    testing.expectEqual("condensed", face.width);
+    testing.expectEqual("condensed", face.stretch);
+    face.weight = "700";
+    testing.expectEqual("700", face.weight);
+    testing.expectEqual("100%", new FontFace("H", "url(h.woff)").sizeAdjust);
+}
+</script>
+
+<script id="binary_source" type=module>
+  // As in Chrome: a font made from bytes is parsed by the constructor, so its
+  // status is final at once and `loaded` is born settled. font_face_lycian.ttf
+  // is Noto Sans Lycian (SIL Open Font License 1.1).
+  const state = await testing.async();
+  const buffer = await (await fetch("font_face_lycian.ttf")).arrayBuffer();
+  const good = new FontFace("Good", buffer);
+  const view = new FontFace("View", new Uint8Array(buffer));
+  const goodStatus = [good.status, view.status];
+  const loaded = await good.load();
+
+  const bad = new FontFace("Bad", new Uint8Array([1, 2, 3, 4]));
+  const empty = new FontFace("Empty", new ArrayBuffer(0));
+  const badStatus = [bad.status, empty.status];
+  const same = bad.loaded === bad.load();
+  let error = null;
+  try {
+    await bad.loaded;
+  } catch (e) {
+    error = e;
+  }
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(["loaded", "loaded"], goodStatus);
+    testing.expectTrue(loaded === good);
+    testing.expectEqual(["error", "error"], badStatus);
+    testing.expectTrue(same);
+    testing.expectEqual("SyntaxError", error && error.name);
+    testing.expectEqual("Invalid font data in ArrayBuffer.", error && error.message);
+  });
 </script>

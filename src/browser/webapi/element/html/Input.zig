@@ -176,7 +176,7 @@ pub fn setValue(self: *Input, value: []const u8, frame: *Frame) !void {
         // File inputs: setting to empty string is a no-op, anything else throws
         .filename => {
             if (value.len == 0) return;
-            return error.InvalidStateError;
+            return frame.js.fail(error.InvalidStateError, "This input element accepts a filename, which may only be programmatically set to the empty string.", .{});
         },
     }
     // In value mode, this should _not_ call setAttribute. It updates the current state only
@@ -379,9 +379,87 @@ fn getValidationMessage(self: *Input, frame: *Frame) []const u8 {
     if (self.suffersPatternMismatch(frame)) return "Please match the requested format.";
     if (self.suffersTooLong()) return "Please shorten this text.";
     if (self.suffersTooShort()) return "Please lengthen this text.";
-    if (self.suffersRangeUnderflow()) return "Value is too small.";
-    if (self.suffersRangeOverflow()) return "Value is too large.";
+    if (self.suffersRangeUnderflow()) return rangeMessage(self._input_type, self.getMin(), .underflow, frame.local_arena) catch "Value is too small.";
+    if (self.suffersRangeOverflow()) return rangeMessage(self._input_type, self.getMax(), .overflow, frame.local_arena) catch "Value is too large.";
     return "";
+}
+
+// Chrome's message for a value past min or max, with the bound as an en-US
+// user sees it.
+fn rangeMessage(typ: Type, bound: []const u8, comptime kind: enum { underflow, overflow }, arena: std.mem.Allocator) ![]const u8 {
+    const shown = try localizeBound(typ, bound, arena);
+    return switch (typ) {
+        .number, .range => switch (kind) {
+            .underflow => std.fmt.allocPrint(arena, "Value must be greater than or equal to {s}.", .{shown}),
+            .overflow => std.fmt.allocPrint(arena, "Value must be less than or equal to {s}.", .{shown}),
+        },
+        else => switch (kind) {
+            .underflow => std.fmt.allocPrint(arena, "Value must be {s} or later.", .{shown}),
+            .overflow => std.fmt.allocPrint(arena, "Value must be {s} or earlier.", .{shown}),
+        },
+    };
+}
+
+const month_names = [_][]const u8{ "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+
+// A valid min or max, as Chrome's en-US formats it: 11/23/2001,
+// 11:25:49\u{202f}PM, 11/23/2001, 10:00\u{202f}AM, October 2001, Week 40, 2001.
+fn localizeBound(typ: Type, bound: []const u8, arena: std.mem.Allocator) ![]const u8 {
+    switch (typ) {
+        .number, .range => {
+            const number = std.fmt.parseFloat(f64, bound) catch return error.Invalid;
+            return std.fmt.allocPrint(arena, "{d}", .{number});
+        },
+        .date => {
+            const date = try splitDate(bound);
+            return std.fmt.allocPrint(arena, "{d}/{d}/{s}", .{ date.month, date.day, date.year });
+        },
+        .time => return localizeTime(bound, arena),
+        .@"datetime-local" => {
+            const sep = std.mem.indexOfAny(u8, bound, "T ") orelse return error.Invalid;
+            const date = try splitDate(bound[0..sep]);
+            const time = try localizeTime(bound[sep + 1 ..], arena);
+            return std.fmt.allocPrint(arena, "{d}/{d}/{s}, {s}", .{ date.month, date.day, date.year, time });
+        },
+        .month => {
+            const dash = std.mem.lastIndexOfScalar(u8, bound, '-') orelse return error.Invalid;
+            const month = std.fmt.parseInt(u8, bound[dash + 1 ..], 10) catch return error.Invalid;
+            if (month < 1 or month > 12) return error.Invalid;
+            return std.fmt.allocPrint(arena, "{s} {s}", .{ month_names[month - 1], bound[0..dash] });
+        },
+        .week => {
+            const at = std.mem.indexOf(u8, bound, "-W") orelse return error.Invalid;
+            const week = std.fmt.parseInt(u8, bound[at + 2 ..], 10) catch return error.Invalid;
+            return std.fmt.allocPrint(arena, "Week {d:0>2}, {s}", .{ week, bound[0..at] });
+        },
+        else => return error.Invalid,
+    }
+}
+
+fn splitDate(text: []const u8) !struct { year: []const u8, month: u8, day: u8 } {
+    const day_dash = std.mem.lastIndexOfScalar(u8, text, '-') orelse return error.Invalid;
+    const month_dash = std.mem.lastIndexOfScalar(u8, text[0..day_dash], '-') orelse return error.Invalid;
+    return .{
+        .year = text[0..month_dash],
+        .month = std.fmt.parseInt(u8, text[month_dash + 1 .. day_dash], 10) catch return error.Invalid,
+        .day = std.fmt.parseInt(u8, text[day_dash + 1 ..], 10) catch return error.Invalid,
+    };
+}
+
+// h:mm a, or h:mm:ss a when there are seconds; a narrow no-break space
+// before the AM or PM.
+fn localizeTime(text: []const u8, arena: std.mem.Allocator) ![]const u8 {
+    if (text.len < 5 or text[2] != ':') return error.Invalid;
+    const hour = std.fmt.parseInt(u8, text[0..2], 10) catch return error.Invalid;
+    const minute = text[3..5];
+    const seconds: ?[]const u8 = if (text.len >= 8 and text[5] == ':') text[6..8] else null;
+    const shown_seconds = if (seconds) |sec| !std.mem.eql(u8, sec, "00") or text.len > 8 else false;
+    const h12 = if (hour % 12 == 0) 12 else hour % 12;
+    const suffix = if (hour < 12) "AM" else "PM";
+    if (shown_seconds) {
+        return std.fmt.allocPrint(arena, "{d}:{s}:{s}\u{202f}{s}", .{ h12, minute, seconds.?, suffix });
+    }
+    return std.fmt.allocPrint(arena, "{d}:{s}\u{202f}{s}", .{ h12, minute, suffix });
 }
 
 fn checkValidity(self: *Input, frame: *Frame) !bool {
@@ -699,6 +777,7 @@ pub const rememberValueBeforeEdit = entry.rememberValueBeforeEdit;
 pub const dispatchChangeIfEdited = entry.dispatchChangeIfEdited;
 pub const CaretMove = entry.CaretMove;
 pub const getSelectionDirection = entry.getSelectionDirection;
+pub const setSelectionDirection = entry.setSelectionDirection;
 pub const setSelectionStart = entry.setSelectionStart;
 pub const setSelectionEnd = entry.setSelectionEnd;
 pub const setSelectionRange = entry.setSelectionRange;
@@ -738,11 +817,19 @@ fn getSelectionEnd(self: *const Input) !?u32 {
     return entry.selectionOffsetToJs(self, self._selection_end);
 }
 
-fn getLabels(self: *Input, frame: *Frame) !js.Array {
-    if (self._input_type == .hidden) {
-        return frame.js.local.?.newArray(0);
+// A range over the value; only the text field types have one.
+fn createValueRange(self: *Input, start: u32, end: u32, frame: *Frame) !*@import("../../OpaqueRange.zig") {
+    switch (self._input_type) {
+        .text, .search, .url, .tel, .password => {},
+        else => return frame.js.fail(error.NotSupported, "<input> element must be of a text field type: text, search, url, tel, or password.", .{}),
     }
-    return @import("Label.zig").getControlLabels(self.asElement(), frame);
+    return @import("../../OpaqueRange.zig").create(self.asElement(), self.getValue(), start, end, frame);
+}
+
+// A hidden input has no labels; any other type has its live list.
+fn getLabels(self: *Input, frame: *Frame) !?js.Value {
+    if (self._input_type == .hidden) return null;
+    return try @import("Label.zig").labelsList(self.asElement(), frame);
 }
 
 fn getList(self: *Input) ?*HtmlElement.DataList {
@@ -1576,6 +1663,45 @@ fn getStep(self: *const Input) []const u8 {
     return self.asConstElement().getAttributeSafe(comptime .wrap("step")) orelse "";
 }
 
+// height and width are the image button's; any other input reports 0.
+fn imageDimension(self: *Input, comptime attr: []const u8) u32 {
+    if (self._input_type != .image) return 0;
+    const value = self.asElement().getAttributeSafe(.wrap(attr)) orelse return 0;
+    const parsed = HtmlElement.parseInteger(value) orelse return 0;
+    return if (parsed < 0) 0 else @intCast(@min(parsed, std.math.maxInt(i32)));
+}
+
+fn setDimension(self: *Input, comptime attr: []const u8, value: u32, frame: *Frame) !void {
+    var buf: [16]u8 = undefined;
+    const str = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+    try self.asElement().setAttributeSafe(.wrap(attr), .wrap(str), frame);
+}
+
+fn getHeight(self: *Input) u32 {
+    return self.imageDimension("height");
+}
+
+fn setHeight(self: *Input, value: u32, frame: *Frame) !void {
+    try self.setDimension("height", value, frame);
+}
+
+fn getWidth(self: *Input) u32 {
+    return self.imageDimension("width");
+}
+
+fn setWidth(self: *Input, value: u32, frame: *Frame) !void {
+    try self.setDimension("width", value, frame);
+}
+
+fn showPicker(_: *Input, frame: *Frame) !void {
+    return frame.js.fail(error.NotAllowedError, "HTMLInputElement::showPicker() requires a user gesture.", .{});
+}
+
+// No file was ever dropped on it.
+fn getWebkitEntries(_: *Input, frame: *Frame) js.Array {
+    return frame.js.local.?.newArray(0);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Input);
 
@@ -1585,8 +1711,51 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Input);
-    pub const useMap = reflect.string("usemap");
+
+    pub const accept = reflect.string("accept");
+    pub const alt = reflect.string("alt");
+    pub const autocomplete = reflect.string("autocomplete");
+    pub const defaultChecked = bridge.accessor(Input.getDefaultChecked, Input.setDefaultChecked, .{ .ce_reactions = true });
+    pub const checked = bridge.accessor(Input.getChecked, Input.setChecked, .{});
     pub const dirName = reflect.string("dirname");
+    pub const disabled = bridge.accessor(Input.getDisabled, Input.setDisabled, .{ .ce_reactions = true });
+    pub const form = bridge.accessor(Input.getForm, null, .{});
+    pub const files = bridge.accessor(Input.getFiles, Input.setFiles, .{});
+    pub const formAction = bridge.accessor(Input.getFormAction, Input.setFormAction, .{});
+    pub const formEnctype = bridge.accessor(Input.getFormEnctype, Input.setFormEnctype, .{});
+    pub const formMethod = bridge.accessor(Input.getFormMethod, Input.setFormMethod, .{});
+    pub const formNoValidate = bridge.accessor(Input.getFormNoValidate, Input.setFormNoValidate, .{});
+    pub const formTarget = reflect.string("formtarget");
+    pub const height = bridge.accessor(Input.getHeight, Input.setHeight, .{ .ce_reactions = true });
+    pub const indeterminate = bridge.accessor(Input.getIndeterminate, Input.setIndeterminate, .{});
+    pub const list = bridge.accessor(Input.getList, null, .{});
+    pub const max = reflect.string("max");
+    pub const maxLength = reflect.limitedLong("maxlength");
+    pub const min = reflect.string("min");
+    pub const minLength = reflect.limitedLong("minlength");
+    pub const multiple = reflect.boolean("multiple");
+    pub const name = reflect.string("name");
+    pub const pattern = reflect.string("pattern");
+    pub const placeholder = reflect.string("placeholder");
+    pub const readOnly = reflect.boolean("readonly");
+    pub const required = reflect.boolean("required");
+    pub const size = reflect.unsignedLong("size", .{ .default = 20, .positive = true });
+    pub const src = bridge.accessor(Input.getSrc, Input.setSrc, .{ .ce_reactions = true });
+    pub const step = reflect.string("step");
+    pub const @"type" = bridge.accessor(Input.getType, Input.setType, .{ .ce_reactions = true });
+    pub const defaultValue = bridge.accessor(Input.getDefaultValue, Input.setDefaultValue, .{ .ce_reactions = true });
+    pub const value = bridge.accessor(Input.getValueForJS, setValueFromJS, .{ .ce_reactions = true });
+    pub const valueAsDate = bridge.accessor(Input.getValueAsDate, Input.setValueAsDate, .{});
+    pub const valueAsNumber = bridge.accessor(Input.getValueAsNumber, Input.setValueAsNumber, .{});
+    pub const width = bridge.accessor(Input.getWidth, Input.setWidth, .{ .ce_reactions = true });
+    pub const willValidate = bridge.accessor(Input.getWillValidate, null, .{});
+    pub const validity = bridge.accessor(Input.getValidity, null, .{});
+    pub const validationMessage = bridge.accessor(Input.getValidationMessage, null, .{});
+    pub const labels = bridge.accessor(Input.getLabels, null, .{});
+    pub const selectionStart = bridge.accessor(Input.getSelectionStart, Input.setSelectionStart, .{});
+    pub const selectionEnd = bridge.accessor(Input.getSelectionEnd, Input.setSelectionEnd, .{});
+    pub const selectionDirection = bridge.accessor(Input.getSelectionDirection, Input.setSelectionDirection, .{});
+
     pub const @"align" = reflect.string("align");
 
     /// Handles [LegacyNullToEmptyString]: null → "" per HTML spec.
@@ -1597,57 +1766,22 @@ pub const JsApi = struct {
         return self.setValue(try js_value.toZig([]const u8), frame);
     }
 
-    pub const @"type" = bridge.accessor(Input.getType, Input.setType, .{ .ce_reactions = true });
-    pub const value = bridge.accessor(Input.getValueForJS, setValueFromJS, .{ .ce_reactions = true });
-    pub const valueAsNumber = bridge.accessor(Input.getValueAsNumber, Input.setValueAsNumber, .{});
-    pub const valueAsDate = bridge.accessor(Input.getValueAsDate, Input.setValueAsDate, .{});
-    pub const stepUp = bridge.function(Input.stepUp, .{});
-    pub const stepDown = bridge.function(Input.stepDown, .{});
-    pub const files = bridge.accessor(Input.getFiles, Input.setFiles, .{});
-    pub const defaultValue = bridge.accessor(Input.getDefaultValue, Input.setDefaultValue, .{ .ce_reactions = true });
-    pub const checked = bridge.accessor(Input.getChecked, Input.setChecked, .{});
-    pub const defaultChecked = bridge.accessor(Input.getDefaultChecked, Input.setDefaultChecked, .{ .ce_reactions = true });
-    pub const disabled = bridge.accessor(Input.getDisabled, Input.setDisabled, .{ .ce_reactions = true });
-    pub const name = reflect.string("name");
-    pub const required = reflect.boolean("required");
-    pub const accept = reflect.string("accept");
-    pub const readOnly = reflect.boolean("readonly");
-    pub const alt = reflect.string("alt");
-    pub const maxLength = reflect.limitedLong("maxlength");
-    pub const minLength = reflect.limitedLong("minlength");
-    pub const size = reflect.unsignedLong("size", .{ .default = 20, .positive = true });
-    pub const src = bridge.accessor(Input.getSrc, Input.setSrc, .{ .ce_reactions = true });
-    pub const form = bridge.accessor(Input.getForm, null, .{});
-    pub const list = bridge.accessor(Input.getList, null, .{});
-    pub const formAction = bridge.accessor(Input.getFormAction, Input.setFormAction, .{});
-    pub const formEnctype = bridge.accessor(Input.getFormEnctype, Input.setFormEnctype, .{});
-    pub const formMethod = bridge.accessor(Input.getFormMethod, Input.setFormMethod, .{});
-    pub const formNoValidate = bridge.accessor(Input.getFormNoValidate, Input.setFormNoValidate, .{});
-    pub const formTarget = reflect.string("formtarget");
-    pub const labels = bridge.accessor(Input.getLabels, null, .{});
+    pub const useMap = reflect.string("usemap");
+    pub const webkitdirectory = reflect.boolean("webkitdirectory");
+    pub const incremental = reflect.boolean("incremental");
     pub const popoverTargetElement = bridge.accessor(Input.getPopoverTargetElement, Input.setPopoverTargetElement, .{ .ce_reactions = true });
     pub const popoverTargetAction = bridge.accessor(Input.getPopoverTargetAction, Input.setPopoverTargetAction, .{ .ce_reactions = true });
-    pub const indeterminate = bridge.accessor(Input.getIndeterminate, Input.setIndeterminate, .{});
-    pub const placeholder = reflect.string("placeholder");
-    pub const pattern = reflect.string("pattern");
-    pub const min = reflect.string("min");
-    pub const max = reflect.string("max");
-    pub const step = reflect.string("step");
-    pub const multiple = reflect.boolean("multiple");
-    pub const autocomplete = reflect.string("autocomplete");
-    pub const willValidate = bridge.accessor(Input.getWillValidate, null, .{});
-    pub const validity = bridge.accessor(Input.getValidity, null, .{});
-    pub const validationMessage = bridge.accessor(Input.getValidationMessage, null, .{});
     pub const checkValidity = bridge.function(Input.checkValidity, .{});
     pub const reportValidity = bridge.function(Input.reportValidity, .{});
-    pub const setCustomValidity = bridge.function(Input.setCustomValidity, .{});
     pub const select = bridge.function(Input.select, .{});
-
-    pub const selectionStart = bridge.accessor(Input.getSelectionStart, Input.setSelectionStart, .{});
-    pub const selectionEnd = bridge.accessor(Input.getSelectionEnd, Input.setSelectionEnd, .{});
-    pub const selectionDirection = bridge.accessor(Input.getSelectionDirection, null, .{});
-    pub const setSelectionRange = bridge.function(Input.setSelectionRange, .{});
+    pub const setCustomValidity = bridge.function(Input.setCustomValidity, .{});
     pub const setRangeText = bridge.function(Input.setRangeText, .{});
+    pub const setSelectionRange = bridge.function(Input.setSelectionRange, .{});
+    pub const showPicker = bridge.function(Input.showPicker, .{});
+    pub const stepDown = bridge.function(Input.stepDown, .{});
+    pub const stepUp = bridge.function(Input.stepUp, .{});
+    pub const webkitEntries = bridge.accessor(Input.getWebkitEntries, null, .{});
+    pub const createValueRange = bridge.function(Input.createValueRange, .{});
 };
 
 pub const Build = struct {

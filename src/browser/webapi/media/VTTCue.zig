@@ -233,8 +233,7 @@ pub const JsApi = struct {
     pub const Prototype = TextTrackCue;
 
     pub const constructor = bridge.constructor(VTTCue.constructor, .{});
-    pub const text = bridge.accessor(VTTCue.getText, VTTCue.setText, .{});
-    pub const region = bridge.accessor(VTTCue.getRegion, VTTCue.setRegion, .{});
+
     pub const vertical = bridge.accessor(VTTCue.getVertical, VTTCue.setVertical, .{});
     pub const snapToLines = bridge.accessor(VTTCue.getSnapToLines, VTTCue.setSnapToLines, .{});
     pub const line = bridge.accessor(VTTCue.getLine, VTTCue.setLine, .{});
@@ -243,6 +242,11 @@ pub const JsApi = struct {
     pub const positionAlign = bridge.accessor(VTTCue.getPositionAlign, VTTCue.setPositionAlign, .{});
     pub const size = bridge.accessor(VTTCue.getSize, VTTCue.setSize, .{});
     pub const @"align" = bridge.accessor(VTTCue.getAlign, VTTCue.setAlign, .{});
+    pub const text = bridge.accessor(VTTCue.getText, VTTCue.setText, .{});
+
+    // VTTRegion is WPT-only: Chrome has no regions.
+    pub const region = bridge.accessor(VTTCue.getRegion, VTTCue.setRegion, .{ .wpt_only = true });
+
     pub const getCueAsHTML = bridge.function(VTTCue.getCueAsHTML, .{});
 };
 

@@ -214,8 +214,8 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(PerformanceObserver.init, .{});
 
-    pub const observe = bridge.function(PerformanceObserver.observe, .{});
     pub const disconnect = bridge.function(PerformanceObserver.disconnect, .{});
+    pub const observe = bridge.function(PerformanceObserver.observe, .{});
     pub const takeRecords = bridge.function(PerformanceObserver.takeRecords, .{});
     pub const supportedEntryTypes = bridge.accessor(PerformanceObserver.getSupportedEntryTypes, null, .{ .static = true });
 };
@@ -249,8 +249,8 @@ const EntryList = struct {
         };
 
         pub const getEntries = bridge.function(EntryList.getEntries, .{});
-        pub const getEntriesByType = bridge.function(EntryList.getEntriesByType, .{});
         pub const getEntriesByName = bridge.function(EntryList.getEntriesByName, .{});
+        pub const getEntriesByType = bridge.function(EntryList.getEntriesByType, .{});
     };
 };
 

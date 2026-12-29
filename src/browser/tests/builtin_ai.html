@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="testing.js"></script>
+
+<script id=shape>
+  {
+    testing.expectEqual(['length', 'name', 'prototype', 'availability', 'create'], Object.getOwnPropertyNames(Summarizer));
+    testing.expectEqual(['sharedContext', 'type', 'format', 'length', 'expectedInputLanguages', 'expectedContextLanguages', 'outputLanguage', 'inputQuota', 'destroy', 'measureInputUsage', 'summarize', 'summarizeStreaming', 'constructor'],
+      Object.getOwnPropertyNames(Summarizer.prototype));
+    testing.expectEqual([0, 1, 0, 0], [Summarizer.availability.length, Translator.availability.length, LanguageDetector.create.length, LanguageModel.availability.length]);
+    testing.expectTrue(Object.getPrototypeOf(LanguageModel.prototype) === EventTarget.prototype);
+    testing.expectEqual('undefined', typeof window.Writer);
+    testing.expectError("TypeError: Failed to construct 'Summarizer': Illegal constructor", () => new Summarizer());
+  }
+</script>
+
+<script id=availability type=module>
+  {
+    const state = await testing.async();
+    const outcome = (p) => p.then((v) => 'resolved:' + (typeof v === 'string' ? v : Object.prototype.toString.call(v)), (e) => e.name + ': ' + e.message);
+    const r = {};
+    r.summarizer = await outcome(Summarizer.availability());
+    r.summarizer_tldr = await outcome(Summarizer.availability({type: 'tldr', format: 'plain-text', length: 'short'}));
+    r.summarizer_bogus = await outcome(Summarizer.availability({type: 'bogus'}));
+    r.summarizer_create = await outcome(Summarizer.create());
+    r.translator = await outcome(Translator.availability({sourceLanguage: 'en', targetLanguage: 'fr'}));
+    r.translator_none = await outcome(Translator.availability({sourceLanguage: 'fr', targetLanguage: 'de'}));
+    r.translator_missing = await outcome(Translator.availability({targetLanguage: 'fr'}));
+    r.detector = await outcome(LanguageDetector.availability());
+    const detector = await LanguageDetector.create();
+    r.detected = JSON.stringify(await detector.detect('hello'));
+    r.model = await outcome(LanguageModel.availability());
+    r.model_create = await outcome(LanguageModel.create());
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('resolved:downloadable', r.summarizer);
+      testing.expectEqual('resolved:downloadable', r.summarizer_tldr);
+      testing.expectEqual("TypeError: Failed to execute 'availability' on 'Summarizer': Failed to read the 'type' property from 'SummarizerCreateCoreOptions': The provided value 'bogus' is not a valid enum value of type SummarizerType.", r.summarizer_bogus);
+      testing.expectEqual('NotAllowedError: Requires a user gesture when availability is "downloading" or "downloadable".', r.summarizer_create);
+      testing.expectEqual('resolved:downloadable', r.translator);
+      testing.expectEqual('resolved:unavailable', r.translator_none);
+      testing.expectEqual("TypeError: Failed to execute 'availability' on 'Translator': Failed to read the 'sourceLanguage' property from 'TranslatorCreateCoreOptions': Required member is undefined.", r.translator_missing);
+      testing.expectEqual('resolved:available', r.detector);
+      testing.expectEqual('[{"detectedLanguage":"und","confidence":1}]', r.detected);
+      testing.expectEqual('resolved:downloadable', r.model);
+      testing.expectEqual('NotAllowedError: Requires a user gesture when availability is "downloading" or "downloadable".', r.model_create);
+    });
+  }
+</script>

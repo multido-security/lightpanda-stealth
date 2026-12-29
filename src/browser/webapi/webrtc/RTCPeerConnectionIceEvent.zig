@@ -89,5 +89,4 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(RTCPeerConnectionIceEvent.constructor, .{});
     pub const candidate = bridge.accessor(RTCPeerConnectionIceEvent.getCandidate, null, .{});
-    pub const url = bridge.accessor(RTCPeerConnectionIceEvent.getUrl, null, .{});
 };

@@ -36,6 +36,7 @@ const WorkerGlobalScope = @import("../webapi/WorkerGlobalScope.zig");
 const SharedWorkerGlobalScope = @import("../webapi/SharedWorkerGlobalScope.zig");
 const ServiceWorkerGlobalScope = @import("../webapi/ServiceWorkerGlobalScope.zig");
 const DedicatedWorkerGlobalScope = @import("../webapi/DedicatedWorkerGlobalScope.zig");
+const Console = @import("../webapi/Console.zig");
 
 const v8 = js.v8;
 const log = lp.log;
@@ -48,6 +49,7 @@ const MAX_CONTEXTS = if (lp.build_config.wpt_extensions) 8192 else 128;
 const GC_HINT_FLOOR = 1 * 1024 * 1024;
 
 fn initClassIds() void {
+    @setEvalBranchQuota(10_000);
     inline for (JsApis, 0..) |JsApi, i| {
         JsApi.Meta.class_id = i;
     }
@@ -100,6 +102,9 @@ private_symbols: PrivateSymbols,
 // Interned names for `hideServiceWorker` and `hideSecureContextInterfaces`.
 disabled_api_names: DisabledApiNames,
 
+// Templates for the objects console.createTask and console.context return.
+console_templates: Console.Templates,
+
 microtask_queues_are_running: bool,
 
 // Serializes V8 calls that race with TerminateExecution (which can fire from
@@ -133,6 +138,9 @@ heap_limit_protected: bool = false,
 // Message for the next TypeError the bridge builds. Set by local.typeError.
 // Think of it as our own little global errno. How cute.
 error_message: ?[]const u8 = null,
+// Set by Context.fail: error_message is a reason, to be prefixed with the
+// operation that failed (Caller.handleError).
+error_message_is_reason: bool = false,
 
 pub const InitOpts = struct {
     with_inspector: bool = false,
@@ -182,6 +190,8 @@ pub fn init(app: *App, opts: InitOpts) !Env {
     v8.v8__Isolate__SetMicrotasksPolicy(isolate_handle, v8.kExplicit);
     v8.v8__Isolate__SetFatalErrorHandler(isolate_handle, fatalCallback);
     v8.v8__Isolate__SetOOMErrorHandler(isolate_handle, oomCallback);
+    // eval() of a TrustedScript compiles its string
+    js.Snapshot.installCodegenCallback(isolate_handle);
 
     if (comptime lp.IS_DEBUG) {
         v8.v8__Isolate__SetCaptureStackTraceForUncaughtExceptions(isolate_handle, true, 64);
@@ -202,11 +212,13 @@ pub fn init(app: *App, opts: InitOpts) !Env {
 
     var private_symbols: PrivateSymbols = undefined;
     var disabled_api_names: DisabledApiNames = undefined;
+    var console_templates: Console.Templates = undefined;
     {
         var temp_scope: js.HandleScope = undefined;
         temp_scope.init(isolate);
         defer temp_scope.deinit();
 
+        @setEvalBranchQuota(10_000);
         inline for (JsApis, 0..) |_, i| {
             const data = v8.v8__Isolate__GetDataFromSnapshotOnce(isolate_handle, snapshot.data_start + i);
             const function_handle: *const v8.FunctionTemplate = @ptrCast(data);
@@ -220,6 +232,7 @@ pub fn init(app: *App, opts: InitOpts) !Env {
 
         private_symbols = PrivateSymbols.init(isolate_handle);
         disabled_api_names = DisabledApiNames.init(isolate_handle);
+        console_templates = Console.Templates.init(isolate_handle);
     }
 
     var inspector: ?*js.Inspector = null;
@@ -239,6 +252,7 @@ pub fn init(app: *App, opts: InitOpts) !Env {
         .inspector = inspector,
         .private_symbols = private_symbols,
         .disabled_api_names = disabled_api_names,
+        .console_templates = console_templates,
         .microtask_queues_are_running = false,
         .eternal_function_templates = eternal_function_templates,
     };
@@ -339,9 +353,14 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     // Get the global object for the context
     const global_obj = v8.v8__Context__Global(v8_context).?;
 
-    if (global._session.experimental_features.serviceworker == false) {
-        self.hideServiceWorker(is_frame, v8_context, global_obj);
+    if (comptime is_frame) {
+        if (global._session.experimental_features.webmcp == false) {
+            self.hideWebMcp(v8_context, global_obj);
+        }
     }
+    // Chrome only exposes the constructor to cross-origin isolated realms,
+    // which a Lightpanda page never is.
+    self.deleteGlobal(v8_context, global_obj, "shared_array_buffer");
 
     // Store our TAO inside the internal field of the global object. This
     // maps the v8::Object -> Zig instance.
@@ -418,32 +437,43 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     return context;
 }
 
-// When ServiceWorkers are disabled (as they are by default), or the frame isn't
-// a secure context, this must be false:
-//     'serviceWorker' in navigator
-// If you disable ServiceWorkers in FireFox (about:config) this is the behavior
-// you get, and it seems to be the safest way to not break sites. BUT, the
-// accessor is baked into the snapshot, so every frame context deletes it from
-// its own Navigator.prototype (2 Gets + 1 Delete).
-// (If this proves to be an issue, we could swap the logic, and dynamically ADD
-// it when it is enabled, but that's a lot more code).
-pub fn hideServiceWorker(self: *const Env, comptime is_frame: bool, v8_context: *const v8.Context, global_obj: *const v8.Object) void {
-    if (comptime is_frame) {
-        self.deletePrototypeMember(v8_context, global_obj, "navigator", "service_worker");
-    }
+// navigator.serviceWorker is [SecureContext]: a frame that isn't one must not
+// see it. The accessor is baked into the snapshot, so such a frame deletes it
+// from its own Navigator.prototype (2 Gets + 1 Delete). Chrome always has it
+// in a secure context, so with ServiceWorkers disabled (the default) it stays,
+// and register() is refused (ServiceWorkerContainer.register).
+pub fn hideServiceWorker(self: *const Env, v8_context: *const v8.Context, global_obj: *const v8.Object) void {
+    self.deletePrototypeMember(v8_context, global_obj, "navigator", "service_worker");
+}
 
+// `caches` rides on the serviceworker feature: without it, it is absent rather
+// than null.
+// CacheStorage is [SecureContext]. Its store is the session's, in memory.
+pub fn hideCaches(self: *const Env, comptime is_frame: bool, v8_context: *const v8.Context, global_obj: *const v8.Object) void {
     // A [Global] interface's members are on its prototype and mirrored onto the
     // global itself.
     self.deletePrototypeMember(v8_context, global_obj, if (comptime is_frame) "window" else "worker_global_scope", "caches");
     self.deleteGlobal(v8_context, global_obj, "caches");
 }
 
+// WebMCP is Lightpanda's, not Chrome's: without the experimental feature a
+// frame sees neither navigator.modelContext nor its interfaces.
+fn hideWebMcp(self: *const Env, v8_context: *const v8.Context, global_obj: *const v8.Object) void {
+    self.deletePrototypeMember(v8_context, global_obj, "navigator", "model_context");
+    self.deleteGlobal(v8_context, global_obj, "model_context_interface");
+    self.deleteGlobal(v8_context, global_obj, "model_context_client");
+}
+
 // [SecureContext] interfaces that a frame without a potentially trustworthy
 // origin must not see. Like serviceWorker, they're baked into the snapshot, so
 // they're deleted per context rather than never added.
 pub fn hideSecureContextInterfaces(self: *const Env, v8_context: *const v8.Context, global_obj: *const v8.Object) void {
-    inline for (.{ "payment_request", "payment_response", "payment_request_update_event", "payment_method_change_event", "media_devices_interface", "media_device_info" }) |name| {
+    inline for (.{ "payment_request", "payment_response", "payment_request_update_event", "payment_method_change_event", "media_devices_interface", "media_device_info", "xr_webgl_binding", "fetch_later_result", "font_data", "screen_details", "screen_detailed", "document_picture_in_picture_interface", "summarizer", "translator", "language_detector", "language_model" }) |name| {
         self.deleteGlobal(v8_context, global_obj, name);
+    }
+    inline for (.{ "fetch_later", "show_open_file_picker", "show_save_file_picker", "show_directory_picker", "query_local_fonts", "get_screen_details", "document_picture_in_picture" }) |name| {
+        self.deleteGlobal(v8_context, global_obj, name);
+        self.deletePrototypeMember(v8_context, global_obj, "window", name);
     }
     self.deletePrototypeMember(v8_context, global_obj, "navigator", "media_devices");
 }
@@ -1016,6 +1046,27 @@ const DisabledApiNames = struct {
     media_devices: v8.Eternal,
     media_devices_interface: v8.Eternal,
     media_device_info: v8.Eternal,
+    xr_webgl_binding: v8.Eternal,
+    fetch_later: v8.Eternal,
+    fetch_later_result: v8.Eternal,
+    show_open_file_picker: v8.Eternal,
+    show_save_file_picker: v8.Eternal,
+    show_directory_picker: v8.Eternal,
+    query_local_fonts: v8.Eternal,
+    get_screen_details: v8.Eternal,
+    document_picture_in_picture: v8.Eternal,
+    font_data: v8.Eternal,
+    screen_details: v8.Eternal,
+    screen_detailed: v8.Eternal,
+    document_picture_in_picture_interface: v8.Eternal,
+    summarizer: v8.Eternal,
+    translator: v8.Eternal,
+    language_detector: v8.Eternal,
+    language_model: v8.Eternal,
+    model_context: v8.Eternal,
+    model_context_interface: v8.Eternal,
+    model_context_client: v8.Eternal,
+    shared_array_buffer: v8.Eternal,
 
     fn init(isolate: *v8.Isolate) DisabledApiNames {
         var self: DisabledApiNames = undefined;
@@ -1032,6 +1083,27 @@ const DisabledApiNames = struct {
         intern(isolate, &self.media_devices, "mediaDevices");
         intern(isolate, &self.media_devices_interface, "MediaDevices");
         intern(isolate, &self.media_device_info, "MediaDeviceInfo");
+        intern(isolate, &self.xr_webgl_binding, "XRWebGLBinding");
+        intern(isolate, &self.fetch_later, "fetchLater");
+        intern(isolate, &self.fetch_later_result, "FetchLaterResult");
+        intern(isolate, &self.show_open_file_picker, "showOpenFilePicker");
+        intern(isolate, &self.show_save_file_picker, "showSaveFilePicker");
+        intern(isolate, &self.model_context, "modelContext");
+        intern(isolate, &self.model_context_interface, "ModelContext");
+        intern(isolate, &self.model_context_client, "ModelContextClient");
+        intern(isolate, &self.shared_array_buffer, "SharedArrayBuffer");
+        intern(isolate, &self.show_directory_picker, "showDirectoryPicker");
+        intern(isolate, &self.query_local_fonts, "queryLocalFonts");
+        intern(isolate, &self.get_screen_details, "getScreenDetails");
+        intern(isolate, &self.document_picture_in_picture, "documentPictureInPicture");
+        intern(isolate, &self.font_data, "FontData");
+        intern(isolate, &self.screen_details, "ScreenDetails");
+        intern(isolate, &self.screen_detailed, "ScreenDetailed");
+        intern(isolate, &self.document_picture_in_picture_interface, "DocumentPictureInPicture");
+        intern(isolate, &self.summarizer, "Summarizer");
+        intern(isolate, &self.translator, "Translator");
+        intern(isolate, &self.language_detector, "LanguageDetector");
+        intern(isolate, &self.language_model, "LanguageModel");
         return self;
     }
 
@@ -1049,15 +1121,51 @@ const DisabledApiNames = struct {
 const PrivateSymbols = struct {
     const Private = @import("Private.zig");
 
+    // Keys of values an accessor caches on its receiver (`.cache = .private`):
+    // a [SameObject] attribute hands out one object for the receiver's life.
     child_nodes: Private,
     crypto_key_algorithm: Private,
     crypto_key_usages: Private,
+    notification_vibrate: Private,
+    notification_actions: Private,
+    children: Private,
+    elements: Private,
+    options: Private,
+    selected_options: Private,
+    rows: Private,
+    tbodies: Private,
+    cells: Private,
+    doc_images: Private,
+    doc_embeds: Private,
+    doc_links: Private,
+    doc_forms: Private,
+    doc_scripts: Private,
+    doc_anchors: Private,
+    doc_applets: Private,
+    doc_all: Private,
 
     fn init(isolate: *v8.Isolate) PrivateSymbols {
         return .{
             .child_nodes = Private.init(isolate, "child_nodes"),
             .crypto_key_algorithm = Private.init(isolate, "crypto_key_algorithm"),
             .crypto_key_usages = Private.init(isolate, "crypto_key_usages"),
+            .notification_vibrate = Private.init(isolate, "notification_vibrate"),
+            .notification_actions = Private.init(isolate, "notification_actions"),
+            .children = Private.init(isolate, "children"),
+            .elements = Private.init(isolate, "elements"),
+            .options = Private.init(isolate, "options"),
+            .selected_options = Private.init(isolate, "selected_options"),
+            .rows = Private.init(isolate, "rows"),
+            .tbodies = Private.init(isolate, "tbodies"),
+            .cells = Private.init(isolate, "cells"),
+            .doc_images = Private.init(isolate, "doc_images"),
+            .doc_embeds = Private.init(isolate, "doc_embeds"),
+            .doc_links = Private.init(isolate, "doc_links"),
+            .doc_forms = Private.init(isolate, "doc_forms"),
+            .doc_scripts = Private.init(isolate, "doc_scripts"),
+            .doc_anchors = Private.init(isolate, "doc_anchors"),
+            .doc_applets = Private.init(isolate, "doc_applets"),
+            .doc_all = Private.init(isolate, "doc_all"),
         };
     }
 
@@ -1065,6 +1173,23 @@ const PrivateSymbols = struct {
         self.child_nodes.deinit();
         self.crypto_key_algorithm.deinit();
         self.crypto_key_usages.deinit();
+        self.notification_vibrate.deinit();
+        self.notification_actions.deinit();
+        self.children.deinit();
+        self.elements.deinit();
+        self.options.deinit();
+        self.selected_options.deinit();
+        self.rows.deinit();
+        self.tbodies.deinit();
+        self.cells.deinit();
+        self.doc_images.deinit();
+        self.doc_embeds.deinit();
+        self.doc_links.deinit();
+        self.doc_forms.deinit();
+        self.doc_scripts.deinit();
+        self.doc_anchors.deinit();
+        self.doc_applets.deinit();
+        self.doc_all.deinit();
     }
 };
 
@@ -1277,10 +1402,14 @@ test "Env: Worker context " {
     try testing.expectEqual(true, (try ls.local.exec("self.constructor.name === 'DedicatedWorkerGlobalScope'", null)).isTrue());
     try testing.expectEqual(true, (try ls.local.exec("self === globalThis", null)).isTrue());
 
-    // postMessage/close/onmessage live on DedicatedWorkerGlobalScope.prototype
-    // (per spec), not on WorkerGlobalScope.prototype.
-    try testing.expectEqual(true, (try ls.local.exec("DedicatedWorkerGlobalScope.prototype.hasOwnProperty('postMessage')", null)).isTrue());
+    // DedicatedWorkerGlobalScope is the [Global] interface: its members
+    // (postMessage, close, onmessage) are own properties of the global, as in
+    // Chrome, its prototype keeping only constants and the constructor.
+    // WorkerGlobalScope's stay on WorkerGlobalScope.prototype.
+    try testing.expectEqual(true, (try ls.local.exec("self.hasOwnProperty('postMessage')", null)).isTrue());
+    try testing.expectEqual(true, (try ls.local.exec("!DedicatedWorkerGlobalScope.prototype.hasOwnProperty('postMessage')", null)).isTrue());
     try testing.expectEqual(true, (try ls.local.exec("!WorkerGlobalScope.prototype.hasOwnProperty('postMessage')", null)).isTrue());
+    try testing.expectEqual(true, (try ls.local.exec("WorkerGlobalScope.prototype.hasOwnProperty('importScripts')", null)).isTrue());
 
     // AnimationFrameProvider mixin is exposed on the dedicated worker global.
     try testing.expectEqual(true, (try ls.local.exec("typeof self.requestAnimationFrame === 'function'", null)).isTrue());

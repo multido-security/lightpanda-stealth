@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<script>
+// Font-independent: the relations hold for whatever fonts are installed (or
+// none). Values were checked against Chrome.
+function make() {
+  return document.createElement('canvas').getContext('2d');
+}
+</script>
+
+<script id=font>
+{
+  const ctx = make();
+  testing.expectEqual('10px sans-serif', ctx.font);
+  const inputs = ['italic bold 12pt serif', '20px/1.5 Arial', '700 10px Arial', 'oblique 10px a', '1em x', '50% x', 'bolder 10px x', '10px Foo  Bar', "10px 'quoted'", '10PX SANS-SERIF', 'small-caps 10px x', '-1px x', 'inherit', '12px'];
+  const out = [];
+  for (const f of inputs) {
+    ctx.font = '10px sans-serif';
+    ctx.font = f;
+    out.push(ctx.font);
+  }
+  testing.expectEqual(["italic bold 16px serif", "20px Arial", "bold 10px Arial", "italic 10px a", "10px x", "5px x", "bold 10px x", "10px \"Foo Bar\"", "10px quoted", "10px sans-serif", "small-caps 10px x", "10px sans-serif", "10px sans-serif", "10px sans-serif"], out);
+
+  // Six significant digits, as CSS serializes.
+  ctx.font = '27.77777777777778px aanotafontaa';
+  testing.expectEqual('27.7778px aanotafontaa', ctx.font);
+
+  // Longer than the inline buffer.
+  const long = "8px " + Array.from({length: 40}, (_, i) => "'Family Number " + i + "'").join(", ");
+  ctx.font = long;
+  testing.expectEqual(long.replaceAll("'", '"'), ctx.font);
+}
+</script>
+
+<script id=measureText>
+{
+  const ctx = make();
+  const m = ctx.measureText('Hello');
+  testing.expectEqual(true, m instanceof TextMetrics);
+  testing.expectEqual(true, m.width > 0);
+  testing.expectEqual(0, ctx.measureText('').width);
+  testing.expectEqual(["width", "actualBoundingBoxLeft", "actualBoundingBoxRight", "fontBoundingBoxAscent", "fontBoundingBoxDescent", "actualBoundingBoxAscent", "actualBoundingBoxDescent", "hangingBaseline", "alphabeticBaseline", "ideographicBaseline"], Object.keys(Object.getOwnPropertyDescriptors(TextMetrics.prototype)).filter(k => k != 'constructor' && typeof k == 'string'));
+  // Blink keeps the metrics as floats.
+  testing.expectEqual(Math.fround(m.hangingBaseline), m.hangingBaseline);
+
+  const w10 = m.width;
+  ctx.font = '20px sans-serif';
+  testing.expectEqual(2, ctx.measureText('Hello').width / w10);
+  ctx.font = '10px sans-serif';
+  ctx.letterSpacing = '2px';
+  testing.expectEqual(10, ctx.measureText('Hello').width - w10);
+  ctx.letterSpacing = '0px';
+  testing.expectEqual(w10, ctx.measureText('Hello').width);
+}
+</script>
+
+<script id=textAlign>
+{
+  const ctx = make();
+  const at = (align) => {
+    ctx.textAlign = align;
+    const m = ctx.measureText('Hello');
+    return [m.width, m.actualBoundingBoxLeft, m.actualBoundingBoxRight];
+  };
+  const [w, left, right] = at('start');
+  testing.expectEqual([w, left, right], at('left'));
+  const close = (a, b) => Math.abs(a - b) < 1e-4;
+  const [, cl, cr] = at('center');
+  testing.expectEqual(true, close(cl, left + w / 2) && close(cr, right - w / 2));
+  const [, rl, rr] = at('right');
+  testing.expectEqual(true, close(rl, left + w) && close(rr, right - w));
+  testing.expectEqual([w, rl, rr], at('end'));
+  ctx.direction = 'rtl';
+  testing.expectEqual([w, rl, rr], at('start'));
+}
+</script>
+
+<script id=textBaseline>
+{
+  const ctx = make();
+  const at = (baseline) => {
+    ctx.textBaseline = baseline;
+    const m = ctx.measureText('Hello');
+    return m;
+  };
+  const close = (a, b) => Math.abs(a - b) < 1e-4;
+  const alpha = at('alphabetic');
+  testing.expectEqual(0, alpha.alphabeticBaseline);
+  testing.expectEqual(true, close(alpha.hangingBaseline, alpha.fontBoundingBoxAscent * 0.8));
+  testing.expectEqual(-alpha.fontBoundingBoxDescent, alpha.ideographicBaseline);
+
+  // top and bottom split the em box: 10px apart.
+  const top = at('top');
+  const bottom = at('bottom');
+  testing.expectEqual(10, bottom.alphabeticBaseline - top.alphabeticBaseline);
+  const middle = at('middle');
+  testing.expectEqual(true, close(middle.alphabeticBaseline, (top.alphabeticBaseline + bottom.alphabeticBaseline) / 2));
+  for (const m of [top, bottom, middle, at('hanging'), at('ideographic')]) {
+    testing.expectEqual(true, close(m.fontBoundingBoxAscent, alpha.fontBoundingBoxAscent + m.alphabeticBaseline));
+    testing.expectEqual(true, close(m.actualBoundingBoxDescent, alpha.actualBoundingBoxDescent - m.alphabeticBaseline));
+  }
+  testing.expectEqual(0, at('hanging').hangingBaseline);
+  testing.expectEqual(0, at('ideographic').ideographicBaseline);
+}
+</script>
+
+<script id=hintedBounds>
+{
+  // Chrome measures glyphs by their hinted outlines rounded out to whole
+  // pixels; past 256px, by unhinted ones at 64px, scaled.
+  const ctx = make();
+  for (const font of ['16px sans-serif', '72px serif', '13px monospace', 'italic 20px sans-serif']) {
+    ctx.font = font;
+    const m = ctx.measureText('Hwmqxli');
+    testing.expectEqual(true, Number.isInteger(m.actualBoundingBoxAscent) && Number.isInteger(m.actualBoundingBoxDescent));
+    testing.expectEqual(true, m.actualBoundingBoxAscent > 0 && m.actualBoundingBoxDescent > 0);
+  }
+  ctx.font = '320px sans-serif';
+  const big = ctx.measureText('H');
+  testing.expectEqual(true, Number.isInteger(big.actualBoundingBoxAscent / 5));
+  ctx.font = '16px sans-serif';
+  testing.expectEqual(0, ctx.measureText('H').actualBoundingBoxDescent);
+  testing.expectEqual([0, 0], [ctx.measureText(' ').actualBoundingBoxAscent, ctx.measureText(' ').actualBoundingBoxDescent]);
+}
+</script>
+
+<script id=fillText>
+{
+  const ctx = make();
+  // Nothing to draw: no throw, no pixels.
+  ctx.fillText('Hello', 0, 10, 0);
+  ctx.fillText('Hello', NaN, 10);
+  ctx.strokeText('', 0, 10);
+  ctx.fillStyle = 'transparent';
+  ctx.fillText('Hello', 0, 10);
+  testing.expectEqual(0, Array.from(ctx.getImageData(0, 0, 60, 20).data).reduce((a, b) => a + b, 0));
+}
+</script>

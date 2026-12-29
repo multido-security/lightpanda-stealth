@@ -82,6 +82,9 @@ pub fn getElementById(self: *DocumentFragment, id: []const u8) ?*Element {
     if (id.len == 0) {
         return null;
     }
+    if (self._type == .shadow_root) {
+        return self._type.shadow_root.getElementById(id);
+    }
 
     var tw = @import("TreeWalker.zig").Full.Elements.init(self.asNode(), .{});
     while (tw.next()) |el| {
@@ -95,11 +98,11 @@ pub fn getElementById(self: *DocumentFragment, id: []const u8) ?*Element {
 }
 
 pub fn querySelector(self: *DocumentFragment, selector: []const u8, frame: *Frame) !?*Element {
-    return Selector.querySelector(self.asNode(), selector, frame) catch |err| Selector.mapErrorToDOM(err);
+    return Selector.querySelector(self.asNode(), selector, frame) catch |err| Selector.mapErrorToDOM(err, selector, frame);
 }
 
 pub fn querySelectorAll(self: *DocumentFragment, input: []const u8, frame: *Frame) !*Selector.List {
-    return Selector.querySelectorAll(self.asNode(), input, frame) catch |err| Selector.mapErrorToDOM(err);
+    return Selector.querySelectorAll(self.asNode(), input, frame) catch |err| Selector.mapErrorToDOM(err, input, frame);
 }
 
 fn getChildren(self: *DocumentFragment, frame: *Frame) !collections.NodeLive(.child_elements) {
@@ -198,7 +201,13 @@ pub const JsApi = struct {
         return init(frame.document, frame);
     }
 
-    pub const getElementById = bridge.function(_getElementById, .{});
+    pub const children = bridge.accessor(DocumentFragment.getChildren, null, .{ .cache = .{ .private = "children" } });
+    pub const firstElementChild = bridge.accessor(DocumentFragment.firstElementChild, null, .{});
+    pub const lastElementChild = bridge.accessor(DocumentFragment.lastElementChild, null, .{});
+    pub const childElementCount = bridge.accessor(DocumentFragment.getChildElementCount, null, .{});
+    pub const append = bridge.function(DocumentFragment.append, .{ .ce_reactions = true });
+
+    pub const getElementById = bridge.function(_getElementById, .{ .length = 1 });
     fn _getElementById(self: *DocumentFragment, value_: ?js.Value) !?*Element {
         const value = value_ orelse return null;
         if (value.isNull()) {
@@ -210,27 +219,11 @@ pub const JsApi = struct {
         return self.getElementById(try value.toZig([]const u8));
     }
 
+    pub const moveBefore = bridge.function(DocumentFragment.moveBefore, .{ .ce_reactions = true });
+    pub const prepend = bridge.function(DocumentFragment.prepend, .{ .ce_reactions = true });
     pub const querySelector = bridge.function(DocumentFragment.querySelector, .{});
     pub const querySelectorAll = bridge.function(DocumentFragment.querySelectorAll, .{});
-    pub const children = bridge.accessor(DocumentFragment.getChildren, null, .{});
-    pub const childElementCount = bridge.accessor(DocumentFragment.getChildElementCount, null, .{});
-    pub const firstElementChild = bridge.accessor(DocumentFragment.firstElementChild, null, .{});
-    pub const lastElementChild = bridge.accessor(DocumentFragment.lastElementChild, null, .{});
-    pub const append = bridge.function(DocumentFragment.append, .{ .ce_reactions = true });
-    pub const prepend = bridge.function(DocumentFragment.prepend, .{ .ce_reactions = true });
-    pub const moveBefore = bridge.function(DocumentFragment.moveBefore, .{ .ce_reactions = true });
     pub const replaceChildren = bridge.function(DocumentFragment.replaceChildren, .{ .ce_reactions = true });
-
-    pub const innerHTML = bridge.accessor(_getInnerHTML, _setInnerHTML, .{ .ce_reactions = true });
-    fn _getInnerHTML(self: *DocumentFragment, frame: *Frame) ![]const u8 {
-        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-        try self.getInnerHTML(&buf.writer, frame);
-        return buf.written();
-    }
-    fn _setInnerHTML(self: *DocumentFragment, value: js.Value, frame: *Frame) !void {
-        // `[LegacyNullToEmptyString] DOMString`: a JS null becomes "", not "null".
-        return self.setInnerHTML(if (value.isNull()) "" else try value.toZig([]const u8), frame);
-    }
 };
 
 const testing = @import("../../testing.zig");

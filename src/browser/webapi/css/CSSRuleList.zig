@@ -71,6 +71,12 @@ pub const JsApi = struct {
     };
 
     pub const length = bridge.accessor(CSSRuleList.length, null, .{});
+    pub const item = bridge.function(_item, .{});
     pub const @"[]" = bridge.indexed(CSSRuleList.item, null, .{ .null_as_undefined = true });
+
+    // item(unsigned long index): past the end is null
+    fn _item(self: *CSSRuleList, index: u32) ?*CSSRule {
+        return self.item(index);
+    }
     pub const symbol_iterator = bridge.iterator(CSSRuleList.values, .{});
 };

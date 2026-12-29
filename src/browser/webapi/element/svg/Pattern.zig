@@ -71,16 +71,18 @@ fn getHref(self: *Pattern, frame: *Frame) !*AnimatedString {
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Pattern);
+
     pub const Meta = struct {
         pub const name = "SVGPatternElement";
         pub var class_id: bridge.ClassId = undefined;
     };
+
+    pub const patternUnits = bridge.accessor(Pattern.getPatternUnits, null, .{});
+    pub const patternContentUnits = bridge.accessor(Pattern.getPatternContentUnits, null, .{});
+    pub const patternTransform = bridge.accessor(Pattern.getPatternTransform, null, .{});
     pub const x = bridge.accessor(Pattern.getX, null, .{});
     pub const y = bridge.accessor(Pattern.getY, null, .{});
     pub const width = bridge.accessor(Pattern.getWidth, null, .{});
     pub const height = bridge.accessor(Pattern.getHeight, null, .{});
-    pub const patternUnits = bridge.accessor(Pattern.getPatternUnits, null, .{});
-    pub const patternContentUnits = bridge.accessor(Pattern.getPatternContentUnits, null, .{});
-    pub const patternTransform = bridge.accessor(Pattern.getPatternTransform, null, .{});
     pub const href = bridge.accessor(Pattern.getHref, null, .{});
 };

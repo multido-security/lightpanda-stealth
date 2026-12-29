@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<script>
+  // Which of the page's own functions Chrome calls while it builds a console
+  // message, recorded in Chrome 157 with DevTools closed. Bot challenges log
+  // values with trapped toString / @@toStringTag and check what ran.
+  const hits = [];
+  const trap = (what, v) => function () { hits.push(what); return v; };
+  const take = () => { const r = hits.join(','); hits.length = 0; return r; };
+  const traps = (p) => {
+    const o = { toString: trap(p + '.toString', p.toUpperCase()), valueOf: trap(p + '.valueOf', 7) };
+    Object.defineProperty(o, Symbol.toStringTag, { get: trap(p + '.toStringTag', 'T') });
+    Object.defineProperty(o, 'g', { get: trap(p + '.getter', 1), enumerable: true });
+    return o;
+  };
+  const date = (p) => { const d = new Date(0); d.toString = trap(p + '.toString', 'd'); return d; };
+  const thrower = (p) => {
+    const f = function () {};
+    f.toString = function () { hits.push(p + '.toString'); throw new Error('boom'); };
+    return f;
+  };
+</script>
+
+<script id=message>
+  {
+    const err = new Error('x');
+    Object.defineProperty(err, 'stack', { get: trap('err.stack', 'S') });
+    Object.defineProperty(err, 'message', { get: trap('err.message', 'M') });
+    const re = /x/; re.toString = trap('re.toString', 'r');
+    const fn = function () {}; fn.toString = trap('fn.toString', 'f');
+    const a = document.createElement('a'); a.toString = trap('a.toString', 'a');
+    const obj = traps('obj');
+    const proxy = new Proxy({}, { get: trap('proxy.get'), getPrototypeOf: trap('proxy.proto', Object.prototype), ownKeys: trap('proxy.keys', []) });
+
+    // Errors, dates, regexps and functions go through ToString; other objects
+    // only have @@toStringTag read; arrays are walked; proxies are left alone.
+    console.log(err, date('date'), re, fn, a, obj, proxy, [obj, [date('nested')]]);
+    testing.expectEqual('err.message,date.toString,re.toString,fn.toString,obj.toStringTag,obj.toStringTag,nested.toString', take());
+
+    console.log(Object(1), Object('s'), Object(true), Object(Symbol()), Object(1n), [Object(2)]);
+    testing.expectEqual('', take());
+
+    console.log([null, undefined, , traps('hole')]);
+    testing.expectEqual('hole.toStringTag', take());
+
+    const getters = [1, 2, 3];
+    Object.defineProperty(getters, 1, { get() { hits.push('a1.get'); throw new Error(); } });
+    Object.defineProperty(getters, 2, { get() { hits.push('a2.get'); return 3; } });
+    console.log(getters);
+    testing.expectEqual('a1.get,a2.get', take());
+
+    const cycle = [];
+    cycle.push(cycle, traps('cyc'));
+    console.log(cycle);
+    testing.expectEqual('cyc.toStringTag', take());
+
+    // A throwing conversion ends that argument only, and never reaches the page.
+    console.log(thrower('fn1'), [thrower('fn2'), date('after')], date('next'));
+    testing.expectEqual('fn1.toString,fn2.toString,next.toString', take());
+
+    // Once anything in an argument threw, its next piece of text ends it.
+    const tag = (p) => { const o = {}; Object.defineProperty(o, Symbol.toStringTag, { get() { hits.push(p); return 'T'; } }); return o; };
+    const skipped = [1, 2, tag('t2'), tag('t3')];
+    Object.defineProperty(skipped, 1, { get() { hits.push('a1'); throw new Error(); } });
+    console.log(skipped, tag('next'));
+    testing.expectEqual('a1,t2,next', take());
+
+    // A throwing @@toStringTag falls back to ToString.
+    const bad = { toString() { hits.push('bad.toString'); return 'b'; } };
+    Object.defineProperty(bad, Symbol.toStringTag, { get() { hits.push('bad.tag'); throw new Error(); } });
+    console.log(bad, tag('after_bad'));
+    testing.expectEqual('bad.tag,bad.toString,after_bad', take());
+
+    const nested = [tag('b0'), 1];
+    Object.defineProperty(nested, 1, { get() { hits.push('b1'); throw new Error(); } });
+    console.log([nested, tag('outer_next'), tag('never')], tag('arg_next'));
+    testing.expectEqual('b0,b1,outer_next,arg_next', take());
+  }
+</script>
+
+<script id=format>
+  {
+    // %d %i %f and %s convert the argument they consume; %o and %c don't.
+    console.log('%d|%s|%o|%c|%i|%f', traps('d'), traps('s'), traps('o'), 'css', traps('i'), traps('f'));
+    testing.expectEqual('d.toString,s.toString,i.toString,f.toString,o.toStringTag', take());
+
+    // The string %s produces is formatted in turn.
+    console.log('%s', { toString() { hits.push('outer'); return '%d'; } }, traps('x'));
+    testing.expectEqual('outer,x.toString', take());
+
+    console.log('%%d %d', traps('p'), traps('q'));
+    testing.expectEqual('p.toString,q.toStringTag', take());
+
+    console.log('%x%d', traps('u1'), traps('u2'));
+    testing.expectEqual('u1.toString,u2.toStringTag', take());
+
+    console.log('ab%', traps('tp'));
+    testing.expectEqual('tp.toStringTag', take());
+
+    console.log('%s|%d', Symbol('q'), Symbol('r'), traps('after'));
+    testing.expectEqual('after.toStringTag', take());
+
+    // Unlike the message's conversions, the format string's reach the page.
+    let threw = false;
+    try {
+      console.log('%d', { toString() { hits.push('t.toString'); throw new Error('t'); } });
+    } catch (e) {
+      threw = true;
+    }
+    testing.expectEqual(true, threw);
+    testing.expectEqual('t.toString', take());
+
+    for (const method of ['debug', 'info', 'trace', 'group', 'groupCollapsed']) {
+      console[method]('%d', traps(method));
+      testing.expectEqual(method + '.toString', take());
+    }
+    console.groupEnd();
+    console.groupEnd();
+  }
+</script>
+
+<script id=other_members>
+  {
+    // No format string: every argument is part of the message.
+    console.dir('%d', traps('dir'));
+    testing.expectEqual('dir.toStringTag', take());
+    console.dirxml('%d', traps('dirxml'));
+    testing.expectEqual('dirxml.toStringTag', take());
+    console.table(traps('table'));
+    testing.expectEqual('table.toStringTag', take());
+    console.clear(traps('clear'));
+    testing.expectEqual('clear.toStringTag', take());
+    console.groupEnd(date('groupEnd'));
+    testing.expectEqual('groupEnd.toString', take());
+
+    console.assert(true, date('assert'));
+    testing.expectEqual('', take());
+
+    // Labels are converted with ToString.
+    console.count(traps('count'));
+    testing.expectEqual('count.toString', take());
+    console.countReset(traps('countReset'));
+    testing.expectEqual('countReset.toString', take());
+    console.profile(traps('profile'), traps('profile2'));
+    testing.expectEqual('profile.toString', take());
+    console.timeStamp(traps('timeStamp'), traps('timeStamp2'));
+    testing.expectEqual('timeStamp.toString', take());
+    console.context(traps('context'));
+    testing.expectEqual('context.toString', take());
+
+    // timeLog's data is only looked at for a running timer.
+    console.timeLog(undefined, date('missing'));
+    testing.expectEqual('', take());
+    console.time('t1');
+    console.timeLog('t1', traps('data'));
+    testing.expectEqual('data.toStringTag', take());
+    console.timeEnd('t1', traps('extra'));
+    testing.expectEqual('', take());
+  }
+</script>
+
+<script id=shape>
+  {
+    testing.expectEqual('debug,error,info,log,warn,dir,dirxml,table,trace,group,groupCollapsed,groupEnd,clear,count,countReset,assert,profile,profileEnd,time,timeLog,timeEnd,timeStamp,context,createTask,memory', Object.keys(console).join(','));
+
+    const own = Object.getOwnPropertyDescriptor(window, 'console');
+    testing.expectEqual('object', typeof own.value);
+    testing.expectEqual(true, own.writable);
+    testing.expectEqual(false, own.enumerable);
+    testing.expectEqual(true, own.configurable);
+
+    const proto = Object.getPrototypeOf(console);
+    testing.expectEqual(0, Object.getOwnPropertyNames(proto).length);
+    testing.expectEqual(Object.prototype, Object.getPrototypeOf(proto));
+    testing.expectEqual(1, console.context.length);
+
+    // A new MemoryInfo, without a constructor, on every read.
+    testing.expectEqual(false, console.memory === console.memory);
+    testing.expectEqual('[object MemoryInfo]', Object.prototype.toString.call(console.memory));
+    testing.expectEqual('totalJSHeapSize,usedJSHeapSize,jsHeapSizeLimit', Object.getOwnPropertyNames(Object.getPrototypeOf(console.memory)).join(','));
+  }
+</script>
+
+<script id=context>
+  {
+    const c = console.context('name');
+    testing.expectEqual(false, c === console);
+    testing.expectEqual(false, c.log === console.log);
+    testing.expectEqual('dir,dirxml,table,groupEnd,clear,count,countReset,profile,profileEnd,debug,error,info,log,warn,trace,group,groupCollapsed,assert,time,timeLog,timeEnd,timeStamp', Object.keys(c).join(','));
+    testing.expectEqual(false, Object.getPrototypeOf(c) === Object.prototype);
+    testing.expectEqual(Object.prototype, Object.getPrototypeOf(Object.getPrototypeOf(c)));
+    testing.expectEqual(false, Object.getPrototypeOf(c) === Object.getPrototypeOf(console.context()));
+    testing.expectEqual('log', c.log.name);
+    testing.expectEqual(1, c.log.length);
+    testing.expectEqual('length,name', Object.getOwnPropertyNames(c.log).join(','));
+    testing.expectError('TypeError', () => new c.log());
+
+    c.log('%d', traps('ctx_log'));
+    testing.expectEqual('ctx_log.toString', take());
+  }
+</script>
+
+<script id=create_task>
+  {
+    for (const bad of [undefined, '', 5, new String('x'), traps('task')]) {
+      testing.expectError('Error: First argument must be a non-empty string.', () => console.createTask(bad));
+    }
+    testing.expectEqual('', take());
+
+    const t = console.createTask('name');
+    testing.expectEqual('[object Object]', Object.prototype.toString.call(t));
+    testing.expectEqual('run', Object.getOwnPropertyNames(t).join(','));
+    testing.expectEqual(true, t.run === console.createTask('other').run);
+    testing.expectEqual(true, Object.getPrototypeOf(t) === Object.getPrototypeOf(console.createTask('other')));
+    testing.expectEqual('constructor', Object.getOwnPropertyNames(Object.getPrototypeOf(t)).join(','));
+    testing.expectEqual('', Object.getPrototypeOf(t).constructor.name);
+    testing.expectEqual('run', t.run.name);
+    testing.expectEqual(0, t.run.length);
+
+    testing.expectEqual(42, t.run(() => 42));
+    testing.expectEqual(0, t.run(function () { return arguments.length; }));
+    testing.expectError('RangeError: inner', () => t.run(() => { throw new RangeError('inner'); }));
+    testing.expectError('Error: First argument must be a function.', () => t.run(5));
+    testing.expectError("Error: 'run' called with illegal receiver.", () => t.run.call({}, () => 1));
+  }
+</script>

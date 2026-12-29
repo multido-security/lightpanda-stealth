@@ -43,16 +43,40 @@
 }
 </script>
 
+<script id=OffscreenCanvas#webgl>
+{
+  // As Chrome's: an OffscreenCanvas has WebGL contexts, one per canvas.
+  const canvas = new OffscreenCanvas(48, 32);
+  const gl = canvas.getContext("webgl");
+  testing.expectEqual(true, gl instanceof WebGLRenderingContext);
+  testing.expectEqual(canvas, gl.canvas);
+  testing.expectEqual(gl, canvas.getContext("webgl"));
+  testing.expectEqual(null, canvas.getContext("webgl2"));
+  testing.expectEqual(null, canvas.getContext("2d"));
+  testing.expectEqual([48, 32], [gl.drawingBufferWidth, gl.drawingBufferHeight]);
+  testing.expectEqual("default", gl.getContextAttributes().powerPreference);
+  testing.expectEqual("WebKit", gl.getParameter(gl.VENDOR));
+
+  const gl2 = new OffscreenCanvas(1, 1).getContext("webgl2", { powerPreference: "low-power" });
+  testing.expectEqual(true, gl2 instanceof WebGL2RenderingContext);
+  testing.expectEqual("low-power", gl2.getContextAttributes().powerPreference);
+  // Not an OffscreenRenderingContextType
+  testing.expectError("TypeError", () => new OffscreenCanvas(1, 1).getContext("experimental-webgl"));
+  testing.expectError("TypeError", () => new OffscreenCanvas(1, 1).getContext("WEBGL"));
+  testing.expectError("TypeError", () => new OffscreenCanvas(1, 1).getContext("webgl", { powerPreference: "fast" }));
+}
+</script>
+
 <script id=OffscreenCanvas#convertToBlob>
 {
   const canvas = new OffscreenCanvas(64, 64);
   const promise = canvas.convertToBlob();
   testing.expectEqual(true, promise instanceof Promise);
-  // The same blank PNG as HTMLCanvasElement.toBlob.
+  // A blank 64x64 PNG.
   promise.then(blob => {
     testing.expectEqual(true, blob instanceof Blob);
     testing.expectEqual('image/png', blob.type);
-    testing.expectEqual(67, blob.size);
+    testing.expectEqual(true, blob.size > 67);
   });
 }
 </script>
@@ -96,9 +120,9 @@
   testing.expectEqual(imageData.data[2], 0);
   testing.expectEqual(imageData.data[3], 0);
 
-  // Zero or negative dimensions should throw.
-  testing.expectError('Index or size', () => ctx.getImageData(0, 0, 0, 10));
-  testing.expectError('Index or size', () => ctx.getImageData(0, 0, 10, -5));
+  // Zero dimensions throw; negative ones count back.
+  testing.expectError('IndexSizeError', () => ctx.getImageData(0, 0, 0, 10));
+  testing.expectEqual(5, ctx.getImageData(0, 0, 10, -5).height);
 }
 </script>
 
@@ -106,7 +130,9 @@
 {
   const ctx = new OffscreenCanvas(10, 10).getContext("2d");
   ctx.font = "16px sans-serif";
-  testing.expectEqual(48, ctx.measureText("hello").width);
+  const w16 = ctx.measureText("hello").width;
+  ctx.font = "32px sans-serif";
+  testing.expectEqual(2 * w16, ctx.measureText("hello").width);
   ctx.setLineDash([1, 2]);
   testing.expectEqual("1,2", ctx.getLineDash().join());
   testing.expectEqual(true, ctx.createLinearGradient(0, 0, 1, 1) instanceof CanvasGradient);

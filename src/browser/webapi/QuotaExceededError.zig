@@ -59,7 +59,11 @@ pub fn init(message_: ?[]const u8, options_: ?Options, exec: *const Execution) !
 }
 
 pub fn throw(local: *const js.Local, exec: *const Execution) error{ TryCatchRethrow, OutOfMemory } {
-    const self = init(null, null, exec) catch return error.OutOfMemory;
+    return throwMessage(local, exec, null);
+}
+
+pub fn throwMessage(local: *const js.Local, exec: *const Execution, message: ?[]const u8) error{ TryCatchRethrow, OutOfMemory } {
+    const self = init(message, null, exec) catch return error.OutOfMemory;
     const js_val = local.zigValueToJs(self, .{}) catch return error.OutOfMemory;
     _ = local.isolate.throwException(js_val.handle);
     return error.TryCatchRethrow;

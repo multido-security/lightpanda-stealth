@@ -232,6 +232,8 @@ pub const HttpVersion = enum {
     @"1.1",
 };
 
+pub const DeviceProfile = @import("browser/Fingerprint.zig").Source;
+
 pub const LoadResources = packed struct(u6) {
     image: bool = false,
     iframe: bool = false,
@@ -244,9 +246,12 @@ pub const LoadResources = packed struct(u6) {
     none: bool = false,
 };
 
-pub const ExperimentalFeatures = packed struct(u2) {
+pub const ExperimentalFeatures = packed struct(u3) {
     cors: bool = false, // ignored, kept only for backward compatibility.
     serviceworker: bool = false,
+    // navigator.modelContext (WebMCP), which Chrome doesn't ship: off, a page
+    // can tell it apart from Chrome by it.
+    webmcp: bool = false,
 };
 
 pub const DisabledFeatures = packed struct(u1) {
@@ -266,6 +271,7 @@ const CommonOptions = .{
     .{ .name = "http_nav_burst", .type = ?u32 },
     .{ .name = "http_timeout", .type = ?u31 },
     .{ .name = "http_version", .type = HttpVersion, .default = .auto },
+    .{ .name = "device_profile", .type = DeviceProfile, .default = .host },
     .{ .name = "http_connect_timeout", .type = ?u31 },
     .{ .name = "http_header", .type = HttpHeader, .multiple = true, .validator = httpHeaderValidator },
     .{ .name = "http_max_response_size", .type = ?usize },
@@ -629,6 +635,13 @@ pub fn httpVersion(self: *const Config) HttpVersion {
     return switch (self.mode) {
         inline .serve, .fetch, .mcp, .agent => |opts| opts.http_version,
         else => unreachable,
+    };
+}
+
+pub fn deviceProfile(self: *const Config) DeviceProfile {
+    return switch (self.mode) {
+        inline .serve, .fetch, .mcp, .agent => |opts| opts.device_profile,
+        else => .host,
     };
 }
 
@@ -1150,13 +1163,17 @@ pub const HttpHeaders = struct {
     });
 
     /// What Lightpanda presents as: a regular desktop Chrome, headful and not
-    /// automated, on the platform Lightpanda was built for. Bump `major` and
-    /// `full_version` together (current stable: versionhistory.googleapis.com
-    /// /v1/chrome/platforms/linux/channels/stable/versions); the GREASE brand
-    /// and the brand order follow from `major`.
+    /// automated, on the platform Lightpanda was built for. The version is
+    /// the Chrome release whose V8 Lightpanda embeds (V8 15.5 shipped in
+    /// Chrome 155): a page can tell the engine's version from the language
+    /// features it has, so a newer claim than the engine is a mismatch. Bump
+    /// `major` and `full_version` together with V8 (a release's builds:
+    /// versionhistory.googleapis.com/v1/chrome/platforms/linux/channels
+    /// /stable/versions); the GREASE brand and the brand order follow from
+    /// `major`.
     pub const Chrome = struct {
-        pub const major = "157";
-        pub const full_version = "157.0.8103.38";
+        pub const major = "155";
+        pub const full_version = "155.0.8059.84";
 
         const os_token = switch (builtin.target.os.tag) {
             .macos => "Macintosh; Intel Mac OS X 10_15_7",
@@ -1224,7 +1241,7 @@ pub const HttpHeaders = struct {
     const default_locale: [:0]const u8 = "en-US";
 
     // Document-navigation Accept value Chrome sends.
-    pub const navigation_accept: [:0]const u8 = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+    pub const navigation_accept: [:0]const u8 = "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
 
     user_agent: [:0]const u8, // User agent value (e.g. "Lightpanda/1.0")
 
@@ -1612,15 +1629,14 @@ test "Config: parseArgs presents as Chrome by default" {
 }
 
 test "Config: Chrome GREASE brands follow the major version" {
-    // Chrome 157's real Sec-Ch-Ua, as Chromium's GenerateBrandVersionList
-    // produces it for seed 157.
-    if (std.mem.eql(u8, HttpHeaders.Chrome.major, "157")) {
+    // Chrome 155's real Sec-Ch-Ua, as a desktop Chrome 155 sent it.
+    if (std.mem.eql(u8, HttpHeaders.Chrome.major, "155")) {
         try std.testing.expectEqualStrings(
-            "\"Not-A.Brand\";v=\"99\", \"Google Chrome\";v=\"157\", \"Chromium\";v=\"157\"",
+            "\"Google Chrome\";v=\"155\", \"Chromium\";v=\"155\", \"Not(A:Brand\";v=\"24\"",
             HttpHeaders.Chrome.hints.sec_ch_ua,
         );
         try std.testing.expectEqualStrings(
-            "\"Not-A.Brand\";v=\"99.0.0.0\", \"Google Chrome\";v=\"157.0.8103.38\", \"Chromium\";v=\"157.0.8103.38\"",
+            "\"Google Chrome\";v=\"155.0.8059.84\", \"Chromium\";v=\"155.0.8059.84\", \"Not(A:Brand\";v=\"24.0.0.0\"",
             HttpHeaders.Chrome.hints.sec_ch_ua_full_version_list,
         );
     }

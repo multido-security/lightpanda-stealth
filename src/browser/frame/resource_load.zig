@@ -20,6 +20,7 @@
 // nothing in the document consumes the body, we fetch so that the element's
 // load/error event reflects the real HTTP status.
 
+const std = @import("std");
 const lp = @import("lightpanda");
 
 const URL = @import("../URL.zig");
@@ -50,6 +51,31 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
     const arena = try session.getArena(.small, "resource_load.image");
     defer arena.release();
 
+    const resolved_ = URL.resolve(arena.allocator(), frame.base(), src, .{ .encoding = frame.charset }) catch |err| blk: {
+        log.info(.http, "image resolve", .{ .err = err, .src = src });
+        break :blk null;
+    };
+
+    // A <link rel=preload as=image> already has the response: Blink takes it
+    // from the memory cache at once (ImageLoader::ShouldLoadImmediately), so
+    // the size is known to the next line of script. The event waits for a
+    // task.
+    const preload = if (resolved_) |resolved| frame._image_preloads.get(resolved) else null;
+    if (preload) |p| {
+        if (p.state != .pending) {
+            const kind = p.eventKind();
+            img._complete = true;
+            img._broken = kind == .@"error";
+            if (kind == .load) {
+                if (p.dimensions) |dimensions| {
+                    img._natural_width = dimensions.width;
+                    img._natural_height = dimensions.height;
+                }
+            }
+            return frame.queueImageEvent(img, kind);
+        }
+    }
+
     const load = try frame._factory.create(ImageLoad{
         .frame = frame,
         .image = img,
@@ -64,18 +90,24 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         img._complete = true;
     }
 
-    const resolved = URL.resolve(arena.allocator(), frame.base(), src, .{ .encoding = frame.charset }) catch |err| {
+    const resolved = resolved_ orelse {
         // An unresolvable src fails the same way a 404 does, but without a
         // request to carry the outcome. Settle on a task rather than inline:
         // we're on a DOM mutation path and must not dispatch events from
         // inside it.
-        log.info(.http, "image resolve", .{ .err = err, .src = src });
         try frame.js.scheduler.add(load, ImageLoad.failed, 0, .{
             .name = "resource_load.image.failed",
             .finalizer = ImageLoad.finalizer,
         });
         return;
     };
+
+    if (preload) |p| {
+        // Still in flight: its response settles this image too, without a
+        // second request or a second timing entry.
+        try p.waiters.append(frame.page_arena, load);
+        return;
+    }
 
     const transfer = try session.browser.http_client.newRequest(.{
         .ctx = load,
@@ -99,7 +131,7 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         // Part of mimicking the real request: origins that content-negotiate
         // (or that turn away clients which don't look like browsers) key off
         // exactly this header.
-        try transfer.setHeader("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", .{});
+        try transfer.setHeader("Accept", "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", .{});
         try frame.headersForRequest(transfer, .{});
     }
 
@@ -110,6 +142,157 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         log.debug(.http, "image fetch", .{ .err = err, .url = resolved });
     };
 }
+
+// A `<link rel=preload as=image>` fetch. Blink keeps the response in its
+// memory cache for an <img> of the same URL, so the one request is all the
+// network sees, and its timing entry's initiatorType is "link". The link's
+// load or error event follows the response, and it delays the document's load
+// event, as a link element does. False when there's nothing to fetch, and the
+// caller gives the link its synthetic load instead.
+pub fn imagePreload(frame: *Frame, link: *Element.Html.Link, href: []const u8) !bool {
+    if (frame.isGoingAway() or frame._parse_mode == .fragment) {
+        return false;
+    }
+    if (frame._session.load_resources.image == false) {
+        return false;
+    }
+    // Blink reuses a preload only for a request that matches it, and an
+    // <img> without crossorigin makes a no-cors one.
+    if (link.asElement().getAttributeSafe(comptime .wrap("crossorigin")) != null) {
+        return false;
+    }
+
+    // In the page arena: the map's key and the image loads waiting on it
+    // outlive any one call, and the frame resets the map when it navigates.
+    const url = URL.resolve(frame.page_arena, frame.base(), href, .{ .encoding = frame.charset }) catch return false;
+    if (!URL.isRemoteScheme(url)) {
+        return false;
+    }
+    const entry = try frame._image_preloads.getOrPut(frame.page_arena, url);
+    if (entry.found_existing) {
+        // Already preloaded: Blink sends nothing again.
+        return false;
+    }
+    errdefer _ = frame._image_preloads.remove(url);
+
+    const preload = try frame.page_arena.create(ImagePreload);
+    preload.* = .{
+        .frame = frame,
+        .link = link,
+        .generation = link._generation,
+    };
+    entry.value_ptr.* = preload;
+
+    frame._pending_loads += 1;
+    errdefer frame._pending_loads -= 1;
+
+    const transfer = try frame._session.browser.http_client.newRequest(.{
+        .ctx = preload,
+        .url = url,
+        .method = .GET,
+        .origin = frame.origin,
+        .request_mode = .no_cors,
+        .credentials_mode = .include,
+        .resource_type = .image,
+        .initiator_type = "link",
+        .partial = 16 * 1024,
+        .header_callback = ImagePreload.headerCallback,
+        .data_callback = ImagePreload.dataCallback,
+        .done_callback = ImagePreload.doneCallback,
+        .error_callback = ImagePreload.errorCallback,
+        .shutdown_callback = ImagePreload.shutdownCallback,
+    }, &frame._http_owner);
+    {
+        errdefer transfer.deinit();
+        try transfer.setHeader("Accept", "image/jxl,image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8", .{});
+        try frame.headersForRequest(transfer, .{});
+    }
+
+    // From here the transfer owns the preload, and settles it on failure.
+    transfer.submit() catch |err| {
+        log.debug(.http, "image preload", .{ .err = err, .url = url });
+    };
+    return true;
+}
+
+pub const ImagePreload = struct {
+    frame: *Frame,
+    link: *Element.Html.Link,
+    // The link's generation when the fetch began; a later href owns its
+    // events.
+    generation: u32,
+    status: u16 = 0,
+    dimensions: ?image_dimensions.Dimensions = null,
+    state: enum { pending, loaded, failed } = .pending,
+    // Images of this URL that asked while it was in flight.
+    waiters: std.ArrayList(*ImageLoad) = .empty,
+
+    fn eventKind(self: *const ImagePreload) Frame.QueuedEvent.Kind {
+        return if (self.state == .loaded) .load else .@"error";
+    }
+
+    fn headerCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.HeaderResult {
+        const self: *ImagePreload = @ptrCast(@alignCast(transfer.req.ctx));
+        self.status = transfer.responseStatus() orelse 0;
+        return .proceed;
+    }
+
+    fn dataCallback(transfer: *HttpClient.Transfer, prefix: []const u8) !void {
+        const self: *ImagePreload = @ptrCast(@alignCast(transfer.req.ctx));
+        self.dimensions = image_dimensions.parse(prefix);
+    }
+
+    fn doneCallback(ctx: *anyopaque) !void {
+        const self: *ImagePreload = @ptrCast(@alignCast(ctx));
+        const ok = self.status >= 200 and self.status < 300;
+        self.finish(if (ok) .loaded else .failed);
+    }
+
+    fn errorCallback(ctx: *anyopaque, err: anyerror) void {
+        const self: *ImagePreload = @ptrCast(@alignCast(ctx));
+        log.info(.http, "image preload", .{ .err = err, .status = self.status });
+        self.finish(.failed);
+    }
+
+    fn shutdownCallback(ctx: *anyopaque) void {
+        const self: *ImagePreload = @ptrCast(@alignCast(ctx));
+        self.state = .failed;
+        const waiters = self.waiters.items;
+        self.waiters = .empty;
+        for (waiters) |load| {
+            ImageLoad.shutdownCallback(load);
+        }
+        // As ImageLoad's: no load event on a frame being dismantled.
+        self.frame._pending_loads -|= 1;
+    }
+
+    fn finish(self: *ImagePreload, state: @TypeOf(self.state)) void {
+        const frame = self.frame;
+        self.state = state;
+        const kind = self.eventKind();
+
+        // The link's slot is still held, so none of these can complete the
+        // document.
+        const waiters = self.waiters.items;
+        self.waiters = .empty;
+        for (waiters) |load| {
+            load.status = self.status;
+            load.dimensions = self.dimensions;
+            load.settle(if (state == .loaded) .load else .@"error");
+        }
+
+        if (frame.isGoingAway()) {
+            frame._pending_loads -|= 1;
+            return;
+        }
+        if (self.link._generation == self.generation) {
+            frame.queueElementEvent(Factory.protoOf(self.link), kind) catch |err| {
+                log.warn(.frame, "preload queue event", .{ .err = err, .kind = kind });
+            };
+        }
+        frame.pendingLoadCompleted();
+    }
+};
 
 // A navigator.sendBeacon request: a POST whose response nobody reads. Its body
 // counts against the sending document's keepalive quota, `in_flight`, until it

@@ -98,12 +98,12 @@ pub fn acquireRef(self: *MutationObserver) void {
     self._rc.acquire();
 }
 
-pub fn observe(self: *MutationObserver, target: *Node, options: ObserveOptions, frame: *Frame) !void {
+pub fn observe(self: *MutationObserver, target: *Node, options: ?ObserveOptions, frame: *Frame) !void {
     const arena = self._arena;
 
     // Per spec: if attributeOldValue/attributeFilter present and attributes
     // not explicitly set, imply attributes=true. Same for characterData.
-    var resolved = options;
+    var resolved = options orelse ObserveOptions{};
     if (resolved.attributes == null and (resolved.attributeOldValue != null or resolved.attributeFilter != null)) {
         resolved.attributes = true;
     }
@@ -116,20 +116,20 @@ pub fn observe(self: *MutationObserver, target: *Node, options: ObserveOptions, 
 
     // Validate: at least one of childList/attributes/characterData must be true
     if (!resolved.childList and !attributes and !character_data) {
-        return error.TypeError;
+        return frame.js.fail(error.TypeError, "The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.", .{});
     }
 
     // Validate: attributeOldValue/attributeFilter require attributes != false
     if ((resolved.attributeOldValue orelse false) and !attributes) {
-        return error.TypeError;
+        return frame.js.fail(error.TypeError, "The options object may only set 'attributeOldValue' to true when 'attributes' is true or not present.", .{});
     }
     if (resolved.attributeFilter != null and !attributes) {
-        return error.TypeError;
+        return frame.js.fail(error.TypeError, "The options object may only set 'attributeFilter' when 'attributes' is true or not present.", .{});
     }
 
     // Validate: characterDataOldValue requires characterData != false
     if ((resolved.characterDataOldValue orelse false) and !character_data) {
-        return error.TypeError;
+        return frame.js.fail(error.TypeError, "The options object may only set 'characterDataOldValue' to true when 'characterData' is true or not present.", .{});
     }
 
     // Build resolved options with concrete bool values
@@ -144,7 +144,7 @@ pub fn observe(self: *MutationObserver, target: *Node, options: ObserveOptions, 
     };
 
     // Deep copy attributeFilter if present
-    if (options.attributeFilter) |filter| {
+    if (resolved.attributeFilter) |filter| {
         const filter_copy = try arena.alloc([]const u8, filter.len);
         for (filter, 0..) |name, i| {
             filter_copy[i] = try arena.dupe(u8, name);
@@ -451,13 +451,13 @@ pub const MutationRecord = struct {
 
         pub const @"type" = bridge.accessor(MutationRecord.getType, null, .{});
         pub const target = bridge.accessor(MutationRecord.getTarget, null, .{});
-        pub const attributeName = bridge.accessor(MutationRecord.getAttributeName, null, .{});
-        pub const attributeNamespace = bridge.accessor(MutationRecord.getAttributeNamespace, null, .{});
-        pub const oldValue = bridge.accessor(MutationRecord.getOldValue, null, .{});
         pub const addedNodes = bridge.accessor(MutationRecord.getAddedNodes, null, .{});
         pub const removedNodes = bridge.accessor(MutationRecord.getRemovedNodes, null, .{});
         pub const previousSibling = bridge.accessor(MutationRecord.getPreviousSibling, null, .{});
         pub const nextSibling = bridge.accessor(MutationRecord.getNextSibling, null, .{});
+        pub const attributeName = bridge.accessor(MutationRecord.getAttributeName, null, .{});
+        pub const attributeNamespace = bridge.accessor(MutationRecord.getAttributeNamespace, null, .{});
+        pub const oldValue = bridge.accessor(MutationRecord.getOldValue, null, .{});
     };
 };
 
@@ -466,13 +466,14 @@ pub const JsApi = struct {
 
     pub const Meta = struct {
         pub const name = "MutationObserver";
+        pub const global_alias = "WebKitMutationObserver";
         pub var class_id: bridge.ClassId = undefined;
     };
 
     pub const constructor = bridge.constructor(MutationObserver.init, .{});
 
-    pub const observe = bridge.function(MutationObserver.observe, .{});
     pub const disconnect = bridge.function(MutationObserver.disconnect, .{});
+    pub const observe = bridge.function(MutationObserver.observe, .{});
     pub const takeRecords = bridge.function(MutationObserver.takeRecords, .{});
 };
 

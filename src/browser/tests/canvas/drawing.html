@@ -1,0 +1,504 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<script>
+// Every expected value below was read from Chrome (headless, Linux).
+function make(w, h, opts) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c.getContext('2d', opts);
+}
+function pixels(ctx, x, y, w, h) {
+  return Array.from(ctx.getImageData(x, y, w, h).data);
+}
+function alphas(ctx, x, y, w, h) {
+  return pixels(ctx, x, y, w, h).filter((v, i) => i % 4 == 3);
+}
+</script>
+
+<script id=blank>
+{
+  const ctx = make(3, 2);
+  testing.expectEqual(new Array(24).fill(0), pixels(ctx, 0, 0, 3, 2));
+  // Outside the bitmap reads as transparent black.
+  testing.expectEqual([0, 0, 0, 0], pixels(ctx, -5, 7, 1, 1));
+}
+</script>
+
+<script id=fillRect>
+{
+  const ctx = make(4, 1);
+  ctx.fillStyle = 'rgba(255, 0, 0, 0.5)';
+  ctx.fillRect(0, 0, 2, 1);
+  ctx.fillStyle = '#0f0';
+  ctx.globalAlpha = 0.25;
+  ctx.fillRect(2, 0, 1, 1);
+  testing.expectEqual([255, 0, 0, 128, 255, 0, 0, 128, 0, 255, 0, 64, 0, 0, 0, 0], pixels(ctx, 0, 0, 4, 1));
+}
+</script>
+
+<script id=antialiasing>
+{
+  const ctx = make(4, 4);
+  ctx.fillRect(0.5, 0.5, 2, 2);
+  testing.expectEqual([64, 128, 64, 0, 128, 255, 128, 0, 64, 128, 64, 0, 0, 0, 0, 0], alphas(ctx, 0, 0, 4, 4));
+}
+</script>
+
+<script id=alpha_sweep>
+{
+  const ctx = make(32, 1);
+  for (let i = 0; i < 32; i++) {
+    ctx.fillStyle = `rgba(10, 200, 77, ${(i * 8 + 3) / 255})`;
+    ctx.fillRect(i, 0, 1, 1);
+  }
+  testing.expectEqual([0, 170, 85, 3, 0, 209, 70, 11, 13, 201, 81, 19, 9, 198, 76, 27, 7, 197, 80, 35, 12, 202, 77, 43, 10, 200, 75, 51, 9, 199, 78, 59, 11, 202, 76, 67, 10, 201, 78, 75, 9, 200, 77, 83, 11, 199, 76, 91, 10, 201, 77, 99, 10, 200, 76, 107, 11, 200, 78, 115, 10, 199, 77, 123, 10, 200, 78, 131, 9, 200, 77, 139, 10, 199, 76, 147, 10, 201, 77, 155, 9, 200, 77, 163, 10, 200, 78, 171, 10, 199, 77, 179, 10, 200, 76, 187, 10, 200, 77, 195, 10, 200, 77, 203, 10, 199, 77, 211, 10, 200, 77, 219, 10, 200, 78, 227, 10, 200, 77, 235, 10, 200, 77, 243, 10, 200, 77, 251], pixels(ctx, 0, 0, 32, 1));
+}
+</script>
+
+<script id=putImageData_roundtrip>
+{
+  const ctx = make(5, 1);
+  const data = ctx.createImageData(5, 1);
+  [[200, 100, 33, 1], [200, 100, 33, 2], [200, 100, 33, 50], [200, 100, 33, 127], [200, 100, 33, 128]].forEach((p, i) => data.data.set(p, i * 4));
+  ctx.putImageData(data, 0, 0);
+  // Stored premultiplied: getImageData doesn't give back what was put.
+  testing.expectEqual([255, 0, 0, 1, 255, 128, 0, 2, 199, 102, 31, 50, 201, 100, 32, 127, 199, 100, 34, 128], pixels(ctx, 0, 0, 5, 1));
+}
+</script>
+
+<script id=putImageData_dirty>
+{
+  const ctx = make(3, 3);
+  const data = ctx.createImageData(3, 3);
+  data.data.fill(255);
+  ctx.putImageData(data, 0, 0, 1, 1, 1, 1);
+  testing.expectEqual([0, 0, 0, 0, 255, 0, 0, 0, 0], alphas(ctx, 0, 0, 3, 3));
+}
+</script>
+
+<script id=getImageData_negative>
+{
+  const ctx = make(4, 4);
+  ctx.fillStyle = '#f00';
+  ctx.fillRect(1, 1, 1, 1);
+  const data = ctx.getImageData(2, 2, -2, -2);
+  testing.expectEqual([2, 2, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255]], [data.width, data.height, Array.from(data.data)]);
+}
+</script>
+
+<script id=transforms>
+{
+  const ctx = make(6, 6);
+  ctx.translate(1, 1);
+  ctx.scale(2, 2);
+  ctx.fillRect(0, 0, 1, 1);
+  ctx.resetTransform();
+  ctx.transform(1, 0, 0, 1, 4, 4);
+  ctx.fillRect(0, 0, 1, 1);
+  testing.expectEqual([0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0], alphas(ctx, 0, 0, 6, 6));
+
+  const m = make(2, 2);
+  m.translate(3, 4);
+  m.rotate(Math.PI / 2);
+  m.scale(2, 3);
+  const t = m.getTransform();
+  testing.expectEqual([0, 2, -3, 0, 3, 4], [t.a, t.b, t.c, t.d, t.e, t.f].map(v => Math.round(v * 1e6) / 1e6));
+}
+</script>
+
+<script id=paths>
+{
+  const ctx = make(8, 8);
+  ctx.beginPath();
+  ctx.moveTo(1, 1);
+  ctx.lineTo(7, 1);
+  ctx.lineTo(4, 7);
+  ctx.closePath();
+  ctx.fill();
+  testing.expectEqual(255, alphas(ctx, 4, 3, 1, 1)[0]);
+  testing.expectEqual(0, alphas(ctx, 0, 7, 1, 1)[0]);
+
+  const even = make(4, 4);
+  const p = new Path2D('M0 0 h4 v4 h-4 Z M1 1 h2 v2 h-2 Z');
+  even.fill(p, 'evenodd');
+  testing.expectEqual([255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255], alphas(even, 0, 0, 4, 4));
+  even.fill(p);
+  testing.expectEqual(new Array(16).fill(255), alphas(even, 0, 0, 4, 4));
+}
+</script>
+
+<script id=arc>
+{
+  // A small circle. Arcs are Skia conics: Chrome covers 191 here.
+  const ctx = make(4, 4, { willReadFrequently: true });
+  ctx.arc(2, 2, 1, 0, Math.PI * 2);
+  ctx.fill();
+  testing.expectEqual([0, 0, 0, 0, 0, 191, 191, 0, 0, 191, 191, 0, 0, 0, 0, 0], alphas(ctx, 0, 0, 4, 4));
+
+  // A round cap is the same arc (191 in Chrome; strokes don't use
+  // Skia's scan converter yet).
+  const cap = make(8, 4);
+  cap.lineWidth = 2;
+  cap.lineCap = 'round';
+  cap.beginPath();
+  cap.moveTo(2, 2);
+  cap.lineTo(6, 2);
+  cap.stroke();
+  testing.expectEqual(true, Math.abs(alphas(cap, 1, 1, 1, 1)[0] - 191) <= 1);
+}
+</script>
+
+<script id=clip>
+{
+  const ctx = make(4, 4);
+  ctx.rect(1, 1, 2, 2);
+  ctx.clip();
+  ctx.fillStyle = '#00f';
+  ctx.fillRect(0, 0, 4, 4);
+  testing.expectEqual([0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0], alphas(ctx, 0, 0, 4, 4));
+
+  const saved = make(4, 1);
+  saved.save();
+  saved.rect(0, 0, 2, 1);
+  saved.clip();
+  saved.restore();
+  saved.fillRect(0, 0, 4, 1);
+  testing.expectEqual([255, 255, 255, 255], alphas(saved, 0, 0, 4, 1));
+}
+</script>
+
+<script id=strokes>
+{
+  const ctx = make(6, 6);
+  ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, 4, 4);
+  testing.expectEqual([255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255], alphas(ctx, 0, 0, 6, 6));
+
+  const caps = {};
+  for (const cap of ['butt', 'square']) {
+    const c = make(8, 4);
+    c.lineWidth = 2;
+    c.lineCap = cap;
+    c.beginPath();
+    c.moveTo(2, 2);
+    c.lineTo(6, 2);
+    c.stroke();
+    caps[cap] = alphas(c, 0, 0, 8, 4);
+  }
+  testing.expectEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], caps.butt);
+  testing.expectEqual([0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0], caps.square);
+
+  const dashed = make(12, 2);
+  dashed.lineWidth = 2;
+  dashed.setLineDash([2, 2]);
+  dashed.beginPath();
+  dashed.moveTo(0, 1);
+  dashed.lineTo(12, 1);
+  dashed.stroke();
+  testing.expectEqual([255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0], alphas(dashed, 0, 0, 12, 1));
+}
+</script>
+
+<script id=hit_testing>
+{
+  const ctx = make(20, 20);
+  ctx.roundRect(0, 0, 10, 10, 2);
+  ctx.roundRect(0, 0, 10, 10, [1, 2]);
+  ctx.ellipse(5, 5, 4, 3, 0, 0, Math.PI * 2);
+  testing.expectEqual([true, true, false, true, true, false], [ctx.isPointInPath(1, 1), ctx.isPointInStroke(1, 1), ctx.isPointInPath(0.2, 0.2), ctx.isPointInStroke(5, 0), ctx.isPointInPath(5, 5, 'evenodd'), ctx.isPointInPath(15, 15)]);
+
+  const p = new Path2D('M0 0 h10 v10 h-10 Z M2 2 h6 v6 h-6 Z');
+  ctx.lineWidth = 2;
+  testing.expectEqual([true, false, true, true, false, true, true], [ctx.isPointInPath(p, 5, 5), ctx.isPointInPath(p, 5, 5, 'evenodd'), ctx.isPointInPath(p, 1, 1, 'evenodd'), ctx.isPointInStroke(p, 10.5, 5), ctx.isPointInStroke(p, 11.5, 5), ctx.isPointInPath(p, 10, 5), ctx.isPointInPath(p, 0, 5)]);
+
+  // The path is kept in device space: later transforms don't move it.
+  const t = make(20, 20);
+  t.translate(5, 5);
+  t.rect(0, 0, 4, 4);
+  t.setTransform();
+  testing.expectEqual([true, false], [t.isPointInPath(6, 6), t.isPointInPath(1, 1)]);
+}
+</script>
+
+<script id=composite>
+{
+  const modes = {"source-over": [199, 100, 50, 179, 84, 141, 165, 225, 30, 160, 220, 153], "source-in": [0, 0, 0, 0, 31, 160, 222, 107, 0, 0, 0, 0], "source-out": [0, 0, 0, 0, 28, 161, 216, 46, 30, 160, 220, 153], "source-atop": [199, 100, 50, 179, 98, 137, 152, 179, 0, 0, 0, 0], "destination-over": [199, 100, 50, 179, 164, 112, 84, 225, 30, 160, 220, 153], "destination-in": [0, 0, 0, 0, 200, 100, 50, 107, 0, 0, 0, 0], "destination-out": [199, 100, 50, 179, 198, 99, 50, 72, 0, 0, 0, 0], "destination-atop": [0, 0, 0, 0, 150, 118, 102, 153, 30, 160, 220, 153], "lighter": [199, 100, 50, 179, 158, 166, 167, 255, 30, 160, 220, 153], "copy": [0, 0, 0, 0, 30, 160, 220, 153, 30, 160, 220, 153], "xor": [199, 100, 50, 179, 135, 124, 118, 117, 30, 160, 220, 153], "multiply": [199, 100, 50, 179, 81, 94, 82, 224, 30, 160, 220, 153], "screen": [199, 100, 50, 179, 168, 159, 169, 225, 30, 160, 220, 153], "overlay": [199, 100, 50, 179, 144, 124, 102, 225, 30, 160, 220, 153], "darken": [199, 100, 50, 179, 84, 111, 84, 225, 30, 160, 220, 153], "lighten": [199, 100, 50, 179, 164, 141, 165, 225, 30, 160, 220, 153], "color-dodge": [199, 100, 50, 179, 178, 186, 182, 225, 30, 160, 220, 153], "color-burn": [199, 100, 50, 179, 69, 68, 69, 225, 30, 160, 220, 153], "hard-light": [199, 100, 50, 179, 92, 130, 155, 225, 30, 160, 220, 153], "soft-light": [199, 100, 50, 179, 148, 119, 107, 225, 30, 160, 220, 153], "difference": [199, 100, 50, 179, 150, 93, 142, 225, 30, 160, 220, 153], "exclusion": [199, 100, 50, 179, 156, 127, 146, 225, 30, 160, 220, 153], "hue": [199, 100, 50, 179, 92, 136, 154, 225, 30, 160, 220, 153], "saturation": [199, 100, 50, 179, 175, 109, 75, 225, 30, 160, 220, 153], "color": [199, 100, 50, 179, 83, 139, 164, 225, 30, 160, 220, 153], "luminosity": [199, 100, 50, 179, 167, 113, 86, 225, 30, 160, 220, 153]};
+  for (const [mode, expected] of Object.entries(modes)) {
+    const ctx = make(3, 1);
+    ctx.fillStyle = 'rgba(200, 100, 50, 0.7)';
+    ctx.fillRect(0, 0, 2, 1);
+    ctx.globalCompositeOperation = mode;
+    testing.expectEqual(mode, ctx.globalCompositeOperation);
+    ctx.fillStyle = 'rgba(30, 160, 220, 0.6)';
+    ctx.fillRect(1, 0, 2, 1);
+    testing.expectEqual(expected, pixels(ctx, 0, 0, 3, 1));
+  }
+}
+</script>
+
+<script id=composite_opaque>
+{
+  const modes = {"source-over": [30, 160, 220, 255], "source-in": [30, 160, 220, 255], "source-out": [0, 0, 0, 0], "source-atop": [30, 160, 220, 255], "destination-over": [200, 100, 50, 255], "destination-in": [200, 100, 50, 255], "destination-out": [0, 0, 0, 0], "destination-atop": [200, 100, 50, 255], "lighter": [230, 255, 255, 255], "copy": [30, 160, 220, 255], "xor": [0, 0, 0, 0], "multiply": [24, 63, 43, 255], "screen": [206, 197, 227, 255], "overlay": [158, 125, 86, 255], "darken": [30, 100, 50, 255], "lighten": [200, 160, 220, 255], "color-dodge": [227, 255, 255, 255], "color-burn": [0, 8, 17, 255], "hard-light": [47, 139, 198, 255], "soft-light": [167, 115, 96, 255], "difference": [170, 60, 170, 255], "exclusion": [182, 134, 184, 255], "hue": [47, 150, 197, 255], "saturation": [220, 93, 30, 255], "color": [27, 157, 217, 255], "luminosity": [203, 103, 53, 255]};
+  for (const [mode, expected] of Object.entries(modes)) {
+    const ctx = make(1, 1);
+    ctx.fillStyle = 'rgb(200, 100, 50)';
+    ctx.fillRect(0, 0, 1, 1);
+    ctx.globalCompositeOperation = mode;
+    ctx.fillStyle = 'rgb(30, 160, 220)';
+    ctx.fillRect(0, 0, 1, 1);
+    testing.expectEqual(expected, pixels(ctx, 0, 0, 1, 1));
+  }
+}
+</script>
+
+<script id=gradients>
+{
+  const lin = make(8, 1);
+  const g = lin.createLinearGradient(0, 0, 8, 0);
+  g.addColorStop(0, '#000');
+  g.addColorStop(1, '#fff');
+  lin.fillStyle = g;
+  lin.fillRect(0, 0, 8, 1);
+  testing.expectEqual([15, 48, 79, 112, 143, 176, 207, 240], pixels(lin, 0, 0, 8, 1).filter((v, i) => i % 4 == 0));
+
+  const stops = make(10, 1);
+  const s = stops.createLinearGradient(0, 0, 10, 0);
+  s.addColorStop(0.5, 'red');
+  s.addColorStop(0.5, 'blue');
+  s.addColorStop(0.2, 'lime');
+  stops.fillStyle = s;
+  stops.fillRect(0, 0, 10, 1);
+  testing.expectEqual([0, 255, 0, 255, 0, 255, 0, 255, 42, 212, 0, 255, 128, 128, 0, 255, 212, 42, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255], pixels(stops, 0, 0, 10, 1));
+
+  const rad = make(5, 1);
+  const r = rad.createRadialGradient(0, 0, 0, 0, 0, 5);
+  r.addColorStop(0, '#fff');
+  r.addColorStop(1, '#000');
+  rad.fillStyle = r;
+  rad.fillRect(0, 0, 5, 1);
+  testing.expectEqual([218, 175, 125, 75, 24], pixels(rad, 0, 0, 5, 1).filter((v, i) => i % 4 == 0));
+
+  const conic = make(4, 4);
+  const c = conic.createConicGradient(0, 2, 2);
+  c.addColorStop(0, '#f00');
+  c.addColorStop(1, '#00f');
+  conic.fillStyle = c;
+  conic.fillRect(0, 0, 4, 4);
+  testing.expectEqual([[242, 0, 13, 255], [204, 0, 51, 255], [140, 0, 114, 255], [50, 0, 204, 255]], [pixels(conic, 3, 2, 1, 1), pixels(conic, 2, 3, 1, 1), pixels(conic, 0, 2, 1, 1), pixels(conic, 2, 0, 1, 1)]);
+
+  // A gradient without stops, or a degenerate one, paints nothing.
+  const none = make(2, 1);
+  none.fillStyle = '#0f0';
+  none.fillRect(0, 0, 2, 1);
+  none.fillStyle = none.createLinearGradient(0, 0, 2, 0);
+  none.fillRect(0, 0, 2, 1);
+  testing.expectEqual([0, 255, 0, 255, 0, 255, 0, 255], pixels(none, 0, 0, 2, 1));
+  const degenerate = make(2, 1);
+  const d = degenerate.createLinearGradient(1, 0, 1, 0);
+  d.addColorStop(0, 'red');
+  d.addColorStop(1, 'blue');
+  degenerate.fillStyle = d;
+  degenerate.fillRect(0, 0, 2, 1);
+  testing.expectEqual([0, 0, 0, 0, 0, 0, 0, 0], pixels(degenerate, 0, 0, 2, 1));
+}
+</script>
+
+<script id=patterns>
+{
+  const src = make(2, 2);
+  src.fillStyle = 'red';
+  src.fillRect(0, 0, 1, 1);
+  src.fillStyle = 'blue';
+  src.fillRect(1, 1, 1, 1);
+  const ctx = make(5, 3);
+  ctx.fillStyle = ctx.createPattern(src.canvas, 'repeat');
+  ctx.fillRect(0, 0, 5, 3);
+  testing.expectEqual([255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255], pixels(ctx, 0, 0, 5, 3));
+
+  const red = make(2, 2);
+  red.fillStyle = 'red';
+  red.fillRect(0, 0, 2, 2);
+  const once = make(4, 1);
+  once.fillStyle = once.createPattern(red.canvas, 'no-repeat');
+  once.translate(1, 0);
+  once.fillRect(-1, 0, 4, 1);
+  testing.expectEqual([0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0], pixels(once, 0, 0, 4, 1));
+
+  const half = make(2, 1);
+  half.fillStyle = '#f00';
+  half.fillRect(0, 0, 1, 1);
+  const rx = make(5, 2);
+  rx.fillStyle = rx.createPattern(half.canvas, 'repeat-x');
+  rx.fillRect(0, 0, 5, 2);
+  testing.expectEqual([255, 0, 255, 0, 255, 0, 0, 0, 0, 0], alphas(rx, 0, 0, 5, 2));
+
+  const dot = make(1, 1);
+  dot.fillStyle = '#0f0';
+  dot.fillRect(0, 0, 1, 1);
+  const moved = make(4, 1);
+  const p = moved.createPattern(dot.canvas, 'no-repeat');
+  p.setTransform(new DOMMatrix().translate(2, 0));
+  moved.fillStyle = p;
+  moved.fillRect(0, 0, 4, 1);
+  testing.expectEqual([0, 0, 255, 0], alphas(moved, 0, 0, 4, 1));
+}
+</script>
+
+<script id=drawImage>
+{
+  const src = make(2, 1);
+  src.fillStyle = 'red';
+  src.fillRect(0, 0, 1, 1);
+  src.fillStyle = 'blue';
+  src.fillRect(1, 0, 1, 1);
+  const ctx = make(8, 1);
+  ctx.drawImage(src.canvas, 0, 0, 8, 1);
+  const smooth = pixels(ctx, 0, 0, 8, 1);
+  ctx.clearRect(0, 0, 8, 1);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(src.canvas, 0, 0, 8, 1);
+  testing.expectEqual([[255, 0, 0, 255, 255, 0, 0, 255, 223, 0, 31, 255, 159, 0, 95, 255, 95, 0, 159, 255, 31, 0, 223, 255, 0, 0, 255, 255, 0, 0, 255, 255], [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]], [smooth, pixels(ctx, 0, 0, 8, 1)]);
+
+  const grid = make(4, 4);
+  for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+      grid.fillStyle = `rgb(${i * 60}, ${j * 60}, 100)`;
+      grid.fillRect(i, j, 1, 1);
+    }
+  }
+  const nine = make(4, 4);
+  nine.drawImage(grid.canvas, 1, 1, 2, 2, 0, 0, 2, 2);
+  // Unrotated images aren't antialiased: the edges round to pixels.
+  nine.drawImage(grid.canvas, 0.5, 0.5);
+  testing.expectEqual([60, 60, 100, 255, 120, 60, 100, 255, 0, 0, 0, 0, 0, 0, 0, 0, 60, 120, 100, 255, 30, 30, 100, 255, 90, 30, 100, 255, 150, 30, 100, 255, 0, 0, 0, 0, 30, 90, 100, 255, 90, 90, 100, 255, 150, 90, 100, 255, 0, 0, 0, 0, 30, 150, 100, 255, 90, 150, 100, 255, 150, 150, 100, 255], pixels(nine, 0, 0, 4, 4));
+
+  const white = make(1, 1);
+  white.fillStyle = '#fff';
+  white.fillRect(0, 0, 1, 1);
+  const faded = make(1, 1);
+  faded.globalAlpha = 0.5;
+  faded.drawImage(white.canvas, 0, 0);
+  testing.expectEqual([255, 255, 255, 128], pixels(faded, 0, 0, 1, 1));
+}
+</script>
+
+<script id=opaque_canvas>
+{
+  const ctx = make(1, 1, {alpha: false});
+  const before = pixels(ctx, 0, 0, 1, 1);
+  ctx.fillStyle = 'rgba(255, 0, 0, 0.5)';
+  ctx.fillRect(0, 0, 1, 1);
+  const drawn = pixels(ctx, 0, 0, 1, 1);
+  ctx.clearRect(0, 0, 1, 1);
+  testing.expectEqual([[0, 0, 0, 0], [128, 0, 0, 255], [0, 0, 0, 255], false], [before, drawn, pixels(ctx, 0, 0, 1, 1), ctx.getContextAttributes().alpha]);
+}
+</script>
+
+<script id=display_p3>
+{
+  const ctx = make(1, 1);
+  ctx.fillStyle = 'color(display-p3 1 0.25 0.5)';
+  ctx.fillRect(0, 0, 1, 1);
+  const p3 = ctx.getImageData(0, 0, 1, 1, {colorSpace: 'display-p3'});
+  testing.expectEqual([[255, 27, 127, 255], [234, 59, 127, 255], "display-p3", "color(display-p3 1 0.25 0.5)"], [pixels(ctx, 0, 0, 1, 1), Array.from(p3.data), p3.colorSpace, ctx.fillStyle]);
+
+  const put = make(1, 1);
+  put.putImageData(new ImageData(new Uint8ClampedArray([255, 64, 128, 255]), 1, 1, {colorSpace: 'display-p3'}), 0, 0);
+  testing.expectEqual([255, 28, 127, 255], pixels(put, 0, 0, 1, 1));
+
+  const canvas = make(1, 1, {colorSpace: 'display-p3'});
+  testing.expectEqual('display-p3', canvas.getContextAttributes().colorSpace);
+  testing.expectEqual('display-p3', canvas.getImageData(0, 0, 1, 1).colorSpace);
+}
+</script>
+
+<script id=shadows>
+{
+  // Chrome 155's software canvas (willReadFrequently), pixel for pixel.
+  const mk = (w, h) => new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
+  const px = (x, X, Y) => Array.from(x.getImageData(X, Y, 1, 1).data).join();
+  const alphaRow = (x, y, from, to) => Array.from(x.getImageData(from, y, to - from, 1).data).filter((_, i) => i % 4 == 3).join();
+  // A one pixel line's shadow, blurred (sigma = blur / 2): Skia's discrete
+  // Gaussian under 2, three boxes from 2.
+  const line = (blur) => {
+    const x = mk(160, 20);
+    x.shadowColor = '#000'; x.shadowBlur = blur; x.shadowOffsetX = 80; x.fillStyle = '#f00';
+    x.fillRect(0, -100, 1, 300);
+    return alphaRow(x, 10, 74, 87);
+  };
+  testing.expectEqual('0,0,0,0,0,0,255,0,0,0,0,0,0', line(0.5));
+  testing.expectEqual('0,0,0,0,13,54,121,54,13,0,0,0,0', line(2));
+  testing.expectEqual('2,6,12,20,31,37,39,37,31,20,12,6,2', line(5));
+  testing.expectEqual('0,3,10,19,32,41,45,41,32,19,10,3,0', line(4));
+
+  // Color: the shadow color times the source's alpha (and globalAlpha).
+  let x = mk(40, 40); x.shadowColor = 'rgba(255,0,0,0.5)'; x.shadowOffsetX = 20; x.fillStyle = '#00f'; x.fillRect(0, 0, 10, 10);
+  testing.expectEqual(['255,0,0,128', '0,0,255,255'], [px(x, 25, 5), px(x, 5, 5)]);
+  x = mk(40, 40); x.shadowColor = '#f00'; x.shadowOffsetX = 5; x.fillStyle = '#00f'; x.globalAlpha = 0.5; x.fillRect(0, 0, 10, 10);
+  testing.expectEqual(['255,0,0,128', '85,0,170,192', '0,0,255,128'], [px(x, 12, 5), px(x, 7, 5), px(x, 2, 5)]);
+  // No shadow without an offset or a blur.
+  x = mk(20, 20); x.shadowColor = '#f00'; x.fillStyle = 'rgba(0,0,255,0.5)'; x.fillRect(0, 0, 10, 10);
+  testing.expectEqual('0,0,255,128', px(x, 5, 5));
+
+  // The shadow, then the shape, each with the operation.
+  const op = (name, h) => {
+    const x = mk(40, 20); x.fillStyle = '#0f0'; x.fillRect(0, 0, 40, 20);
+    x.globalCompositeOperation = name; x.shadowColor = '#f00'; x.shadowOffsetX = 10; x.fillStyle = '#00f'; x.fillRect(0, 0, 15, h);
+    return [px(x, 2, 5), px(x, 12, 5), px(x, 22, 5), px(x, 30, 5)].join(' | ');
+  };
+  testing.expectEqual('0,0,0,255 | 0,0,0,255 | 0,0,0,255 | 0,255,0,255', op('multiply', 20));
+  testing.expectEqual('0,0,255,255 | 0,0,255,255 | 0,0,0,0 | 0,0,0,0', op('copy', 20));
+  testing.expectEqual('0,0,0,0 | 0,0,0,0 | 0,0,0,0 | 0,255,0,255', op('destination-out', 20));
+  testing.expectEqual('0,0,0,0 | 0,0,255,255 | 0,0,0,0 | 0,0,0,0', op('source-in', 10));
+
+  // Clipped; cast by images, not by putImageData.
+  x = mk(40, 20); x.beginPath(); x.rect(0, 0, 20, 20); x.clip(); x.shadowColor = '#f00'; x.shadowOffsetX = 10; x.fillStyle = '#00f'; x.fillRect(0, 0, 15, 20);
+  testing.expectEqual(['0,0,255,255', '255,0,0,255', '0,0,0,0'], [px(x, 2, 5), px(x, 17, 5), px(x, 22, 5)]);
+  const s = new OffscreenCanvas(10, 10); s.getContext('2d').fillRect(0, 0, 10, 10);
+  x = mk(40, 20); x.shadowColor = '#f00'; x.shadowOffsetX = 15; x.drawImage(s, 0, 0);
+  testing.expectEqual('255,0,0,255', px(x, 20, 5));
+  x = mk(40, 20); x.shadowColor = '#f00'; x.shadowOffsetX = 15; const id = x.createImageData(5, 5); id.data.fill(255); x.putImageData(id, 0, 0);
+  testing.expectEqual('0,0,0,0', px(x, 17, 2));
+
+  // A gradient's alpha carries into its shadow.
+  x = mk(60, 20); const g = x.createLinearGradient(0, 0, 20, 0); g.addColorStop(0, 'rgba(0,0,255,1)'); g.addColorStop(1, 'rgba(0,0,255,0)');
+  x.fillStyle = g; x.shadowColor = '#000'; x.shadowOffsetX = 30; x.fillRect(0, 0, 20, 20);
+  testing.expectEqual(alphaRow(x, 10, 0, 20), alphaRow(x, 10, 30, 50));
+}
+</script>
+
+<script id=grayscale_filter>
+{
+  // Chrome 155's software canvas: Blink's grayscale matrix, run on the
+  // draw's layer (unpremultiplied, in float), then composited.
+  const mk = (w, h) => new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true });
+  const row = (x, w) => Array.from(x.getImageData(0, 0, w, 1).data).join();
+  const src = new OffscreenCanvas(8, 2);
+  const s = src.getContext('2d', { willReadFrequently: true });
+  ['#f00', '#0f0', '#00f', '#f06d06', '#809980', '#ff6633', '#b3b31a', 'rgba(255,0,0,.5)'].forEach((c, i) => { s.fillStyle = c; s.fillRect(i, 0, 1, 2); });
+
+  let x = mk(8, 2); x.filter = 'grayscale(1)'; x.drawImage(src, 0, 0);
+  testing.expectEqual('54,54,54,255,182,182,182,255,18,18,18,255,129,129,129,255,146,146,146,255,131,131,131,255,168,168,168,255,54,54,54,128', row(x, 8));
+  // Then the source again, as a difference.
+  x.filter = 'none'; x.globalCompositeOperation = 'difference'; x.drawImage(src, 0, 0);
+  testing.expectEqual('201,54,54,255,182,73,182,255,18,18,237,255,111,20,123,255,18,7,18,255,124,29,80,255,11,11,142,255,169,36,36,192', row(x, 8));
+
+  x = mk(8, 2); x.filter = 'grayscale(0.5)'; x.drawImage(src, 0, 0);
+  testing.expectEqual('155,27,27,255,91,219,91,255,9,9,137,255,185,119,68,255,137,149,137,255,193,116,91,255,173,173,97,255,155,28,28,128', row(x, 8));
+  // A percentage, and the default amount.
+  x = mk(8, 2); x.filter = 'grayscale(50%)'; x.drawImage(src, 0, 0);
+  testing.expectEqual('155,27,27,255', row(x, 1));
+  x = mk(8, 2); x.filter = 'grayscale()'; x.fillStyle = '#f06d06'; x.fillRect(0, 0, 8, 2);
+  testing.expectEqual('129,129,129,255', row(x, 1));
+  testing.expectEqual('grayscale()', x.filter);
+
+  // Gray text is left as it is, so its difference is black.
+  const t = new OffscreenCanvas(80, 24);
+  const tx = t.getContext('2d', { willReadFrequently: true });
+  tx.fillStyle = '#fff'; tx.fillRect(0, 0, 80, 24); tx.fillStyle = '#000'; tx.font = '16px sans-serif'; tx.textBaseline = 'top'; tx.fillText('Hwmqxli', 2, 4);
+  x = mk(80, 24); x.filter = 'grayscale(1)'; x.drawImage(t, 0, 0); x.filter = 'none'; x.globalCompositeOperation = 'difference'; x.drawImage(t, 0, 0);
+  const one = mk(1, 1); one.drawImage(x.canvas, 0, 0, 80, 24, 0, 0, 1, 1);
+  testing.expectEqual('0,0,0,255', row(one, 1));
+}
+</script>

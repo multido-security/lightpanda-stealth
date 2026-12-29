@@ -512,3 +512,54 @@
     testing.expectEqual(['err!', 'err!', undefined, 'err!', 'TypeError', 'TypeError', 'err!'], results);
   });
 </script>
+
+<script id=iterator_identity>
+  // As in Chrome: @@asyncIterator is values, an indexed collection iterates
+  // with Array.prototype.values and a pair iterator with its entries.
+  testing.expectEqual(true, ReadableStream.prototype[Symbol.asyncIterator] === ReadableStream.prototype.values);
+  testing.expectEqual(true, NodeList.prototype[Symbol.iterator] === Array.prototype.values);
+  testing.expectEqual(true, NodeList.prototype.forEach === Array.prototype.forEach);
+  testing.expectEqual(true, HTMLCollection.prototype[Symbol.iterator] === Array.prototype.values);
+  testing.expectEqual(true, Headers.prototype[Symbol.iterator] === Headers.prototype.entries);
+  testing.expectEqual(true, URLSearchParams.prototype[Symbol.iterator] === URLSearchParams.prototype.entries);
+  testing.expectEqual('values', ReadableStream.prototype[Symbol.asyncIterator].name);
+  const keys = Object.getOwnPropertySymbols(NodeList.prototype).map(String);
+  testing.expectEqual(['Symbol(Symbol.toStringTag)', 'Symbol(Symbol.iterator)'], keys);
+  testing.expectEqual(['a', 'b'], [...new URLSearchParams('a=1&b=2')].map((p) => p[0]));
+</script>
+
+<script id=tee_and_values type=module>
+  const state = await testing.async();
+
+  const source = new ReadableStream({
+    start(c) { c.enqueue('a'); c.enqueue('b'); c.close(); },
+  });
+  const [b1, b2] = source.tee();
+  const locked = source.locked;
+  const read = async (s) => { const out = []; for await (const chunk of s) out.push(chunk); return out; };
+  const got1 = await read(b1);
+  const got2 = await read(b2);
+  const tee_locked = await Promise.resolve().then(() => { try { source.tee(); return 'no'; } catch (e) { return e.name; } });
+
+  // break cancels unless preventCancel
+  let cancelled = 0;
+  const make = () => new ReadableStream({
+    start(c) { c.enqueue(1); c.enqueue(2); },
+    cancel() { cancelled++; },
+  });
+  const kept = make();
+  for await (const v of kept.values({ preventCancel: true })) break;
+  const after_keep = cancelled;
+  for await (const v of make()) break;
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(true, locked);
+    testing.expectEqual(['a', 'b'], got1);
+    testing.expectEqual(['a', 'b'], got2);
+    testing.expectEqual('TypeError', tee_locked);
+    testing.expectEqual(0, after_keep);
+    testing.expectEqual(false, kept.locked);
+    testing.expectEqual(1, cancelled);
+  });
+</script>

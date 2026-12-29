@@ -37,6 +37,8 @@ const ServiceWorkerContainer = @import("ServiceWorkerContainer.zig");
 const LockManager = @import("LockManager.zig");
 const MediaDevices = @import("media/MediaDevices.zig");
 const BatteryManager = @import("BatteryManager.zig");
+const NetworkInformation = @import("NetworkInformation.zig");
+const NavigatorFeatures = @import("NavigatorFeatures.zig");
 
 const Execution = js.Execution;
 const resource_load = Frame.resource_load;
@@ -63,6 +65,90 @@ _locks: ?*LockManager = null,
 _beacon_bytes: ?*usize = null,
 _media_devices: ?*MediaDevices = null,
 _battery: ?*BatteryManager = null,
+_connection: ?*NetworkInformation = null,
+_features: Features = .{},
+
+// The device and platform objects of NavigatorFeatures, each created the
+// first time a page reads it.
+const Features = struct {
+    scheduling: ?*NavigatorFeatures.Scheduling = null,
+    userActivation: ?*NavigatorFeatures.UserActivation = null,
+    webkitTemporaryStorage: ?*NavigatorFeatures.DeprecatedStorageQuota = null,
+    webkitPersistentStorage: ?*NavigatorFeatures.DeprecatedStorageQuota = null,
+    windowControlsOverlay: ?*NavigatorFeatures.WindowControlsOverlay = null,
+    clipboard: ?*NavigatorFeatures.Clipboard = null,
+    credentials: ?*NavigatorFeatures.CredentialsContainer = null,
+    keyboard: ?*NavigatorFeatures.Keyboard = null,
+    managed: ?*NavigatorFeatures.NavigatorManagedData = null,
+    virtualKeyboard: ?*NavigatorFeatures.VirtualKeyboard = null,
+    wakeLock: ?*NavigatorFeatures.WakeLock = null,
+    gpu: ?*NavigatorFeatures.GPU = null,
+    login: ?*NavigatorFeatures.NavigatorLogin = null,
+    ink: ?*NavigatorFeatures.Ink = null,
+    mediaCapabilities: ?*NavigatorFeatures.MediaCapabilities = null,
+    devicePosture: ?*NavigatorFeatures.DevicePosture = null,
+    hid: ?*NavigatorFeatures.HID = null,
+    mediaSession: ?*NavigatorFeatures.MediaSession = null,
+    presentation: ?*NavigatorFeatures.Presentation = null,
+    serial: ?*NavigatorFeatures.Serial = null,
+    usb: ?*NavigatorFeatures.USB = null,
+    xr: ?*NavigatorFeatures.XRSystem = null,
+    storageBuckets: ?*NavigatorFeatures.StorageBucketManager = null,
+};
+
+fn feature(comptime field: []const u8) js.bridge.Accessor {
+    const Ptr = @typeInfo(@FieldType(Features, field)).optional.child;
+    const T = @typeInfo(Ptr).pointer.child;
+    const G = struct {
+        fn get(self: *Navigator, exec: *const Execution) !Ptr {
+            if (@field(self._features, field)) |existing| {
+                return existing;
+            }
+            const created: Ptr = if (comptime @hasDecl(T, "init")) try T.init(exec) else try exec._factory.create(T{});
+            @field(self._features, field) = created;
+            return created;
+        }
+    };
+    return js.Bridge(Navigator).accessor(G.get, null, .{});
+}
+
+fn getGamepads(_: *const Navigator, exec: *const Execution) !js.Array {
+    return NavigatorFeatures.getGamepads(exec);
+}
+
+// Refused without a user activation.
+fn vibrate(_: *const Navigator, _: js.Value) bool {
+    return false;
+}
+
+// Chrome's CPU performance tier, for a desktop of this many cores.
+fn getCpuPerformance(_: *const Navigator) u8 {
+    return 4;
+}
+
+fn appBadge(_: *const Navigator, _: ?f64, exec: *const Execution) !js.Promise {
+    return exec.js.local.?.resolvePromise({});
+}
+
+fn clearAppBadge(_: *const Navigator, exec: *const Execution) !js.Promise {
+    return exec.js.local.?.resolvePromise({});
+}
+
+// The legacy callback form: it waits on a permission prompt nobody answers.
+fn legacyGetUserMedia(_: *const Navigator, _: js.Value, _: ?js.Function, _: ?js.Function) void {}
+
+fn requestMIDIAccess(_: *const Navigator, _: ?js.Value, exec: *const Execution) js.Promise {
+    return exec.js.local.?.createPromiseResolver().promise();
+}
+
+fn requestMediaKeySystemAccess(_: *const Navigator, key_system: []const u8, configs: js.Value, exec: *const Execution) !js.Promise {
+    return NavigatorFeatures.requestMediaKeySystemAccess(key_system, configs, exec);
+}
+
+fn getInstalledRelatedApps(_: *const Navigator, exec: *const Execution) !js.Promise {
+    const local = exec.js.local.?;
+    return local.resolvePromise(local.newArray(0));
+}
 
 pub const init: Navigator = .{};
 
@@ -134,6 +220,15 @@ pub fn getProduct(_: *const Navigator) []const u8 {
     return "Gecko";
 }
 
+// Frozen values from the NavigatorID compatibility mode Chrome follows.
+fn getProductSub(_: *const Navigator) []const u8 {
+    return "20030107";
+}
+
+fn getVendorSub(_: *const Navigator) []const u8 {
+    return "";
+}
+
 // Chrome launched without automation flags (e.g. with
 // --disable-blink-features=AutomationControlled) reports false.
 fn getWebdriver(_: *const Navigator) bool {
@@ -145,10 +240,6 @@ fn getWebdriver(_: *const Navigator) bool {
 // Firefox defaults to false; Chrome doesn't expose the property. Returning
 // true made GPC-compliant consent managers treat every page load as "reject
 // tracking" and skip their consent UI entirely.
-pub fn getGlobalPrivacyControl(_: *const Navigator) bool {
-    return false;
-}
-
 pub fn getPlatform(_: *const Navigator, exec: *const Execution) []const u8 {
     const http_client = &exec.session.browser.http_client;
     if (http_client.getPlatformOverride()) |platform| {
@@ -287,6 +378,15 @@ fn getBattery(self: *Navigator, exec: *Execution) !js.Promise {
     return exec.js.local.?.resolvePromise(battery);
 }
 
+fn getConnection(self: *Navigator, exec: *Execution) !*NetworkInformation {
+    if (self._connection) |c| {
+        return c;
+    }
+    const c = try NetworkInformation.init(exec);
+    self._connection = c;
+    return c;
+}
+
 fn getLocks(self: *Navigator, exec: *Execution) !*LockManager {
     if (self._locks) |l| {
         return l;
@@ -377,43 +477,83 @@ pub const JsApi = struct {
 
     pub const Meta = struct {
         pub const name = "Navigator";
+        // Chrome's runtime-enabled members (cpuPerformance on) follow the
+        // constructor.
+        pub const constructor_after = "vibrate";
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const userAgent = bridge.accessor(Navigator.getUserAgent, null, .{});
-    pub const appName = bridge.accessor(Navigator.getAppName, null, .{});
+    // In Chrome's order: Object.getOwnPropertyNames(Navigator.prototype) is
+    // a fingerprint. (Chrome adds its runtime-enabled members, from
+    // mediaDevices on, after the constructor.)
+    pub const vendorSub = bridge.accessor(Navigator.getVendorSub, null, .{});
+    pub const productSub = bridge.accessor(Navigator.getProductSub, null, .{});
+    pub const vendor = bridge.accessor(Navigator.getVendor, null, .{});
+    pub const maxTouchPoints = bridge.accessor(Navigator.getMaxTouchPoints, null, .{});
+    pub const scheduling = feature("scheduling");
+    pub const userActivation = feature("userActivation");
+    pub const geolocation = bridge.accessor(Navigator.getGeolocation, null, .{});
+    pub const doNotTrack = bridge.accessor(Navigator.getDoNotTrack, null, .{});
+    pub const webkitTemporaryStorage = feature("webkitTemporaryStorage");
+    pub const webkitPersistentStorage = feature("webkitPersistentStorage");
+    pub const windowControlsOverlay = feature("windowControlsOverlay");
+    pub const hardwareConcurrency = bridge.accessor(Navigator.getHardwareConcurrency, null, .{});
+    pub const cookieEnabled = bridge.accessor(Navigator.getCookieEnabled, null, .{});
     pub const appCodeName = bridge.accessor(Navigator.getAppCodeName, null, .{});
+    pub const appName = bridge.accessor(Navigator.getAppName, null, .{});
     pub const appVersion = bridge.accessor(Navigator.getAppVersion, null, .{});
     pub const platform = bridge.accessor(Navigator.getPlatform, null, .{});
+    pub const product = bridge.accessor(Navigator.getProduct, null, .{});
+    pub const userAgent = bridge.accessor(Navigator.getUserAgent, null, .{});
     pub const language = bridge.accessor(Navigator.getLanguage, null, .{});
     pub const languages = bridge.accessor(Navigator.getLanguages, null, .{});
     pub const onLine = bridge.accessor(Navigator.getOnLine, null, .{});
-    pub const cookieEnabled = bridge.accessor(Navigator.getCookieEnabled, null, .{});
-    pub const hardwareConcurrency = bridge.accessor(Navigator.getHardwareConcurrency, null, .{});
-    pub const deviceMemory = bridge.accessor(Navigator.getDeviceMemory, null, .{});
-    pub const maxTouchPoints = bridge.accessor(Navigator.getMaxTouchPoints, null, .{});
-    pub const vendor = bridge.accessor(Navigator.getVendor, null, .{});
-    pub const product = bridge.accessor(Navigator.getProduct, null, .{});
     pub const webdriver = bridge.accessor(Navigator.getWebdriver, null, .{});
-    pub const doNotTrack = bridge.accessor(Navigator.getDoNotTrack, null, .{});
-    pub const globalPrivacyControl = bridge.accessor(Navigator.getGlobalPrivacyControl, null, .{});
-
-    pub const javaEnabled = bridge.function(Navigator.javaEnabled, .{});
-    pub const sendBeacon = bridge.function(Navigator.sendBeacon, .{});
-    pub const permissions = bridge.accessor(Navigator.getPermissions, null, .{});
-    pub const storage = bridge.accessor(Navigator.getStorage, null, .{});
-    pub const serviceWorker = bridge.accessor(Navigator.getServiceWorker, null, .{});
-    pub const locks = bridge.accessor(Navigator.getLocks, null, .{});
-    pub const userAgentData = bridge.accessor(Navigator.getUserAgentData, null, .{});
     pub const plugins = bridge.accessor(Navigator.getPlugins, null, .{});
     pub const mimeTypes = bridge.accessor(Navigator.getMimeTypes, null, .{});
     pub const pdfViewerEnabled = bridge.accessor(Navigator.getPdfViewerEnabled, null, .{});
-    pub const geolocation = bridge.accessor(Navigator.getGeolocation, null, .{});
+    pub const connection = bridge.accessor(Navigator.getConnection, null, .{});
+    pub const getGamepads = bridge.function(Navigator.getGamepads, .{});
+    pub const javaEnabled = bridge.function(Navigator.javaEnabled, .{});
+    pub const sendBeacon = bridge.function(Navigator.sendBeacon, .{});
+    pub const vibrate = bridge.function(Navigator.vibrate, .{});
+    pub const cpuPerformance = bridge.accessor(Navigator.getCpuPerformance, null, .{});
+    pub const clipboard = feature("clipboard");
+    pub const credentials = feature("credentials");
+    pub const keyboard = feature("keyboard");
+    pub const managed = feature("managed");
     pub const mediaDevices = bridge.accessor(Navigator.getMediaDevices, null, .{});
+    pub const serviceWorker = bridge.accessor(Navigator.getServiceWorker, null, .{});
+    pub const virtualKeyboard = feature("virtualKeyboard");
+    pub const wakeLock = feature("wakeLock");
+    pub const deviceMemory = bridge.accessor(Navigator.getDeviceMemory, null, .{});
+    pub const userAgentData = bridge.accessor(Navigator.getUserAgentData, null, .{});
+    pub const locks = bridge.accessor(Navigator.getLocks, null, .{});
+    pub const storage = bridge.accessor(Navigator.getStorage, null, .{});
+    pub const gpu = feature("gpu");
+    pub const login = feature("login");
+    pub const ink = feature("ink");
+    pub const mediaCapabilities = feature("mediaCapabilities");
+    pub const permissions = bridge.accessor(Navigator.getPermissions, null, .{});
+    pub const devicePosture = feature("devicePosture");
+    pub const hid = feature("hid");
+    pub const mediaSession = feature("mediaSession");
+    pub const presentation = feature("presentation");
+    pub const serial = feature("serial");
+    pub const usb = feature("usb");
+    pub const xr = feature("xr");
+    pub const storageBuckets = feature("storageBuckets");
+    pub const clearAppBadge = bridge.function(Navigator.clearAppBadge, .{});
     pub const getBattery = bridge.function(Navigator.getBattery, .{});
-    pub const modelContext = bridge.accessor(Navigator.getModelContext, null, .{});
+    pub const getUserMedia = bridge.function(Navigator.legacyGetUserMedia, .{ .length = 3 });
+    pub const requestMIDIAccess = bridge.function(Navigator.requestMIDIAccess, .{ .length = 0 });
+    pub const requestMediaKeySystemAccess = bridge.function(Navigator.requestMediaKeySystemAccess, .{});
+    pub const setAppBadge = bridge.function(Navigator.appBadge, .{ .length = 0 });
+    pub const webkitGetUserMedia = bridge.function(Navigator.legacyGetUserMedia, .{ .length = 3 });
+    pub const getInstalledRelatedApps = bridge.function(Navigator.getInstalledRelatedApps, .{});
     pub const registerProtocolHandler = bridge.function(Navigator.registerProtocolHandler, .{});
     pub const unregisterProtocolHandler = bridge.function(Navigator.unregisterProtocolHandler, .{});
+    pub const modelContext = bridge.accessor(Navigator.getModelContext, null, .{});
 };
 
 const testing = @import("../../testing.zig");

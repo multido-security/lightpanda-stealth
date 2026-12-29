@@ -61,6 +61,107 @@ pub const Matrix = struct {
     }
 };
 
+/// gfx::RectF, the float rectangle Blink computes SVG bounding boxes in:
+/// its rounding (a size under 8 float epsilons is none), union and mapping.
+pub const FloatRect = struct {
+    x: f32 = 0,
+    y: f32 = 0,
+    width: f32 = 0,
+    height: f32 = 0,
+
+    pub fn init(x: f32, y: f32, width: f32, height: f32) FloatRect {
+        return .{ .x = x, .y = y, .width = clampSize(width), .height = clampSize(height) };
+    }
+
+    /// The rect of SkRect edges, such as a path's bounds. Empty bounds have
+    /// none.
+    pub fn fromBounds(b: Bounds) ?FloatRect {
+        if (b.isEmpty()) return null;
+        const left: f32 = @floatCast(b.min_x);
+        const top: f32 = @floatCast(b.min_y);
+        const right_edge: f32 = @floatCast(b.max_x);
+        const bottom_edge: f32 = @floatCast(b.max_y);
+        return .init(left, top, right_edge - left, bottom_edge - top);
+    }
+
+    fn clampSize(v: f32) f32 {
+        return if (v > 8 * std.math.floatEps(f32)) v else 0;
+    }
+
+    pub fn right(self: FloatRect) f32 {
+        return self.x + self.width;
+    }
+
+    pub fn bottom(self: FloatRect) f32 {
+        return self.y + self.height;
+    }
+
+    pub fn isEmpty(self: FloatRect) bool {
+        return self.width == 0 or self.height == 0;
+    }
+
+    pub fn offset(self: *FloatRect, dx: f32, dy: f32) void {
+        self.x += dx;
+        self.y += dy;
+    }
+
+    pub fn scale(self: *FloatRect, factor: f32) void {
+        self.* = .init(self.x * factor, self.y * factor, self.width * factor, self.height * factor);
+    }
+
+    /// RectF::Union: an empty rect adds nothing.
+    pub fn unite(self: *FloatRect, other: FloatRect) void {
+        if (self.isEmpty()) {
+            self.* = other;
+            return;
+        }
+        if (other.isEmpty()) return;
+        self.uniteEvenIfEmpty(other);
+    }
+
+    pub fn uniteEvenIfEmpty(self: *FloatRect, other: FloatRect) void {
+        const rx = @min(self.x, other.x);
+        const ry = @min(self.y, other.y);
+        const rr = @max(self.right(), other.right());
+        const rb = @max(self.bottom(), other.bottom());
+        self.* = .init(rx, ry, rr - rx, rb - ry);
+        // Float error can leave an edge short of the rects': it grows a step.
+        const max = std.math.floatMax(f32);
+        if (self.right() < rr and self.width < max) self.width = std.math.nextAfter(f32, self.width, max);
+        if (self.bottom() < rb and self.height < max) self.height = std.math.nextAfter(f32, self.height, max);
+    }
+
+    /// AffineTransform::MapRect: the corners mapped in doubles, made floats,
+    /// and their box.
+    pub fn mapped(self: FloatRect, m: Matrix) FloatRect {
+        if (m.a == 1 and m.b == 0 and m.c == 0 and m.d == 1) {
+            var moved = self;
+            if (m.e != 0 or m.f != 0) moved.offset(@floatCast(m.e), @floatCast(m.f));
+            return moved;
+        }
+        const corners = [4][2]f32{
+            .{ self.x, self.y },
+            .{ self.right(), self.y },
+            .{ self.right(), self.bottom() },
+            .{ self.x, self.bottom() },
+        };
+        var left = std.math.inf(f32);
+        var top = std.math.inf(f32);
+        var right_edge = -std.math.inf(f32);
+        var bottom_edge = -std.math.inf(f32);
+        for (corners) |corner| {
+            const p = m.apply(.{ .x = corner[0], .y = corner[1] });
+            const px: f32 = @floatCast(p.x);
+            const py: f32 = @floatCast(p.y);
+            left = @min(left, px);
+            top = @min(top, py);
+            right_edge = @max(right_edge, px);
+            bottom_edge = @max(bottom_edge, py);
+        }
+        return .init(left, top, right_edge - left, bottom_edge - top);
+    }
+};
+
 pub const Bounds = struct {
     min_x: f64 = std.math.inf(f64),
     min_y: f64 = std.math.inf(f64),
@@ -846,4 +947,47 @@ test "large geometry stays within the subdivision budget" {
     defer points.deinit(testing.allocator);
     try flatten(path.segments.items[0], &points, testing.allocator);
     try testing.expectEqual(true, points.items.len < 2048);
+}
+
+test "PathData: FloatRect unites mapped boxes as Blink does" {
+    // Chrome 155: the boxes of a <g>'s <text>s, each with transform:
+    // scale(1.000998) (19 of them, these distinct), and the <g>'s getBBox().
+    // Float rounding in mapping and uniting decides the last digits.
+    const boxes = [_][4]f32{
+        .{ 32, 17.014955520629883, 19.980060577392578, 18.981056213378906 },
+        .{ 32, -101.86640167236328, 4687.39990234375, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4537.48583984375, 165.83450317382812 },
+        .{ 31.00099754333496, -101.86640167236328, 4665.84326171875, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4614.97216796875, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4545.90771484375, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4498.2451171875, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4531.19677734375, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4590.51220703125, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4581.72412109375, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4615.05029296875, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4426.17626953125, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4539.98486328125, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4551.0361328125, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4464.9189453125, 165.83450317382812 },
+        .{ 32, -101.86640167236328, 4548.39794921875, 165.83450317382812 },
+    };
+    const m: Matrix = .{ .a = 1.000998, .d = 1.000998 };
+    var box: ?FloatRect = null;
+    for (boxes) |b| {
+        const mapped = FloatRect.init(b[0], b[1], b[2], b[3]).mapped(m);
+        if (box) |*u| u.uniteEvenIfEmpty(mapped) else box = mapped;
+    }
+    try std.testing.expectEqual(31.031936645507812, box.?.x);
+    try std.testing.expectEqual(-101.96806335449219, box.?.y);
+    try std.testing.expectEqual(4693.078125, box.?.width);
+    try std.testing.expectEqual(166, box.?.height);
+
+    // A size under 8 float epsilons is none, and an empty rect adds nothing
+    // to a union.
+    try std.testing.expectEqual(0, FloatRect.init(0, 0, 1e-7, 5).width);
+    var u: FloatRect = .init(1, 1, 2, 2);
+    u.unite(.init(100, 100, 0, 3));
+    try std.testing.expectEqual(FloatRect.init(1, 1, 2, 2), u);
+    u.uniteEvenIfEmpty(.init(100, 100, 0, 3));
+    try std.testing.expectEqual(FloatRect.init(1, 1, 99, 102), u);
 }

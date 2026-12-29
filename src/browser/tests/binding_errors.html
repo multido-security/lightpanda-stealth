@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<head>
+  <meta name=lp-mode content=test>
+  <script src="testing.js"></script>
+</head>
+<body><div id=d></div></body>
+
+<script>
+  // [error class, name, message] of what calling f throws
+  function thrown(f) {
+    try {
+      f();
+    } catch (e) {
+      return [e.constructor.name, e.name, e.message];
+    }
+    return null;
+  }
+</script>
+
+<script id=missing_arguments>
+  {
+    const d = document.getElementById('d');
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'appendChild' on 'Node': 1 argument required, but only 0 present."], thrown(() => d.appendChild()));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'setAttribute' on 'Element': 2 arguments required, but only 1 present."], thrown(() => d.setAttribute('a')));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to construct 'Event': 1 argument required, but only 0 present."], thrown(() => new Event()));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'supports' on 'CSS': 1 argument required, but only 0 present."], thrown(() => CSS.supports()));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'pushState' on 'History': 2 arguments required, but only 0 present."], thrown(() => history.pushState()));
+    testing.expectEqual(2, history.pushState.length);
+  }
+</script>
+
+<script id=wrong_types>
+  {
+    const d = document.getElementById('d');
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'appendChild' on 'Node': parameter 1 is not of type 'Node'."], thrown(() => d.appendChild('x')));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'."], thrown(() => new MutationObserver('x')));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'."], thrown(() => requestAnimationFrame(1)));
+  }
+</script>
+
+<script id=constructors>
+  {
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to construct 'Event': Please use the 'new' operator, this DOM object constructor cannot be called as a function."], thrown(() => Event('x')));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to construct 'Node': Illegal constructor"], thrown(() => new Node()));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to construct 'HTMLElement': Illegal constructor"], thrown(() => new HTMLElement()));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to construct 'URL': Invalid URL"], thrown(() => new URL('nope')));
+    testing.expectEqual(['RangeError', 'RangeError', "Failed to construct 'TextDecoder': The encoding label provided ('nope') is invalid."], thrown(() => new TextDecoder('nope')));
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to construct 'DOMMatrix': Failed to parse 'nope'."], thrown(() => new DOMMatrix('nope')));
+  }
+</script>
+
+<script id=reasons>
+  {
+    const d = document.getElementById('d');
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to execute 'querySelector' on 'Element': '!!' is not a valid selector."], thrown(() => d.querySelector('!!')));
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to execute 'querySelectorAll' on 'Document': 'a[' is not a valid selector."], thrown(() => document.querySelectorAll('a[')));
+    testing.expectEqual(['DOMException', 'InvalidCharacterError', "Failed to execute 'createElement' on 'Document': The tag name provided ('1a') is not a valid name."], thrown(() => document.createElement('1a')));
+    testing.expectEqual(['DOMException', 'InvalidCharacterError', "Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded."], thrown(() => atob('*')));
+    testing.expectEqual(['DOMException', 'InvalidCharacterError', "Failed to execute 'btoa' on 'Window': The string to be encoded contains characters outside of the Latin1 range."], thrown(() => btoa('\u0100')));
+    testing.expectEqual('YWJj', btoa('abc'));
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to execute 'add' on 'DOMTokenList': The token provided must not be empty."], thrown(() => d.classList.add('')));
+    testing.expectEqual(['DOMException', 'InvalidCharacterError', "Failed to execute 'add' on 'DOMTokenList': The token provided ('a b') contains HTML space characters, which are not valid in tokens."], thrown(() => d.classList.add('a b')));
+    testing.expectEqual(['DOMException', 'HierarchyRequestError', "Failed to execute 'appendChild' on 'Node': The new child element contains the parent."], thrown(() => d.appendChild(d)));
+    testing.expectEqual(['DOMException', 'NotFoundError', "Failed to execute 'removeChild' on 'Node': The node to be removed is not a child of this node."], thrown(() => d.removeChild(document.createElement('p'))));
+    testing.expectEqual(['DOMException', 'NotSupportedError', "Failed to execute 'createEvent' on 'Document': The provided event type ('Nope') is invalid."], thrown(() => document.createEvent('Nope')));
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to execute 'insertAdjacentHTML' on 'Element': The value provided ('nope') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'."], thrown(() => d.insertAdjacentHTML('nope', 'x')));
+    testing.expectEqual(['DOMException', 'InvalidStateError', "Failed to execute 'send' on 'XMLHttpRequest': The object's state must be OPENED."], thrown(() => new XMLHttpRequest().send()));
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to execute 'measure' on 'Performance': The mark 'nope' does not exist."], thrown(() => performance.measure('x', 'nope')));
+    testing.expectEqual(['DOMException', 'IndexSizeError', "Failed to execute 'setStart' on 'Range': There is no child at offset 99."], thrown(() => document.createRange().setStart(d, 99)));
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to execute 'define' on 'CustomElementRegistry': \"x\" is not a valid custom element name"], thrown(() => customElements.define('x', class {})));
+    testing.expectEqual(['DOMException', 'TypeMismatchError', "Failed to execute 'getRandomValues' on 'Crypto': The provided ArrayBufferView is of type 'Float32', which is not an integer array type."], thrown(() => crypto.getRandomValues(new Float32Array(1))));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."], thrown(() => new MutationObserver(() => {}).observe(d)));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'parseFromString' on 'DOMParser': The provided value 'nope' is not a valid enum value of type SupportedType."], thrown(() => new DOMParser().parseFromString('x', 'nope')));
+
+    const input = document.createElement('input');
+    input.type = 'file';
+    testing.expectEqual(['DOMException', 'InvalidStateError', "Failed to set the 'value' property on 'HTMLInputElement': This input element accepts a filename, which may only be programmatically set to the empty string."], thrown(() => { input.value = 'x'; }));
+  }
+</script>
+
+<script id=conversions>
+  {
+    // Web IDL's ToNumber of a Symbol or BigInt, and ToString of a Symbol,
+    // throw with the operation's prefix. A user's own error goes through as is.
+    const d = document.getElementById('d');
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'clearTimeout' on 'Window': Cannot convert a Symbol value to a number"], thrown(() => clearTimeout(Symbol())));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'clearTimeout' on 'Window': Cannot convert a BigInt value to a number"], thrown(() => clearTimeout(1n)));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'item' on 'NodeList': Cannot convert a BigInt value to a number"], thrown(() => d.childNodes.item(1n)));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to set the 'scrollTop' property on 'Element': Cannot convert a BigInt value to a number"], thrown(() => { d.scrollTop = 1n; }));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'createTreeWalker' on 'Document': Cannot convert a BigInt value to a number"], thrown(() => document.createTreeWalker(document, 1n)));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'setAttribute' on 'Element': Cannot convert a Symbol value to a string"], thrown(() => d.setAttribute('x', Symbol())));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to execute 'atob' on 'Window': Cannot convert a Symbol value to a string"], thrown(() => atob(Symbol())));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to set the 'title' property on 'Document': Cannot convert a Symbol value to a string"], thrown(() => { document.title = Symbol(); }));
+    testing.expectEqual(['TypeError', 'TypeError', "Failed to construct 'URL': Cannot convert a Symbol value to a string"], thrown(() => new URL(Symbol())));
+    testing.expectEqual(['Error', 'Error', 'boom'], thrown(() => clearTimeout({ valueOf() { throw new Error('boom'); } })));
+    testing.expectEqual(null, thrown(() => d.setAttribute('x', 1n)));
+    testing.expectEqual('1', d.getAttribute('x'));
+  }
+</script>
+
+<script id=interface_objects>
+  {
+    // Called without `new`, an interface with no constructor is only illegal
+    testing.expectEqual(['TypeError', 'TypeError', 'Illegal constructor'], thrown(() => Node()));
+    testing.expectEqual(['TypeError', 'TypeError', 'Illegal constructor'], thrown(() => CSSStyleDeclaration.call(document.body)));
+
+    // NodeFilter is a callback interface: a function with constants, not a
+    // constructor
+    testing.expectEqual('function', typeof NodeFilter);
+    testing.expectEqual(undefined, NodeFilter.prototype);
+    testing.expectEqual(false, Object.getOwnPropertyNames(NodeFilter).includes('prototype'));
+    testing.expectEqual(1, NodeFilter.FILTER_ACCEPT);
+    testing.expectEqual(4294967295, NodeFilter.SHOW_ALL);
+    testing.expectEqual(['TypeError', 'TypeError', 'Illegal constructor'], thrown(() => NodeFilter()));
+    testing.expectEqual(['TypeError', 'TypeError', 'NodeFilter is not a constructor'], thrown(() => new NodeFilter()));
+    testing.expectEqual(['TypeError', 'TypeError', "Function has non-object prototype 'undefined' in instanceof check"], thrown(() => ({}) instanceof NodeFilter));
+  }
+</script>
+
+<script id=timer_ids>
+  {
+    // clearTimeout(optional long id = 0)
+    testing.expectEqual(0, clearTimeout.length);
+    testing.expectEqual(0, clearInterval.length);
+    testing.expectEqual(undefined, clearTimeout());
+  }
+</script>
+
+<script id=timer_wrap type=module>
+  {
+    // a long wraps modulo 2^32, and drops its fraction
+    const fired = [];
+    const t1 = setTimeout(() => fired.push('wrap'), 0);
+    clearTimeout(t1 + 4294967296);
+    const t2 = setTimeout(() => fired.push('str'), 0);
+    clearTimeout(String(t2));
+    const t3 = setTimeout(() => fired.push('float'), 0);
+    clearTimeout(t3 + 0.7);
+    const t4 = setInterval(() => { fired.push('interval'); clearInterval(t4); }, 0);
+    clearTimeout(t4);
+    const t5 = setTimeout(() => fired.push('neg'), 0);
+    clearTimeout(-t5);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    testing.expectEqual('neg', fired.join(','));
+  }
+</script>
+
+<script id=no_stale_reason>
+  {
+    // A reason belongs to the error it came with.
+    testing.expectEqual(['DOMException', 'SyntaxError', "Failed to execute 'querySelector' on 'Element': '!!' is not a valid selector."], thrown(() => document.getElementById('d').querySelector('!!')));
+    testing.expectEqual(null, thrown(() => document.getElementById('d').querySelector('p')));
+  }
+</script>
+
+<script id=scroll_promises type=module>
+  {
+    // Chrome's scroll methods return a promise.
+    testing.expectEqual('0,0,0', [scrollTo.length, scrollBy.length, scroll.length].join(','));
+    testing.expectTrue(scrollTo() instanceof Promise);
+    testing.expectTrue(scrollBy(0, 0) instanceof Promise);
+    const d = document.getElementById('d');
+    testing.expectTrue(d.scrollTo(0, 0) instanceof Promise);
+    testing.expectTrue(d.scrollBy(0, 0) instanceof Promise);
+    testing.expectTrue(d.scrollIntoView() instanceof Promise);
+    testing.expectEqual(undefined, await scrollTo(0, 0));
+  }
+</script>
+
+<script id=unscopables>
+{
+  // Blink's [Unscopable] members, sorted, on a null-prototype object.
+  const u = (C) => C.prototype[Symbol.unscopables];
+  testing.expectEqual('after,append,before,prepend,remove,replaceChildren,replaceWith,slot', Object.keys(u(Element)).join());
+  testing.expectEqual('append,fullscreen,prepend,replaceChildren', Object.keys(u(Document)).join());
+  testing.expectEqual('append,prepend,replaceChildren', Object.keys(u(DocumentFragment)).join());
+  testing.expectEqual('after,before,remove,replaceWith', Object.keys(u(CharacterData)).join());
+  testing.expectEqual('after,before,remove,replaceWith', Object.keys(u(DocumentType)).join());
+  testing.expectEqual(null, Object.getPrototypeOf(u(Element)));
+  const d = Object.getOwnPropertyDescriptor(Element.prototype, Symbol.unscopables);
+  testing.expectEqual('false,false,true', [d.writable, d.enumerable, d.configurable].join());
+  let seen;
+  const el = document.createElement('div');
+  el.append = 'own';
+  with (el) { seen = typeof append; }
+  testing.expectEqual('undefined', seen);
+}
+</script>

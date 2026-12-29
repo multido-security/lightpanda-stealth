@@ -91,6 +91,7 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(MediaQueryListEvent.init, .{});
-    pub const matches = bridge.accessor(MediaQueryListEvent.getMatches, null, .{});
+
     pub const media = bridge.accessor(MediaQueryListEvent.getMedia, null, .{});
+    pub const matches = bridge.accessor(MediaQueryListEvent.getMatches, null, .{});
 };

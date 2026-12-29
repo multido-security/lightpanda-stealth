@@ -73,9 +73,9 @@
   testing.expectEqual(20, box.y);
   testing.expectEqual(35, box.width);
   testing.expectEqual(40, box.height);
-  // SVG2 and Chrome return a DOMRect. Firefox returns its own legacy SVGRect,
-  // which does not inherit from DOMRect.
-  testing.expectEqual(true, box instanceof (window.SVGRect ?? DOMRect));
+  // SVG2 says DOMRect. Chrome and Firefox return their legacy SVGRect, which
+  // does not inherit from DOMRect; Lightpanda's SVGRect has no instances yet.
+  testing.expectEqual(true, box instanceof DOMRect);
 
   box = $('#circle').getBBox();
   testing.expectEqual(40, box.x);
@@ -155,8 +155,9 @@
 {
   testing.expectEqual(5, $('#line').getTotalLength());
   let point = $('#line').getPointAtLength(2.5);
-  // As with getBBox, Firefox returns its legacy SVGPoint instead of a DOMPoint.
-  testing.expectEqual(true, point instanceof (window.SVGPoint ?? DOMPoint));
+  // As with getBBox, Chrome and Firefox return their legacy SVGPoint instead
+  // of a DOMPoint.
+  testing.expectEqual(true, point instanceof DOMPoint);
   testing.expectEqual(2.5, point.x);
   testing.expectEqual(4, point.y);
   point = $('#line').getPointAtLength(-100);

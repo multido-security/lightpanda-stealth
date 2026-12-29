@@ -3128,7 +3128,7 @@
   };
   // None of SubtleCrypto's BufferSource arguments or members is
   // [AllowShared]: a SharedArrayBuffer, or a view onto one, is a TypeError.
-  const sab = new SharedArrayBuffer(16);
+  const sab = new testing.SharedArrayBuffer(16);
   const view = new Uint8Array(sab);
   const data = new Uint8Array(16);
   const gcm = await subtle.generateKey({ name: "AES-GCM", length: 128 }, false, ["encrypt", "decrypt"]);
@@ -3168,7 +3168,7 @@
   results["publicExponent Uint16Array"] = await rsa(new Uint16Array([1, 1]));
   results["publicExponent DataView"] = await rsa(new DataView(new Uint8Array([1, 0, 1]).buffer));
   results["publicExponent ArrayBuffer"] = await rsa(new Uint8Array([1, 0, 1]).buffer);
-  const sharedExponent = await rsa(new Uint8Array(new SharedArrayBuffer(3)));
+  const sharedExponent = await rsa(new Uint8Array(new testing.SharedArrayBuffer(3)));
   // A shared keyData is a TypeError of its conversion, before the algorithm.
   results["import view, unknown algorithm"] = await outcome(() => subtle.importKey("raw", view, "NOPE", false, ["encrypt"]));
   // A SharedArrayBuffer is a BufferSource that fails its conversion, not a
@@ -3418,5 +3418,78 @@
     testing.diverges("Chrome checks extractable before the export operation", () => {
       testing.expectEqual("NotSupportedError", hkdfExport);
     });
+  });
+</script>
+
+<script id=supports>
+{
+  // Chrome 155's answers.
+  const S = SubtleCrypto.supports;
+  testing.expectEqual(2, S.length);
+  testing.expectEqual(true, S('digest', 'sha-256'));
+  testing.expectEqual(false, S('digest', 'SHA3-256'));
+  testing.expectEqual(false, S('digest', 5));
+  testing.expectEqual(false, S('digest', {}));
+  testing.expectEqual(false, S('bogus', 'SHA-256'));
+  testing.expectEqual(false, S('encrypt', 'AES-GCM'));
+  testing.expectEqual(true, S('encrypt', { name: 'AES-GCM', iv: new Uint8Array(12) }));
+  testing.expectEqual(false, S('encrypt', { name: 'AES-CBC', iv: new Uint8Array(12) }));
+  testing.expectEqual(true, S('sign', 'Ed25519'));
+  testing.expectEqual(false, S('sign', 'ECDSA'));
+  testing.expectEqual(true, S('sign', { name: 'ECDSA', hash: 'SHA-256' }));
+  testing.expectEqual(true, S('encapsulateKey', 'ML-KEM-768'));
+  testing.expectEqual(false, S('encapsulateKey', 'ML-KEM-512'));
+  testing.expectEqual(false, S('generateKey', { name: 'AES-GCM', length: 100 }));
+  testing.expectEqual(true, S('generateKey', { name: 'AES-GCM', length: 256 }));
+  testing.expectEqual(false, S('generateKey', { name: 'ECDSA', namedCurve: 'P-999' }));
+  const hkdf = { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(1), info: new Uint8Array(1) };
+  testing.expectEqual([true, false, false], [S('deriveBits', hkdf, 256), S('deriveBits', hkdf, 255), S('deriveBits', hkdf)]);
+  testing.expectEqual([true, false], [S('deriveKey', hkdf, { name: 'AES-GCM', length: 256 }), S('deriveKey', hkdf, 'AES-GCM')]);
+  testing.expectEqual(false, S('exportKey', 'AES-GCM'));
+  testing.expectEqual(true, S('getPublicKey', 'ECDSA'));
+  testing.expectError("TypeError: Failed to execute 'supports' on 'SubtleCrypto': 2 arguments required, but only 1 present.", () => S('digest'));
+}
+</script>
+
+<script id=get_public_key_and_kem type=module>
+  const state = await testing.async();
+  const s = crypto.subtle;
+  const settle = (p) => p.then((v) => v, (e) => e.name + ': ' + e.message);
+  const ec = await s.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const ed = await s.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+  const aes = await s.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+  const ec_pub = await s.getPublicKey(ec.privateKey, ['verify']);
+  const ed_pub = await s.getPublicKey(ed.privateKey, []);
+  const data = new Uint8Array([1, 2, 3]);
+  const sig = await s.sign({ name: 'ECDSA', hash: 'SHA-256' }, ec.privateKey, data);
+  const verified = await s.verify({ name: 'ECDSA', hash: 'SHA-256' }, ec_pub, sig, data);
+  const same_spki = new Uint8Array(await s.exportKey('spki', ec_pub)).join() === new Uint8Array(await s.exportKey('spki', ec.publicKey)).join();
+  const errors = [
+    await settle(s.getPublicKey(ec.publicKey, ['verify'])),
+    await settle(s.getPublicKey(aes, [])),
+    await settle(s.getPublicKey(ec.privateKey, ['sign'])),
+    await settle(s.getPublicKey(ec.privateKey, ['nope'])),
+    await settle(s.encapsulateBits('ML-KEM-768', ec.publicKey)),
+    await settle(s.encapsulateBits('nope', ec.publicKey)),
+    await settle(s.decapsulateKey('ML-KEM-768', ec.privateKey, new Uint8Array(1088), 'AES-GCM', true, ['encrypt'])),
+    await settle(s.encapsulateBits('ML-KEM-768', {})),
+  ];
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(['public', true, 'verify', 'ECDSA', 'P-256'], [ec_pub.type, ec_pub.extractable, ec_pub.usages.join(), ec_pub.algorithm.name, ec_pub.algorithm.namedCurve]);
+    testing.expectEqual(['public', 'Ed25519', 0], [ed_pub.type, ed_pub.algorithm.name, ed_pub.usages.length]);
+    testing.expectEqual(true, verified);
+    testing.expectEqual(true, same_spki);
+    testing.expectEqual([
+      "InvalidAccessError: Failed to execute 'getPublicKey' on 'SubtleCrypto': getPublicKey can only be called with a private key",
+      "NotSupportedError: Failed to execute 'getPublicKey' on 'SubtleCrypto': getPublicKey can only be called with keys from an asymmetric algorithm",
+      'SyntaxError: Cannot create a key using the specified key usages.',
+      "TypeError: Failed to execute 'getPublicKey' on 'SubtleCrypto': Invalid keyUsages argument",
+      'InvalidAccessError: key.algorithm does not match that of operation',
+      "NotSupportedError: Failed to execute 'encapsulateBits' on 'SubtleCrypto': Algorithm: Unrecognized name",
+      'InvalidAccessError: key.algorithm does not match that of operation',
+      "TypeError: Failed to execute 'encapsulateBits' on 'SubtleCrypto': parameter 2 is not of type 'CryptoKey'.",
+    ], errors);
+    testing.expectEqual([3, 6, 2, 5, 2], [s.decapsulateBits.length, s.decapsulateKey.length, s.encapsulateBits.length, s.encapsulateKey.length, s.getPublicKey.length]);
   });
 </script>

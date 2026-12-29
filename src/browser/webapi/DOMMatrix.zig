@@ -149,10 +149,13 @@ fn rotateSelf(self: *DOMMatrix, rx_: ?f64, ry_: ?f64, rz_: ?f64) !*DOMMatrix {
     if (ry_ == null and rz_ == null) {
         state.matrix = RO.multiplyMatrix(state.matrix, RO.rotateZMatrix(RO.toRadians(rx_ orelse 0, .deg)));
     } else {
-        state.matrix = RO.multiplyMatrix(state.matrix, RO.rotateXMatrix(RO.toRadians(rx_ orelse 0, .deg)));
-        state.matrix = RO.multiplyMatrix(state.matrix, RO.rotateYMatrix(RO.toRadians(ry_ orelse 0, .deg)));
+        // z, then y, then x, each post-multiplied (see DOMMatrixReadOnly.rotate).
+        const rx = rx_ orelse 0;
+        const ry = ry_ orelse 0;
         state.matrix = RO.multiplyMatrix(state.matrix, RO.rotateZMatrix(RO.toRadians(rz_ orelse 0, .deg)));
-        state.is_2d = false;
+        state.matrix = RO.multiplyMatrix(state.matrix, RO.rotateYMatrix(RO.toRadians(ry, .deg)));
+        state.matrix = RO.multiplyMatrix(state.matrix, RO.rotateXMatrix(RO.toRadians(rx, .deg)));
+        if (rx != 0 or ry != 0) state.is_2d = false;
     }
     return self.applyState(state);
 }
@@ -247,7 +250,9 @@ pub const JsApi = struct {
 
     pub const Meta = struct {
         pub const name = "DOMMatrix";
+        pub const global_alias = "WebKitCSSMatrix";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "translateSelf";
     };
 
     pub const constructor = bridge.constructor(DOMMatrix.init, .{});
@@ -259,12 +264,12 @@ pub const JsApi = struct {
     // Make the components writable (the read-only getters are reused from the
     // base; the setters are ours).
     pub const a = bridge.accessor(DOMMatrix.getA, DOMMatrix.setA, .{});
+
     pub const b = bridge.accessor(DOMMatrix.getB, DOMMatrix.setB, .{});
     pub const c = bridge.accessor(DOMMatrix.getC, DOMMatrix.setC, .{});
     pub const d = bridge.accessor(DOMMatrix.getD, DOMMatrix.setD, .{});
     pub const e = bridge.accessor(DOMMatrix.getE, DOMMatrix.setE, .{});
     pub const f = bridge.accessor(DOMMatrix.getF, DOMMatrix.setF, .{});
-
     pub const m11 = bridge.accessor(getM(0), setM(0), .{});
     pub const m12 = bridge.accessor(getM(1), setM(1), .{});
     pub const m13 = bridge.accessor(getM(2), setM(2), .{});
@@ -281,18 +286,18 @@ pub const JsApi = struct {
     pub const m42 = bridge.accessor(getM(13), setM(13), .{});
     pub const m43 = bridge.accessor(getM(14), setM(14), .{});
     pub const m44 = bridge.accessor(getM(15), setM(15), .{});
-
-    pub const translateSelf = bridge.function(DOMMatrix.translateSelf, .{});
-    pub const scaleSelf = bridge.function(DOMMatrix.scaleSelf, .{});
-    pub const scale3dSelf = bridge.function(DOMMatrix.scale3dSelf, .{});
-    pub const rotateSelf = bridge.function(DOMMatrix.rotateSelf, .{});
-    pub const rotateFromVectorSelf = bridge.function(DOMMatrix.rotateFromVectorSelf, .{});
-    pub const rotateAxisAngleSelf = bridge.function(DOMMatrix.rotateAxisAngleSelf, .{});
-    pub const skewXSelf = bridge.function(DOMMatrix.skewXSelf, .{});
-    pub const skewYSelf = bridge.function(DOMMatrix.skewYSelf, .{});
+    pub const invertSelf = bridge.function(DOMMatrix.invertSelf, .{});
     pub const multiplySelf = bridge.function(DOMMatrix.multiplySelf, .{});
     pub const preMultiplySelf = bridge.function(DOMMatrix.preMultiplySelf, .{});
-    pub const invertSelf = bridge.function(DOMMatrix.invertSelf, .{});
+    pub const rotateAxisAngleSelf = bridge.function(DOMMatrix.rotateAxisAngleSelf, .{});
+    pub const rotateFromVectorSelf = bridge.function(DOMMatrix.rotateFromVectorSelf, .{});
+    pub const rotateSelf = bridge.function(DOMMatrix.rotateSelf, .{});
+    pub const scale3dSelf = bridge.function(DOMMatrix.scale3dSelf, .{});
+    pub const scaleSelf = bridge.function(DOMMatrix.scaleSelf, .{});
+    pub const skewXSelf = bridge.function(DOMMatrix.skewXSelf, .{});
+    pub const skewYSelf = bridge.function(DOMMatrix.skewYSelf, .{});
+    pub const translateSelf = bridge.function(DOMMatrix.translateSelf, .{});
+
     // setMatrixValue parses a CSS transform string; Window-only.
     pub const setMatrixValue = bridge.function(DOMMatrix.setMatrixValue, .{ .exposed = .window });
 

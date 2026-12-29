@@ -312,7 +312,7 @@ const Parsed = union(enum) {
     value: Value,
 };
 
-const Value = union(enum) {
+pub const Value = union(enum) {
     /// A named color or `transparent`.
     named: struct { name: []const u8, rgb: Rgb },
 
@@ -345,7 +345,7 @@ const Value = union(enum) {
     pub fn writeComputed(self: Value, writer: *Io.Writer) Io.Writer.Error!void {
         switch (self) {
             .named => |n| try n.rgb.writeLegacy(writer),
-            .keyword => |k| try writer.writeAll(k),
+            .keyword => |k| if (systemColor(k)) |rgb| try rgb.writeLegacy(writer) else try writer.writeAll(k),
             .rgb => |rgb| try rgb.writeLegacy(writer),
             .missing => |m| switch (m.function) {
                 // Missing components survive computation, which legacy
@@ -366,7 +366,7 @@ const Value = union(enum) {
 };
 
 /// Channels 0-255 and alpha 0-1, both clamped.
-const Rgb = struct {
+pub const Rgb = struct {
     r: f64,
     g: f64,
     b: f64,
@@ -611,9 +611,80 @@ const keywords = [_][]const u8{
     "windowtext",
 };
 
+// System colors as Chrome 155 on Linux computes them, in its light color
+// scheme.
+const system_colors: std.StaticStringMap(Rgb) = .initComptime(.{
+    .{ "accentcolor", Rgb{ .r = 0, .g = 117, .b = 255 } },
+    .{ "accentcolortext", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "activetext", Rgb{ .r = 255, .g = 0, .b = 0 } },
+    .{ "buttonborder", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "buttonface", Rgb{ .r = 239, .g = 239, .b = 239 } },
+    .{ "buttontext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "canvas", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "canvastext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "field", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "fieldtext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "graytext", Rgb{ .r = 128, .g = 128, .b = 128 } },
+    .{ "highlight", Rgb{ .r = 0, .g = 65, .b = 198, .alpha = 0.8 } },
+    .{ "highlighttext", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "linktext", Rgb{ .r = 0, .g = 0, .b = 238 } },
+    .{ "mark", Rgb{ .r = 255, .g = 255, .b = 0 } },
+    .{ "marktext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "selecteditem", Rgb{ .r = 195, .g = 75, .b = 33 } },
+    .{ "selecteditemtext", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "visitedtext", Rgb{ .r = 85, .g = 26, .b = 139 } },
+    .{ "activeborder", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "activecaption", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "appworkspace", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "background", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "buttonhighlight", Rgb{ .r = 239, .g = 239, .b = 239 } },
+    .{ "buttonshadow", Rgb{ .r = 239, .g = 239, .b = 239 } },
+    .{ "captiontext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "inactiveborder", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "inactivecaption", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "inactivecaptiontext", Rgb{ .r = 128, .g = 128, .b = 128 } },
+    .{ "infobackground", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "infotext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "menu", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "menutext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "scrollbar", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "threeddarkshadow", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "threedface", Rgb{ .r = 239, .g = 239, .b = 239 } },
+    .{ "threedhighlight", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "threedlightshadow", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "threedshadow", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "window", Rgb{ .r = 255, .g = 255, .b = 255 } },
+    .{ "windowframe", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "windowtext", Rgb{ .r = 0, .g = 0, .b = 0 } },
+    .{ "-webkit-link", Rgb{ .r = 0, .g = 0, .b = 238 } },
+    .{ "-webkit-activelink", Rgb{ .r = 255, .g = 0, .b = 0 } },
+});
+
+/// A system color keyword (lowercase) as CSS computes it.
+pub fn systemColor(keyword: []const u8) ?Rgb {
+    return system_colors.get(keyword);
+}
+
+// Vendor keywords Chrome takes as colors, written lowercase.
+const vendor_keywords = [_][]const u8{ "-webkit-link", "-webkit-activelink" };
+
 fn parseKeyword(raw: []const u8) Parsed {
-    // Vendor keywords (-webkit-link, ...)
-    if (std.mem.startsWith(u8, raw, "-")) return .unsupported;
+    if (std.mem.startsWith(u8, raw, "-")) {
+        var vendor_buf: [32]u8 = undefined;
+        const vendor = lowerName(raw, &vendor_buf) orelse return .invalid;
+        for (vendor_keywords) |keyword| {
+            if (std.mem.eql(u8, vendor, keyword)) return .{ .value = .{ .keyword = keyword } };
+        }
+        // Chrome has no -moz- or -ms- colors, and an author stylesheet can't
+        // use an -internal- one or -webkit-focus-ring-color. Other -webkit-
+        // ones are kept as written.
+        if (std.mem.startsWith(u8, vendor, "-moz-") or std.mem.startsWith(u8, vendor, "-ms-") or
+            std.mem.startsWith(u8, vendor, "-internal-") or std.mem.eql(u8, vendor, "-webkit-focus-ring-color"))
+        {
+            return .invalid;
+        }
+        return .unsupported;
+    }
 
     var buf: [32]u8 = undefined;
     const name = lowerName(raw, &buf) orelse return .invalid;
@@ -1080,7 +1151,8 @@ test "color: parse and serialize" {
     try expectSerialized(" TransParent\n", "transparent", "rgba(0, 0, 0, 0)");
     try expectSerialized("/**/CyAn", "cyan", "rgb(0, 255, 255)");
     try expectSerialized("currentColor", "currentcolor", "currentcolor");
-    try expectSerialized("ButtonFace", "buttonface", "buttonface");
+    try expectSerialized("ButtonFace", "buttonface", "rgb(239, 239, 239)");
+    try expectSerialized("-webkit-link", "-webkit-link", "rgb(0, 0, 238)");
     try expectSerialized("#234", null, "rgb(34, 51, 68)");
     try expectSerialized("#FEDCBA", null, "rgb(254, 220, 186)");
     try expectSerialized("#ffffff80", null, "rgba(255, 255, 255, 0.5)");
@@ -1131,7 +1203,7 @@ test "color: invalid and unsupported" {
     const unsupported = [_][]const u8{
         "var(--x)",            "rgb(var(--x), 0, 0)",                               "red var(--x)",
         "lab(50% 20 -30)",     "color-mix(in srgb, red, blue)",                     "light-dark(black, white)",
-        "rgb(from red r g b)", "rgb(calc(50% + (sign(1em - 10px) * 10%)), 0%, 0%)", "-webkit-link",
+        "rgb(from red r g b)", "rgb(calc(50% + (sign(1em - 10px) * 10%)), 0%, 0%)", "-webkit-focus-ring-x",
     };
     for (unsupported) |input| {
         std.testing.expectEqual(Parsed.unsupported, parse(input)) catch |err| {

@@ -237,7 +237,7 @@ pub fn open(self: *XMLHttpRequest, method_: []const u8, url: [:0]const u8, async
 
 fn setRequestHeader(self: *XMLHttpRequest, name: []const u8, value: []const u8, exec: *const Execution) !void {
     if (self._ready_state != .opened) {
-        return error.InvalidStateError;
+        return exec.js.fail(error.InvalidStateError, "The object's state must be OPENED.", .{});
     }
 
     if (isByteString(name) == false or isByteString(value) == false) {
@@ -284,7 +284,7 @@ pub fn send(self: *XMLHttpRequest, body_: ?BodyInit, exec_: *const Execution) !v
         log.debug(.http, "XMLHttpRequest.send", .{ .url = self._url });
     }
     if (self._ready_state != .opened or self._send_flag) {
-        return error.InvalidStateError;
+        return exec_.js.fail(error.InvalidStateError, "The object's state must be OPENED.", .{});
     }
 
     if (!self._async and exec_.js.global == .frame and
@@ -862,40 +862,71 @@ fn parseMethod(method: []const u8) !http.Method {
     return error.InvalidMethod;
 }
 
+// https://wicg.github.io/trust-token-api/#dictdef-privatetoken
+const PrivateToken = struct {
+    issuers: ?[]const []const u8 = null,
+    operation: Operation,
+    refreshPolicy: ?RefreshPolicy = null,
+    version: u16 = 1,
+
+    const Operation = enum {
+        @"token-request",
+        @"send-redemption-record",
+        @"token-redemption",
+        pub const js_enum_from_string = true;
+    };
+    const RefreshPolicy = enum {
+        none,
+        refresh,
+        pub const js_enum_from_string = true;
+    };
+};
+
+// Private State Tokens need an issuer to talk to; like Chrome, the request
+// must be opened (and not yet sent) first.
+fn setPrivateToken(self: *XMLHttpRequest, token: PrivateToken, exec: *const Execution) !void {
+    _ = token;
+    if (self._ready_state != .opened or self._send_flag) {
+        return exec.js.fail(error.InvalidStateError, "The object's state must be OPENED.", .{});
+    }
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(XMLHttpRequest);
 
     pub const Meta = struct {
         pub const name = "XMLHttpRequest";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "setRequestHeader";
     };
 
     pub const constructor = bridge.constructor(XMLHttpRequest.init, .{});
+
+    pub const onreadystatechange = EventTarget.handlerAccessor(XMLHttpRequest, "readystatechange");
+    pub const readyState = bridge.accessor(XMLHttpRequest.getReadyState, null, .{});
+    pub const timeout = bridge.accessor(XMLHttpRequest.getTimeout, XMLHttpRequest.setTimeout, .{});
+    pub const withCredentials = bridge.accessor(XMLHttpRequest.getWithCredentials, XMLHttpRequest.setWithCredentials, .{});
+    pub const upload = bridge.accessor(XMLHttpRequest.getUpload, null, .{});
+    pub const responseURL = bridge.accessor(XMLHttpRequest.getResponseURL, null, .{});
+    pub const status = bridge.accessor(XMLHttpRequest.getStatus, null, .{});
+    pub const statusText = bridge.accessor(XMLHttpRequest.getStatusText, null, .{});
+    pub const responseType = bridge.accessor(XMLHttpRequest.getResponseType, XMLHttpRequest.setResponseType, .{});
+    pub const response = bridge.accessor(XMLHttpRequest.getResponse, null, .{});
+    pub const responseText = bridge.accessor(XMLHttpRequest.getResponseText, null, .{});
     pub const UNSENT = bridge.property(@backingInt(XMLHttpRequest.ReadyState.unsent), .{ .template = true });
     pub const OPENED = bridge.property(@backingInt(XMLHttpRequest.ReadyState.opened), .{ .template = true });
     pub const HEADERS_RECEIVED = bridge.property(@backingInt(XMLHttpRequest.ReadyState.headers_received), .{ .template = true });
     pub const LOADING = bridge.property(@backingInt(XMLHttpRequest.ReadyState.loading), .{ .template = true });
     pub const DONE = bridge.property(@backingInt(XMLHttpRequest.ReadyState.done), .{ .template = true });
-
-    pub const onreadystatechange = EventTarget.handlerAccessor(XMLHttpRequest, "readystatechange");
-    pub const upload = bridge.accessor(XMLHttpRequest.getUpload, null, .{});
-    pub const timeout = bridge.accessor(XMLHttpRequest.getTimeout, XMLHttpRequest.setTimeout, .{});
-    pub const withCredentials = bridge.accessor(XMLHttpRequest.getWithCredentials, XMLHttpRequest.setWithCredentials, .{});
-    pub const open = bridge.function(XMLHttpRequest.open, .{});
-    pub const send = bridge.function(XMLHttpRequest.send, .{});
-    pub const responseType = bridge.accessor(XMLHttpRequest.getResponseType, XMLHttpRequest.setResponseType, .{});
-    pub const status = bridge.accessor(XMLHttpRequest.getStatus, null, .{});
-    pub const statusText = bridge.accessor(XMLHttpRequest.getStatusText, null, .{});
-    pub const readyState = bridge.accessor(XMLHttpRequest.getReadyState, null, .{});
-    pub const response = bridge.accessor(XMLHttpRequest.getResponse, null, .{});
-    pub const responseText = bridge.accessor(XMLHttpRequest.getResponseText, null, .{});
-    pub const responseXML = bridge.accessor(XMLHttpRequest.getResponseXML, null, .{});
-    pub const responseURL = bridge.accessor(XMLHttpRequest.getResponseURL, null, .{});
-    pub const setRequestHeader = bridge.function(XMLHttpRequest.setRequestHeader, .{});
-    pub const overrideMimeType = bridge.function(XMLHttpRequest.overrideMimeType, .{});
-    pub const getResponseHeader = bridge.function(XMLHttpRequest.getResponseHeader, .{});
-    pub const getAllResponseHeaders = bridge.function(XMLHttpRequest.getAllResponseHeaders, .{});
     pub const abort = bridge.function(XMLHttpRequest.abort, .{});
+    pub const getAllResponseHeaders = bridge.function(XMLHttpRequest.getAllResponseHeaders, .{});
+    pub const getResponseHeader = bridge.function(XMLHttpRequest.getResponseHeader, .{});
+    pub const open = bridge.function(XMLHttpRequest.open, .{});
+    pub const overrideMimeType = bridge.function(XMLHttpRequest.overrideMimeType, .{});
+    pub const send = bridge.function(XMLHttpRequest.send, .{});
+    pub const setRequestHeader = bridge.function(XMLHttpRequest.setRequestHeader, .{});
+    pub const responseXML = bridge.accessor(XMLHttpRequest.getResponseXML, null, .{});
+    pub const setPrivateToken = bridge.function(XMLHttpRequest.setPrivateToken, .{});
 };
 
 const testing = @import("../../../testing.zig");

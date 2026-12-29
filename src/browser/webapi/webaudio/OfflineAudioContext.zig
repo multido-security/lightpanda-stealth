@@ -350,11 +350,12 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(OfflineAudioContext.constructor, .{});
-    pub const length = bridge.accessor(OfflineAudioContext.getLength, null, .{});
+
     pub const oncomplete = EventTarget.handlerAccessor(OfflineAudioContext, "complete");
+    pub const length = bridge.accessor(OfflineAudioContext.getLength, null, .{});
+    pub const @"resume" = bridge.function(OfflineAudioContext.resumeContext, .{});
     pub const startRendering = bridge.function(OfflineAudioContext.startRendering, .{});
     pub const @"suspend" = bridge.function(OfflineAudioContext.suspendContext, .{});
-    pub const @"resume" = bridge.function(OfflineAudioContext.resumeContext, .{});
 };
 
 const testing = @import("../../../testing.zig");

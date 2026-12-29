@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<div id=d></div>
+
+<script id=mouseLegacyTargets>
+{
+  const d = document.getElementById('d');
+  const over = new MouseEvent('mouseover', { relatedTarget: d });
+  testing.expectEqual(d, over.fromElement);
+  testing.expectEqual(null, over.toElement);
+  const out = new MouseEvent('mouseout', { relatedTarget: d });
+  testing.expectEqual(d, out.toElement);
+  testing.expectEqual(null, out.fromElement);
+}
+</script>
+
+<script id=wheelLegacyDeltas>
+{
+  const we = new WheelEvent('wheel', { deltaX: 3, deltaY: 100 });
+  testing.expectEqual(3, we.wheelDeltaX);
+  testing.expectEqual(100, we.wheelDeltaY);
+  testing.expectEqual(100, we.wheelDelta);
+  testing.expectEqual(1, new WheelEvent('wheel', { deltaY: 1.5 }).wheelDeltaY);
+  testing.expectEqual(240, new WheelEvent('wheel', { wheelDeltaY: 240 }).wheelDeltaY);
+  testing.expectEqual(-7, new WheelEvent('wheel', { deltaX: -7 }).wheelDelta);
+  testing.expectEqual(false, we.momentum);
+}
+</script>
+
+<script id=pointerLists>
+{
+  const pe = new PointerEvent('pointermove', { pointerId: 3 });
+  testing.expectEqual(0, pe.persistentDeviceId);
+  testing.expectEqual(0, pe.getCoalescedEvents().length);
+  testing.expectEqual(0, pe.getPredictedEvents().length);
+  const outer = new PointerEvent('pointermove', { coalescedEvents: [pe], predictedEvents: [pe, pe] });
+  testing.expectEqual(pe, outer.getCoalescedEvents()[0]);
+  testing.expectEqual(2, outer.getPredictedEvents().length);
+  testing.expectEqual(
+    'pointerId,width,height,pressure,tiltX,tiltY,azimuthAngle,altitudeAngle,tangentialPressure,twist,pointerType,isPrimary,persistentDeviceId,getPredictedEvents,constructor,getCoalescedEvents',
+    Object.getOwnPropertyNames(PointerEvent.prototype).join());
+}
+</script>
+
+<script id=messageInit>
+{
+  const ms = new MessageEvent('message', { data: 1 });
+  testing.expectEqual(null, ms.userActivation);
+  testing.expectEqual(1, MessageEvent.prototype.initMessageEvent.length);
+  ms.initMessageEvent('x', true, true, 5, 'o', 'id', null, []);
+  testing.expectEqual('x,5,o,id,true', [ms.type, ms.data, ms.origin, ms.lastEventId, ms.bubbles].join());
+}
+</script>
+
+<script id=inputRanges>
+{
+  testing.expectEqual(0, new InputEvent('beforeinput').getTargetRanges().length);
+  testing.expectEqual(null, new UIEvent('x').sourceCapabilities);
+  testing.expectEqual(null, new MouseEvent('x').pseudoTarget);
+  testing.expectEqual(false, new InputDeviceCapabilities().firesTouchEvents);
+}
+</script>
+
+<script id=performanceEntries>
+{
+  const nav = performance.getEntriesByType('navigation')[0];
+  testing.expectEqual('number', typeof nav.navigationId);
+  testing.expectEqual(nav.navigationId, performance.mark('a').navigationId);
+  testing.expectEqual(null, nav.confidence);
+  testing.expectEqual(null, nav.notRestoredReasons);
+  testing.expectEqual(0, nav.activationStart);
+  testing.expectEqual('non-blocking', nav.renderBlockingStatus);
+  testing.expectEqual(true, Object.isFrozen(nav.serverTiming));
+  testing.expectEqual(
+    'name,entryType,startTime,duration,navigationId,initiatorType,deliveryType,nextHopProtocol,renderBlockingStatus,contentType,contentEncoding,workerStart,workerRouterEvaluationStart,workerCacheLookupStart,workerMatchedSourceType,workerFinalSourceType,redirectStart,redirectEnd,fetchStart,domainLookupStart,domainLookupEnd,connectStart,secureConnectionStart,connectEnd,requestStart,responseStart,firstInterimResponseStart,finalResponseHeadersStart,responseEnd,transferSize,encodedBodySize,decodedBodySize,responseStatus,serverTiming,unloadEventStart,unloadEventEnd,domInteractive,domContentLoadedEventStart,domContentLoadedEventEnd,domComplete,loadEventStart,loadEventEnd,type,redirectCount,activationStart,criticalCHRestart,notRestoredReasons,confidence',
+    Object.keys(nav.toJSON()).join());
+
+  const detail = { a: 1 };
+  const m = new PerformanceMark('m', { startTime: 5, detail });
+  testing.expectEqual(5, m.startTime);
+  testing.expectEqual(1, m.detail.a);
+  testing.expectEqual(false, m.detail === detail);
+  testing.expectEqual(0, performance.getEntriesByName('m').length);
+  testing.withError((err) => {
+    testing.expectEqual('SyntaxError', err.name);
+    testing.expectEqual("Failed to construct 'PerformanceMark': 'navigationStart' is part of the PerformanceTiming interface, and cannot be used as a mark name.", err.message);
+  }, () => new PerformanceMark('navigationStart'));
+  testing.withError((err) => {
+    testing.expectEqual("Failed to construct 'PerformanceMark': 'x' cannot have a negative start time.", err.message);
+  }, () => new PerformanceMark('x', { startTime: -1 }));
+}
+</script>
+
+<script id=constructors>
+{
+  const s = new ReadableStream();
+  const reader = new ReadableStreamDefaultReader(s);
+  testing.expectEqual(true, s.locked);
+  testing.expectEqual(true, reader.closed instanceof Promise);
+  testing.withError((err) => {
+    testing.expectEqual("Failed to execute 'getReader' on 'ReadableStream': ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader", err.message);
+  }, () => s.getReader());
+  testing.withError((err) => {
+    testing.expectEqual("Failed to construct 'ReadableStreamDefaultReader': parameter 1 is not of type 'ReadableStream'.", err.message);
+  }, () => new ReadableStreamDefaultReader({}));
+
+  const ws = new WritableStream();
+  const writer = new WritableStreamDefaultWriter(ws);
+  testing.expectEqual(true, ws.locked);
+  testing.withError((err) => {
+    testing.expectEqual("Failed to construct 'WritableStreamDefaultWriter': Cannot create writer when WritableStream is locked", err.message);
+  }, () => new WritableStreamDefaultWriter(ws));
+  writer.abort('stop');
+  testing.expectEqual(null, writer.desiredSize);
+
+  testing.expectEqual(2, PromiseRejectionEvent.length);
+  testing.withError((err) => {
+    testing.expectEqual("Failed to construct 'PromiseRejectionEvent': Failed to read the 'promise' property from 'PromiseRejectionEventInit': Required member is undefined.", err.message);
+  }, () => new PromiseRejectionEvent('x', {}));
+  testing.expectEqual(undefined, new PromiseRejectionEvent('x', { promise: Promise.resolve(1) }).reason);
+  testing.expectEqual(2, TaskPriorityChangeEvent.length);
+
+  const desc = new RTCSessionDescription();
+  testing.expectEqual(null, desc.type);
+  testing.expectEqual('{"type":null,"sdp":""}', JSON.stringify(desc));
+
+  const animation = new Animation();
+  testing.expectEqual('idle', animation.playState);
+  testing.expectEqual(document.timeline, animation.timeline);
+  testing.expectEqual(null, new Animation(null, null).timeline);
+
+  const registry = new CustomElementRegistry();
+  registry.define('scoped-el', class extends HTMLElement {});
+  testing.expectEqual(true, registry.get('scoped-el') !== undefined);
+  testing.expectEqual(undefined, customElements.get('scoped-el'));
+
+  testing.expectEqual(1, PaymentRequest.length);
+  testing.withError((err) => {
+    testing.expectEqual("Failed to construct 'PaymentRequest': required member details is undefined.", err.message);
+  }, () => new PaymentRequest([{ supportedMethods: 'https://example.com/pay' }]));
+}
+</script>
+
+<script id=queuingStrategySize>
+{
+  const a = new CountQueuingStrategy({ highWaterMark: 1 });
+  const b = new CountQueuingStrategy({ highWaterMark: 2 });
+  testing.expectEqual(true, a.size === b.size);
+  testing.expectEqual(1, a.size.call(null, 5));
+  testing.expectEqual('function size() { [native code] }', String(a.size));
+  const c = new ByteLengthQueuingStrategy({ highWaterMark: 1 });
+  testing.expectEqual(1, c.size.length);
+  testing.expectEqual(7, c.size(new Uint8Array(7)));
+  testing.expectEqual('x', c.size.call(undefined, { byteLength: 'x' }));
+  testing.expectEqual(false, 'prototype' in c.size);
+}
+</script>

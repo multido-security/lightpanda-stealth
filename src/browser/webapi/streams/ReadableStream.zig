@@ -124,7 +124,7 @@ pub fn initWithText(text: []const u8, exec: *const Execution) !*ReadableStream {
 
 pub fn getReader(self: *ReadableStream, exec: *const Execution) !*ReadableStreamDefaultReader {
     if (self.getLocked()) {
-        return exec.js.typeError("ReadableStream is locked");
+        return exec.js.fail(error.TypeError, "ReadableStreamDefaultReader constructor can only accept readable streams that are not yet locked to a reader", .{});
     }
 
     const reader = try ReadableStreamDefaultReader.init(self, exec);
@@ -136,9 +136,100 @@ pub fn releaseReader(self: *ReadableStream) void {
     self._reader = null;
 }
 
-fn getAsyncIterator(self: *ReadableStream, exec: *const Execution) !*AsyncIterator {
-    return AsyncIterator.init(self, exec);
+const IteratorOptions = struct {
+    preventCancel: bool = false,
+};
+
+// Also @@asyncIterator: Snapshot.iteratorScript makes it this function.
+fn values(self: *ReadableStream, options_: ?IteratorOptions, exec: *const Execution) !*AsyncIterator {
+    const iterator = try AsyncIterator.init(self, exec);
+    iterator._prevent_cancel = if (options_) |options| options.preventCancel else false;
+    return iterator;
 }
+
+// https://streams.spec.whatwg.org/#readable-stream-default-tee
+// Each branch's pull reads a chunk from the source and enqueues it in both,
+// as the same value (cloneForBranch2 is false).
+fn tee(self: *ReadableStream, exec: *const Execution) ![2]*ReadableStream {
+    if (self.getLocked()) {
+        return exec.js.fail(error.TypeError, "Failed to execute 'tee' on 'ReadableStream': Cannot tee a readable stream that is locked to a reader", .{});
+    }
+    const reader = try self.getReader(exec);
+    const state = try exec.page_arena.create(TeeState);
+    state.* = .{
+        .execution = exec,
+        .reader = reader,
+        .branches = .{ try init(null, null, exec), try init(null, null, exec) },
+    };
+    const local = exec.js.local.?;
+    for (state.branches) |branch| {
+        branch._pull_fn = try local.newCallback(TeeState.pull, state).persist();
+    }
+    for (state.branches) |branch| {
+        try branch.callPullIfNeeded();
+    }
+    return state.branches;
+}
+
+const TeeState = struct {
+    execution: *const Execution,
+    reader: *ReadableStreamDefaultReader,
+    branches: [2]*ReadableStream,
+    reading: bool = false,
+    read_again: bool = false,
+
+    fn pull(self: *TeeState) void {
+        if (self.reading) {
+            self.read_again = true;
+            return;
+        }
+        self.reading = true;
+        self.read() catch {
+            self.reading = false;
+        };
+    }
+
+    fn read(self: *TeeState) !void {
+        const local = self.execution.js.local.?;
+        const read_promise = try self.reader.read(self.execution);
+        _ = try read_promise.thenAndCatch(local.newCallback(onRead, self), local.newCallback(onError, self));
+    }
+
+    // A done result may have no value.
+    const ReadResult = struct {
+        done: bool = false,
+        value: ?js.Value = null,
+    };
+
+    fn onRead(self: *TeeState, data_: ?ReadResult) void {
+        defer self.reading = false;
+        const data = data_ orelse return;
+        if (data.done) {
+            for (self.branches) |branch| {
+                if (branch._state == .readable) branch._controller.close() catch {};
+            }
+            // The source stays locked to the tee's reader.
+            return;
+        }
+        // Enqueuing can ask for the next chunk: it's read once both have it.
+        self.reading = true;
+        for (self.branches) |branch| {
+            if (branch._state == .readable) branch._controller.enqueueValue(data.value orelse continue) catch {};
+        }
+        self.reading = false;
+        if (self.read_again) {
+            self.read_again = false;
+            self.pull();
+        }
+    }
+
+    fn onError(self: *TeeState, reason: ?js.Value) void {
+        self.reading = false;
+        for (self.branches) |branch| {
+            if (branch._state == .readable) branch._controller.doError(reason) catch {};
+        }
+    }
+};
 
 pub fn getLocked(self: *const ReadableStream) bool {
     return self._reader != null;
@@ -241,6 +332,11 @@ fn shouldCallPull(self: *const ReadableStream) bool {
         return false;
     }
 
+    // A read waiting for a chunk wants one, whatever the queue's size.
+    if (self._controller._pending_reads.items.len > 0) {
+        return true;
+    }
+
     const desired_size = self._controller.getDesiredSize() orelse return false;
     return desired_size > 0;
 }
@@ -257,7 +353,7 @@ pub fn cancel(self: *ReadableStream, reason: ?js.Value, exec: *const Execution) 
                     return local.toLocal(r).promise();
                 }
             }
-            return local.resolvePromise(.{});
+            return local.resolvePromise({});
         },
         .errored => {
             const resolver = local.createPromiseResolver();
@@ -440,17 +536,21 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(ReadableStream.init, .{});
+
+    pub const locked = bridge.accessor(ReadableStream.getLocked, null, .{});
+    pub const symbol_async_iterator = bridge.iterator(ReadableStream.values, .{ .async = true });
     pub const cancel = bridge.function(ReadableStream.cancel, .{});
     pub const getReader = bridge.function(ReadableStream.getReader, .{});
     pub const pipeThrough = bridge.function(ReadableStream.pipeThrough, .{});
     pub const pipeTo = bridge.function(ReadableStream.pipeTo, .{});
-    pub const locked = bridge.accessor(ReadableStream.getLocked, null, .{});
-    pub const symbol_async_iterator = bridge.iterator(ReadableStream.getAsyncIterator, .{ .async = true });
+    pub const tee = bridge.function(ReadableStream.tee, .{});
+    pub const values = bridge.function(ReadableStream.values, .{});
 };
 
 const AsyncIterator = struct {
     _stream: *ReadableStream,
     _reader: *ReadableStreamDefaultReader,
+    _prevent_cancel: bool = false,
 
     pub fn init(stream: *ReadableStream, exec: *const Execution) !*AsyncIterator {
         const reader = try stream.getReader(exec);
@@ -464,17 +564,24 @@ const AsyncIterator = struct {
         return self._reader.read(exec);
     }
 
-    pub fn @"return"(self: *AsyncIterator, exec: *const Execution) !js.Promise {
+    // Leaving a for-await loop early cancels the stream unless
+    // preventCancel was given.
+    pub fn @"return"(self: *AsyncIterator, value: ?js.Value, exec: *const Execution) !js.Promise {
         self._reader.releaseLock();
-        return exec.js.local.?.resolvePromise(.{ .done = true, .value = null });
+        if (!self._prevent_cancel) {
+            _ = try self._stream.cancel(value, exec);
+        }
+        return exec.js.local.?.resolvePromise(.{ .done = true, .value = value });
     }
 
     pub const JsApi = struct {
         pub const bridge = js.Bridge(ReadableStream.AsyncIterator);
 
         pub const Meta = struct {
-            pub const name = "ReadableStreamAsyncIterator";
+            pub const name = "ReadableStream AsyncIterator";
             pub var class_id: bridge.ClassId = undefined;
+            pub const no_interface_object = true;
+            pub const iterator_prototype: @import("../collections/iterator.zig").IteratorPrototype = .async;
         };
 
         pub const next = bridge.function(ReadableStream.AsyncIterator.next, .{});

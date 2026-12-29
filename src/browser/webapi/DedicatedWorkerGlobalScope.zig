@@ -85,12 +85,7 @@ pub fn close(self: *DedicatedWorkerGlobalScope) void {
 }
 
 pub fn requestAnimationFrame(self: *DedicatedWorkerGlobalScope, cb: js.Function.Global, exec: *js.Execution) !u32 {
-    return self._proto._timers.schedule(exec, cb, 5, .{
-        .repeat = false,
-        .params = &.{},
-        .mode = .animation_frame,
-        .name = "worker.requestAnimationFrame",
-    });
+    return self._proto._timers.scheduleAnimationFrame(exec, cb, "worker.requestAnimationFrame");
 }
 
 pub fn cancelAnimationFrame(self: *DedicatedWorkerGlobalScope, id: u32) void {
@@ -215,6 +210,17 @@ pub fn asEventTarget(self: *DedicatedWorkerGlobalScope) *EventTarget {
     return self._proto.asEventTarget();
 }
 
+fn getName(self: *const DedicatedWorkerGlobalScope) []const u8 {
+    return self._worker._name;
+}
+
+// [Replaceable]: an assignment shadows the attribute with an own data
+// property of the global.
+fn setName(self: *DedicatedWorkerGlobalScope, value: js.Value) void {
+    const global = self._proto.js.globalObject(value.local);
+    _ = global.defineOwnProperty("name", value, 0);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(DedicatedWorkerGlobalScope);
 
@@ -223,10 +229,18 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const postMessage = bridge.function(DedicatedWorkerGlobalScope.postMessage, .{});
-    pub const close = bridge.function(DedicatedWorkerGlobalScope.close, .{});
+    // In Chrome's order. The members are own properties of the global, the
+    // prototype keeping the constants and the constructor.
+    pub const name = bridge.accessor(DedicatedWorkerGlobalScope.getName, DedicatedWorkerGlobalScope.setName, .{});
     pub const onmessage = EventTarget.handlerAccessor(DedicatedWorkerGlobalScope, "message");
     pub const onmessageerror = EventTarget.handlerAccessor(DedicatedWorkerGlobalScope, "messageerror");
-    pub const requestAnimationFrame = bridge.function(DedicatedWorkerGlobalScope.requestAnimationFrame, .{});
     pub const cancelAnimationFrame = bridge.function(DedicatedWorkerGlobalScope.cancelAnimationFrame, .{});
+    pub const close = bridge.function(DedicatedWorkerGlobalScope.close, .{});
+    pub const postMessage = bridge.function(DedicatedWorkerGlobalScope.postMessage, .{});
+    pub const requestAnimationFrame = bridge.function(DedicatedWorkerGlobalScope.requestAnimationFrame, .{});
+
+    // The deprecated FileSystem API's constants, still on the prototype in
+    // Chrome.
+    pub const TEMPORARY = bridge.property(0, .{ .template = true, .readonly = true });
+    pub const PERSISTENT = bridge.property(1, .{ .template = true, .readonly = true });
 };

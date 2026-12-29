@@ -78,15 +78,24 @@ pub fn Entry(comptime Inner: type, comptime field: ?[]const u8) type {
         pub const JsApi = struct {
             pub const bridge = js.Bridge(Self);
 
+            // Like Chrome's "Headers Iterator": its prototype has `next` and
+            // the tag the inner type names, and inherits @@iterator from
+            // %IteratorPrototype% (Snapshot.relinkIterators).
             pub const Meta = struct {
                 pub var class_id: bridge.ClassId = undefined;
+                pub const iterator_prototype: IteratorPrototype = if (@hasDecl(Inner, "iterator_parent")) Inner.iterator_parent else .sync;
+                pub const iterator_tag: ?[]const u8 = if (@hasDecl(Inner, "iterator_tag")) Inner.iterator_tag else null;
             };
 
             pub const next = bridge.function(Self.next, .{ .null_as_undefined = true });
-            pub const symbol_iterator = bridge.iterator(Self, .{});
         };
     };
 }
+
+// What an iterator prototype inherits: %IteratorPrototype%, or for an async
+// iterator %AsyncIteratorPrototype%. Blink's setlike and maplike iterators
+// inherit V8's %SetIteratorPrototype% and %MapIteratorPrototype%.
+pub const IteratorPrototype = enum { sync, async, set, map };
 
 fn reflect(comptime Inner: type, comptime field: ?[]const u8) Reflect {
     const fn_info = @typeInfo(@TypeOf(Inner.next)).@"fn";

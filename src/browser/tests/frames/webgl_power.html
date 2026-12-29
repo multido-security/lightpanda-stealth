@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!--
+Chrome 155 gives a WebGL context in a document cross-origin to the top-level
+one the low-power GPU, whatever it asks for; a same-origin one gets what it
+asks. localhost is cross-origin to the 127.0.0.1 test page.
+-->
+
+<script id="webgl_power_in_frames" type=module>
+{
+  const state = await testing.async();
+  const probe = 'frames/support/webgl_power_probe.html';
+  const cases = [
+    ['cross', testing.BASE_URL.replace('127.0.0.1', 'localhost') + probe],
+    ['same', testing.BASE_URL + probe],
+  ];
+  const results = {};
+  let pending = cases.length;
+  window.addEventListener('message', (e) => {
+    if (!e.data || !e.data.power) return;
+    results[e.data.name] = e.data.power;
+    if (--pending === 0) state.resolve();
+  });
+  for (const [name, src] of cases) {
+    const iframe = document.createElement('iframe');
+    iframe.src = src + '#' + name;
+    document.documentElement.appendChild(iframe);
+  }
+  await state.done(() => {
+    testing.expectEqual(['low-power', 'low-power', 'low-power', 'low-power'], results.cross);
+    testing.expectEqual(['default', 'high-performance', 'default', 'high-performance'], results.same);
+  });
+}
+</script>

@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<head>
+  <meta charset="utf-8">
+  <script src="../testing.js"></script>
+  <style id=sheet>:root { --zz: 1; --aa: 2 } .k { --mm: 3 } p.r { color: red } #legacy { page-break-after: always; -webkit-column-break-before: always; page-break-inside: avoid }</style>
+</head>
+
+<!--
+  Style objects as Chrome 155 has them: every one (inline, rule, computed)
+  is a CSSStyleDeclaration, with each property it knows as an own named
+  property, and expandos for any other name. Each value here is Chrome's.
+-->
+
+<body>
+<div id=d class=k style="--bb: 4; --b: 5; color: red"></div>
+<div id=legacy></div>
+
+<script id=identity>
+{
+    const d = document.getElementById('d');
+    const rule = document.getElementById('sheet').sheet.cssRules[2];
+    testing.expectEqual('[object CSSStyleDeclaration]', Object.prototype.toString.call(d.style));
+    testing.expectEqual(CSSStyleDeclaration.prototype, Object.getPrototypeOf(d.style));
+    testing.expectEqual(CSSStyleDeclaration.prototype, Object.getPrototypeOf(getComputedStyle(d)));
+    testing.expectEqual(CSSStyleDeclaration.prototype, Object.getPrototypeOf(rule.style));
+    testing.expectEqual('undefined', typeof CSSStyleProperties);
+    testing.expectEqual('cssText,length,parentRule,cssFloat,getPropertyPriority,getPropertyValue,item,removeProperty,setProperty,constructor',
+      Object.getOwnPropertyNames(CSSStyleDeclaration.prototype).join(','));
+}
+</script>
+
+<script id=named>
+{
+    const fresh = () => document.createElement('p').style;
+    const desc = (o, n) => JSON.stringify(Object.getOwnPropertyDescriptor(o, n));
+    testing.expectEqual('{"value":"","writable":true,"enumerable":true,"configurable":true}', desc(fresh(), 'color'));
+    testing.expectEqual('{"value":"","writable":true,"enumerable":true,"configurable":true}', desc(fresh(), 'background-color'));
+    testing.expectEqual('{"value":"","writable":true,"enumerable":true,"configurable":true}', desc(fresh(), 'WebkitTransform'));
+    testing.expectEqual('{"value":"color","writable":false,"enumerable":true,"configurable":true}', desc(document.getElementById('d').style, '2'));
+
+    testing.expectEqual(741, Object.keys(fresh()).length);
+    testing.expectEqual(750, Object.getOwnPropertyNames(fresh()).length);
+    testing.expectEqual('0,1,2,accentColor,additiveSymbols', Object.keys(document.getElementById('d').style).slice(0, 5).join(','));
+    testing.expectEqual('y,zIndex,zoom', Object.keys(fresh()).slice(-3).join(','));
+    let count = 0;
+    for (const k in fresh()) count++;
+    testing.expectEqual(750, count);
+
+    const names = ['epubCaptionSide', 'background-color', 'WebkitTransform', 'webkitTransform', '-webkit-transform', 'cssFloat', 'float', 'fooBar', 'MozTransform', '--y', 'Background-Color', 'webkitFoo'];
+    testing.expectEqual('epubCaptionSide=false background-color=true WebkitTransform=true webkitTransform=true -webkit-transform=true cssFloat=true float=true fooBar=false MozTransform=false --y=false Background-Color=false webkitFoo=false',
+      names.map(n => n + '=' + (n in fresh())).join(' '));
+    testing.expectEqual(true, fresh().hasOwnProperty('background-color'));
+}
+</script>
+
+<script id=expando>
+  {
+    const st = document.createElement('p').style;
+    st.fooBar = 7;
+    testing.expectEqual(7, st.fooBar);
+    testing.expectEqual('', st.cssText);
+    testing.expectEqual(0, Object.keys(st).indexOf('fooBar'));
+    testing.expectEqual(742, Object.keys(st).length);
+  }
+  {
+    const st = document.createElement('p').style;
+    st.color = 'red';
+    testing.expectEqual(true, delete st.color);
+    testing.expectEqual('red', st.color);
+    st.color = null;
+    testing.expectEqual('', st.cssText);
+    testing.expectEqual(0, st.length);
+  }
+</script>
+
+<script id=aliases>
+  {
+    const st = document.createElement('p').style;
+    st.WebkitTransform = 'none';
+    testing.expectEqual('transform: none;', st.cssText);
+    testing.expectEqual('none', st.webkitTransform);
+    testing.expectEqual('none', st.transform);
+  }
+  {
+    const st = document.createElement('p').style;
+    st['-webkit-transform'] = 'none';
+    st['page-break-after'] = 'always';
+    st.wordWrap = 'break-word';
+    st.gridRowGap = '1px';
+    testing.expectEqual('transform: none; break-after: page; overflow-wrap: break-word; row-gap: 1px;', st.cssText);
+    testing.expectEqual('transform break-after overflow-wrap row-gap', Array.from(st).join(' '));
+    testing.expectEqual('always', st.pageBreakAfter);
+    testing.expectEqual('break-word', st.getPropertyValue('word-wrap'));
+  }
+</script>
+
+<script id=legacyBreaks>
+{
+    const set = (name, value) => {
+      const st = document.createElement('p').style;
+      st.setProperty(name, value);
+      return st.cssText;
+    };
+    testing.expectEqual('break-after: page;', set('page-break-after', 'always'));
+    testing.expectEqual('break-after: page;', set('page-break-after', 'ALWAYS'));
+    testing.expectEqual('break-before: left;', set('page-break-before', 'left'));
+    testing.expectEqual('', set('page-break-after', 'page'));
+    testing.expectEqual('', set('page-break-after', 'avoid-page'));
+    testing.expectEqual('break-inside: avoid;', set('page-break-inside', 'avoid'));
+    testing.expectEqual('', set('page-break-inside', 'always'));
+    testing.expectEqual('break-after: column;', set('-webkit-column-break-after', 'always'));
+    testing.expectEqual('', set('-webkit-column-break-after', 'left'));
+    testing.expectEqual('break-inside: auto;', set('-webkit-column-break-inside', 'auto'));
+    testing.expectEqual('break-after: inherit;', set('page-break-after', 'inherit'));
+    testing.expectEqual('', set('break-after', 'always'));
+    testing.expectEqual('', set('break-inside', 'left'));
+    testing.expectEqual('break-after: recto;', set('break-after', 'recto'));
+
+    const read = (modern, value, legacy) => {
+      const st = document.createElement('p').style;
+      st.setProperty(modern, value);
+      return st.getPropertyValue(legacy);
+    };
+    testing.expectEqual('always', read('break-after', 'page', 'page-break-after'));
+    testing.expectEqual('right', read('break-before', 'right', 'page-break-before'));
+    testing.expectEqual('', read('break-after', 'recto', 'page-break-after'));
+    testing.expectEqual('', read('break-inside', 'avoid-page', 'page-break-inside'));
+    testing.expectEqual('', read('break-after', 'column', '-webkit-column-break-after'));
+    testing.expectEqual('', read('break-after', 'auto', '-webkit-column-break-after'));
+    testing.expectEqual('inherit', read('break-after', 'inherit', '-webkit-column-break-after'));
+
+    const cs = getComputedStyle(document.getElementById('legacy'));
+    testing.expectEqual('break-after=page break-before=column break-inside=avoid page-break-after=always page-break-inside=avoid -webkit-column-break-before=always',
+      ['break-after', 'break-before', 'break-inside', 'page-break-after', 'page-break-inside', '-webkit-column-break-before'].map(n => n + '=' + cs.getPropertyValue(n)).join(' '));
+
+    const computed = (modern, value) => {
+      const el = document.createElement('div');
+      el.style.setProperty(modern, value);
+      document.body.appendChild(el);
+      const side = modern.slice(6);
+      const c = getComputedStyle(el);
+      const result = c.getPropertyValue('page-break-' + side) + ',' + c.getPropertyValue('-webkit-column-break-' + side);
+      el.remove();
+      return result;
+    };
+    testing.expectEqual('auto,auto', computed('break-after', 'auto'));
+    testing.expectEqual(',always', computed('break-after', 'column'));
+    testing.expectEqual(',avoid', computed('break-after', 'avoid-column'));
+    testing.expectEqual('left,', computed('break-after', 'left'));
+    testing.expectEqual(',', computed('break-after', 'avoid-page'));
+    testing.expectEqual('avoid,', computed('break-inside', 'avoid-page'));
+    testing.expectEqual(',avoid', computed('break-inside', 'avoid-column'));
+}
+</script>
+
+<script id=computed>
+{
+    const el = document.getElementById('d');
+    const cs = getComputedStyle(el);
+    testing.expectEqual(485, cs.length);
+    testing.expectEqual('accent-color,align-content,align-items,-webkit-writing-mode', [0, 1, 2, 479].map(i => cs[i]).join(','));
+    testing.expectEqual(true, cs.item(480).startsWith('--'));
+    // Chrome lists custom properties in its hash order
+    testing.expectEqual('--aa,--b,--bb,--mm,--zz', Array.from(cs).slice(480).sort().join(','));
+    testing.expectEqual('--aa,--zz', Array.from(getComputedStyle(document.documentElement)).slice(480).sort().join(','));
+    testing.expectEqual(undefined, cs[485]);
+    testing.expectEqual('', cs.item(485));
+
+    const p = document.createElement('p');
+    const detached = getComputedStyle(p);
+    testing.expectEqual(0, detached.length);
+    document.body.appendChild(p);
+    testing.expectEqual(482, detached.length);
+    p.remove();
+    testing.expectEqual(0, detached.length);
+
+    el.style.setProperty('--new', '1');
+    testing.expectEqual(486, cs.length);
+    el.style.removeProperty('--new');
+    testing.expectEqual(485, cs.length);
+
+    cs.fooBar = 1;
+    testing.expectEqual(1, cs.fooBar);
+}
+</script>
+
+<script id=readOnly>
+{
+    const cs = getComputedStyle(document.getElementById('d'));
+    const message = (f) => {
+      try {
+        f();
+      } catch (e) {
+        return e.name + ': ' + e.message;
+      }
+      return 'no error';
+    };
+    testing.expectEqual("NoModificationAllowedError: Failed to set a named property 'backgroundColor' on 'CSSStyleDeclaration': These styles are computed, and therefore the 'background-color' property is read-only.",
+      message(() => { cs.backgroundColor = 'red'; }));
+    testing.expectEqual("NoModificationAllowedError: Failed to set a named property 'WebkitTransform' on 'CSSStyleDeclaration': These styles are computed, and therefore the '-webkit-transform' property is read-only.",
+      message(() => { cs.WebkitTransform = 'none'; }));
+    testing.expectEqual("NoModificationAllowedError: Failed to set the 'cssFloat' property on 'CSSStyleDeclaration': These styles are computed, and therefore the 'float' property is read-only.",
+      message(() => { cs.cssFloat = 'left'; }));
+    testing.expectEqual("NoModificationAllowedError: Failed to execute 'setProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore the 'COLOR' property is read-only.",
+      message(() => cs.setProperty('COLOR', 'red')));
+    testing.expectEqual("NoModificationAllowedError: Failed to execute 'removeProperty' on 'CSSStyleDeclaration': These styles are computed, and therefore the 'Background-Color' property is read-only.",
+      message(() => cs.removeProperty('Background-Color')));
+    testing.expectEqual("NoModificationAllowedError: Failed to set the 'cssText' property on 'CSSStyleDeclaration': These styles are computed, and therefore read-only.",
+      message(() => { cs.cssText = ''; }));
+}
+</script>
+
+<script id=ruleStyle>
+{
+    const st = document.getElementById('sheet').sheet.cssRules[2].style;
+    testing.expectEqual(742, Object.keys(st).length);
+    st.backgroundColor = 'blue';
+    testing.expectEqual('color: red; background-color: blue;', st.cssText);
+}
+</script>
+
+<script id=bang_in_value>
+{
+  // A value set from script can't carry a priority: "!important" there is a
+  // "!" token no grammar takes, so the write is dropped, as in Chrome 155.
+  const styleAfter = (f) => { const e = document.createElement('div'); f(e.style); return e.getAttribute('style'); };
+  testing.expectEqual(null, styleAfter((s) => { s.fontSize = '150px !important'; }));
+  testing.expectEqual(null, styleAfter((s) => s.setProperty('font-size', '150px !important')));
+  testing.expectEqual('font-size: 10px;', styleAfter((s) => { s.fontSize = '10px'; s.fontSize = '20px !important'; }));
+  testing.expectEqual(null, styleAfter((s) => { s.position = 'absolute!important'; }));
+  testing.expectEqual(null, styleAfter((s) => { s.font = 'italic 150px serif !important'; }));
+  testing.expectEqual(null, styleAfter((s) => { s.width = 'calc(1px !important)'; }));
+  testing.expectEqual(null, styleAfter((s) => { s.cssFloat = 'left !important'; }));
+  // A custom property takes one inside a block, not outside.
+  testing.expectEqual(null, styleAfter((s) => s.setProperty('--x', 'a !important')));
+  testing.expectEqual(null, styleAfter((s) => s.setProperty('--z', 'a ! b')));
+  testing.expectEqual('--x: f(!);', styleAfter((s) => s.setProperty('--x', 'f(!)')));
+  testing.expectEqual('--y: [!];', styleAfter((s) => s.setProperty('--y', '[!]')));
+  // Strings and urls aren't tokens of the value.
+  testing.expectEqual('content: "a!b";', styleAfter((s) => { s.content = '"a!b"'; }));
+  testing.expectEqual('background-image: url("a!b.png");', styleAfter((s) => { s.backgroundImage = 'url("a!b.png")'; }));
+  // The priority goes in its own argument, or in a declaration block.
+  testing.expectEqual('font-size: 150px !important;', styleAfter((s) => s.setProperty('font-size', '150px', 'important')));
+  testing.expectEqual('font-size: 150px !important; position: absolute !important;',
+    styleAfter((s) => { s.cssText = 'font-size: 150px !important; position: absolute ! important'; }));
+}
+</script>
+</body>
+
+<script id=exact_transform>
+{
+  // A transform serializes to six significant digits, as Chrome 155 does,
+  // but is computed with exactly: see svg/text.html's screenFontScale.
+  const e = document.createElement('div');
+  document.body.appendChild(e);
+  e.style.transform = 'scale(1.000998)';
+  testing.expectEqual('scale(1.001)', e.style.transform);
+  testing.expectEqual('transform: scale(1.001);', e.getAttribute('style'));
+  testing.expectEqual('matrix(1.001, 0, 0, 1.001, 0, 0)', getComputedStyle(e).transform);
+  // Setting the serialized value replaces the exact one.
+  e.style.transform = 'scale(1.001)';
+  testing.expectEqual('scale(1.001)', e.style.transform);
+  e.style.width = '10.1234567px';
+  testing.expectEqual('10.1235px', e.style.width);
+  e.remove();
+}
+</script>

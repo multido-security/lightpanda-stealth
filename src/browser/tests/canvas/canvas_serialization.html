@@ -8,10 +8,9 @@
 </body>
 
 <!--
-  There is no rasterizer: every 2D draw call is a no-op, so a canvas is always
-  blank and serializes to a fixed 1x1 transparent PNG. A real browser would
-  size the image to the canvas, but nothing here can observe image dimensions
-  (Image.naturalWidth is always 0).
+  Canvases serialize their real pixels as PNG (RGBA, the Up filter, zlib).
+  The bytes aren't Chrome's (its zlib compresses differently), so these tests
+  check structure, not exact strings.
 -->
 
 <script id=toDataURL_basic>
@@ -32,15 +31,20 @@
 }
 </script>
 
-<script id=toDataURL_is_size_independent>
+<script id=toDataURL_depends_on_size_and_pixels>
 {
-  // Deliberate: with no rasterizer every canvas is blank, so they all
-  // serialize to the same 1x1 transparent PNG regardless of dimensions.
   const a = document.createElement('canvas');
   a.width = 10; a.height = 10;
   const b = document.createElement('canvas');
   b.width = 20; b.height = 20;
-  testing.expectEqual(a.toDataURL(), b.toDataURL());
+  testing.expectEqual(false, a.toDataURL() == b.toDataURL());
+
+  const before = a.toDataURL();
+  a.getContext('2d').fillRect(0, 0, 1, 1);
+  testing.expectEqual(false, before == a.toDataURL());
+  // IHDR (bytes 16-23 of the PNG) holds the size: 10 x 10.
+  const bytes = atob(a.toDataURL().slice('data:image/png;base64,'.length));
+  testing.expectEqual([0, 0, 0, 10, 0, 0, 0, 10], Array.from(bytes.slice(16, 24), (c) => c.charCodeAt(0)));
 }
 </script>
 
@@ -85,7 +89,7 @@
   await state.done((blob) => {
     testing.expectEqual(true, blob instanceof Blob);
     testing.expectEqual('image/png', blob.type);
-    testing.expectEqual(67, blob.size);
+    testing.expectEqual(true, blob.size > 67);
   });
 }
 </script>

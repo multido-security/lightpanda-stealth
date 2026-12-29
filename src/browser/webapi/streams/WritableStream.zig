@@ -39,6 +39,7 @@ _controller: *WritableStreamDefaultController,
 _stored_error: ?js.Value.Global,
 _write_fn: ?js.Function.Global,
 _close_fn: ?js.Function.Global,
+_abort_fn: ?js.Function.Global = null,
 _transform_stream: ?*TransformStream,
 
 const UnderlyingSink = struct {
@@ -68,6 +69,7 @@ pub fn init(sink_: ?UnderlyingSink, exec: *const Execution) !*WritableStream {
         }
         self._write_fn = sink.write;
         self._close_fn = sink.close;
+        self._abort_fn = sink.abort;
     }
 
     return self;
@@ -88,9 +90,9 @@ pub fn initForTransform(transform_stream: *TransformStream, exec: *const Executi
     return self;
 }
 
-fn getWriter(self: *WritableStream, exec: *const Execution) !*WritableStreamDefaultWriter {
+pub fn getWriter(self: *WritableStream, exec: *const Execution) !*WritableStreamDefaultWriter {
     if (self.getLocked()) {
-        return error.WriterLocked;
+        return exec.js.fail(error.TypeError, "Cannot create writer when WritableStream is locked", .{});
     }
 
     const writer = try WritableStreamDefaultWriter.init(self, exec);
@@ -117,6 +119,40 @@ pub fn writeChunk(self: *WritableStream, chunk: js.Value, exec: *const Execution
 
         try ls.toLocal(write_fn).call(void, .{ chunk, self._controller });
     }
+}
+
+// WritableStreamAbort, simplified: a writable stream errors with the reason
+// at once and its sink's abort runs.
+pub fn abortStream(self: *WritableStream, reason: ?js.Value, exec: *const Execution) !void {
+    if (self._state != .writable) return;
+    const local = exec.js.local.?;
+    const value = reason orelse js.Value{ .local = local, .handle = local.isolate.initUndefined() };
+    self._stored_error = try value.persist();
+    self._state = .errored;
+    if (self._abort_fn) |abort_fn| {
+        try local.toLocal(abort_fn).call(void, .{value});
+    }
+}
+
+fn abort(self: *WritableStream, reason: ?js.Value, exec: *const Execution) !js.Promise {
+    const local = exec.js.local.?;
+    if (self.getLocked()) {
+        return local.rejectPromise(.{ .type_error = "Cannot abort a locked stream" });
+    }
+    try self.abortStream(reason, exec);
+    return local.resolvePromise({});
+}
+
+fn close(self: *WritableStream, exec: *const Execution) !js.Promise {
+    const local = exec.js.local.?;
+    if (self.getLocked()) {
+        return local.rejectPromise(.{ .type_error = "Cannot close a locked stream" });
+    }
+    if (self._state != .writable) {
+        return local.rejectPromise(.{ .type_error = "Cannot close a stream that is not writable" });
+    }
+    try self.closeStream(exec);
+    return local.resolvePromise({});
 }
 
 pub fn closeStream(self: *WritableStream, exec: *const Execution) !void {
@@ -157,8 +193,11 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(WritableStream.init, .{});
-    pub const getWriter = bridge.function(WritableStream.getWriter, .{});
+
     pub const locked = bridge.accessor(WritableStream.getLocked, null, .{});
+    pub const abort = bridge.function(WritableStream.abort, .{});
+    pub const close = bridge.function(WritableStream.close, .{});
+    pub const getWriter = bridge.function(WritableStream.getWriter, .{});
 };
 
 pub fn registerTypes() []const type {

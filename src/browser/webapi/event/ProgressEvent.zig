@@ -88,6 +88,7 @@ fn getLengthComputable(self: *const ProgressEvent) bool {
 
 pub const JsApi = struct {
     const js = @import("../../js/js.zig");
+
     pub const bridge = js.Bridge(ProgressEvent);
 
     pub const Meta = struct {
@@ -96,7 +97,8 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(ProgressEvent.init, .{});
-    pub const total = bridge.accessor(ProgressEvent.getTotal, null, .{});
-    pub const loaded = bridge.accessor(ProgressEvent.getLoaded, null, .{});
+
     pub const lengthComputable = bridge.accessor(ProgressEvent.getLengthComputable, null, .{});
+    pub const loaded = bridge.accessor(ProgressEvent.getLoaded, null, .{});
+    pub const total = bridge.accessor(ProgressEvent.getTotal, null, .{});
 };

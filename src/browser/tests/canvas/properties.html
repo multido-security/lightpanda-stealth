@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<script>
+// Expected values were read from Chrome.
+function make() {
+  return document.createElement('canvas').getContext('2d');
+}
+</script>
+
+<script id=enums>
+{
+  const ctx = make();
+  ctx.textAlign = 'CENTER';
+  const a = ctx.textAlign;
+  ctx.textAlign = 'center';
+  ctx.lineCap = 'bogus';
+  ctx.lineJoin = 'round';
+  ctx.globalCompositeOperation = 'nope';
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.direction = 'rtl';
+  ctx.fontKerning = 'none';
+  testing.expectEqual(["start", "center", "butt", "round", "multiply", "rtl", "none", "low", "auto", "normal", "normal", "0px", "0px", "inherit"], [a, ctx.textAlign, ctx.lineCap, ctx.lineJoin, ctx.globalCompositeOperation, ctx.direction, ctx.fontKerning, ctx.imageSmoothingQuality, ctx.textRendering, ctx.fontStretch, ctx.fontVariantCaps, ctx.letterSpacing, ctx.wordSpacing, ctx.lang]);
+}
+</script>
+
+<script id=numbers>
+{
+  const ctx = make();
+  ctx.lineWidth = -1;
+  const a = ctx.lineWidth;
+  ctx.lineWidth = NaN;
+  ctx.miterLimit = 0;
+  const b = ctx.miterLimit;
+  ctx.globalAlpha = 2;
+  const c = ctx.globalAlpha;
+  ctx.globalAlpha = 0.25;
+  ctx.shadowBlur = -1;
+  ctx.shadowOffsetX = Infinity;
+  ctx.lineDashOffset = NaN;
+  testing.expectEqual([1, 1, 10, 1, 0.25, 0, 0, 0], [a, ctx.lineWidth, b, c, ctx.globalAlpha, ctx.shadowBlur, ctx.shadowOffsetX, ctx.lineDashOffset]);
+}
+</script>
+
+<script id=colors>
+{
+  const ctx = make();
+  testing.expectEqual('#000000', ctx.fillStyle);
+  ctx.fillStyle = 'rebeccapurple';
+  testing.expectEqual('#663399', ctx.fillStyle);
+  ctx.fillStyle = 'invalid-color';
+  testing.expectEqual('#663399', ctx.fillStyle);
+  ctx.fillStyle = '#fF00000F';
+  testing.expectEqual('rgba(255, 0, 0, 0.06)', ctx.fillStyle);
+  ctx.shadowColor = 'red';
+  const a = ctx.shadowColor;
+  ctx.shadowColor = 'rgba(0,0,255,0.5)';
+  testing.expectEqual(["#ff0000", "rgba(0, 0, 255, 0.5)"], [a, ctx.shadowColor]);
+}
+</script>
+
+<script id=errors>
+{
+  const ctx = make();
+  const r = [];
+  const t = (f) => {
+    try {
+      f();
+      r.push('ok');
+    } catch (e) {
+      r.push(e.name);
+    }
+  };
+  const blank = document.createElement('canvas');
+  t(() => ctx.arc(0, 0, -1, 0, 1));
+  t(() => ctx.roundRect(0, 0, 1, 1, [1, 2, 3, 4, 5]));
+  t(() => ctx.createImageData(0, 1));
+  t(() => ctx.getImageData(0, 0, 0, 1));
+  t(() => ctx.createPattern(blank, 'sideways'));
+  t(() => ctx.fill('bogus'));
+  t(() => ctx.createLinearGradient(0, 0, NaN, 0));
+  t(() => ctx.setTransform(1));
+  t(() => ctx.drawImage(new OffscreenCanvas(0, 1), 0, 0));
+  t(() => ctx.ellipse(0, 0, 1, -1, 0, 0, 1));
+  t(() => ctx.arcTo(0, 0, 1, 1, -1));
+  t(() => ctx.createRadialGradient(0, 0, -1, 0, 0, 1));
+  testing.expectEqual(["IndexSizeError", "RangeError", "IndexSizeError", "IndexSizeError", "SyntaxError", "TypeError", "TypeError", "TypeError", "InvalidStateError", "IndexSizeError", "IndexSizeError", "IndexSizeError"], r);
+}
+</script>
+
+<script id=state>
+{
+  const ctx = make();
+  ctx.save();
+  ctx.fillStyle = 'red';
+  ctx.lineWidth = 5;
+  ctx.font = 'bold 20px serif';
+  ctx.setLineDash([1, 2]);
+  ctx.translate(3, 4);
+  ctx.restore();
+  testing.expectEqual(['#000000', 1, '10px sans-serif', 0], [ctx.fillStyle, ctx.lineWidth, ctx.font, ctx.getLineDash().length]);
+  testing.expectEqual(true, ctx.getTransform().isIdentity);
+
+  ctx.fillStyle = 'blue';
+  ctx.reset();
+  testing.expectEqual('#000000', ctx.fillStyle);
+
+  ctx.setLineDash([3]);
+  testing.expectEqual('3,3', ctx.getLineDash().join());
+  ctx.setLineDash([-1]);
+  testing.expectEqual('3,3', ctx.getLineDash().join());
+  ctx.setLineDash([1, 2, 3, 4, 5]);
+  testing.expectEqual('1,2,3,4,5,1,2,3,4,5', ctx.getLineDash().join());
+}
+</script>
+
+<script id="system_colors">
+{
+  // As Chrome 155 resolves them: a canvas takes the document's system
+  // colors but no accent color, and an OffscreenCanvas has its own few.
+  const check = (ctx, expected) => {
+    for (const [name, value] of Object.entries(expected)) {
+      ctx.fillStyle = '#123456';
+      ctx.fillStyle = name;
+      testing.expectEqual(value, ctx.fillStyle);
+    }
+  };
+  const shared = {
+    HighlightText: '#ffffff', SelectedItem: '#c34b21', GrayText: '#808080', ButtonFace: '#efefef',
+    AccentColor: '#123456', AccentColorText: '#123456', '-webkit-link': '#123456', Background: '#ffffff',
+  };
+  check(document.createElement('canvas').getContext('2d'), {
+    ...shared, Highlight: 'rgba(0, 65, 198, 0.8)', ButtonBorder: '#000000', ThreeDShadow: '#000000',
+  });
+  check(new OffscreenCanvas(1, 1).getContext('2d'), {
+    ...shared, Highlight: 'rgba(180, 30, 0, 0.8)', ButtonBorder: '#767676', ThreeDShadow: '#767676',
+  });
+}
+</script>

@@ -63,14 +63,16 @@ fn getMaskContentUnits(self: *Mask, frame: *Frame) !*AnimatedEnumeration {
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Mask);
+
     pub const Meta = struct {
         pub const name = "SVGMaskElement";
         pub var class_id: bridge.ClassId = undefined;
     };
+
+    pub const maskUnits = bridge.accessor(Mask.getMaskUnits, null, .{});
+    pub const maskContentUnits = bridge.accessor(Mask.getMaskContentUnits, null, .{});
     pub const x = bridge.accessor(Mask.getX, null, .{});
     pub const y = bridge.accessor(Mask.getY, null, .{});
     pub const width = bridge.accessor(Mask.getWidth, null, .{});
     pub const height = bridge.accessor(Mask.getHeight, null, .{});
-    pub const maskUnits = bridge.accessor(Mask.getMaskUnits, null, .{});
-    pub const maskContentUnits = bridge.accessor(Mask.getMaskContentUnits, null, .{});
 };

@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<p id=p>hello</p>
+
+<script id=highlight>
+  const range = new Range();
+  range.selectNodeContents(document.getElementById('p'));
+  const other = new Range();
+
+  const highlight = new Highlight(range, range);
+  testing.expectEqual(1, highlight.size);
+  testing.expectEqual(true, highlight.has(range));
+  testing.expectEqual(highlight, highlight.add(other));
+  testing.expectEqual(2, highlight.size);
+  testing.expectEqual(range, [...highlight][0]);
+  testing.expectEqual(other, [...highlight.entries()][1][1]);
+  testing.expectEqual(0, highlight.priority);
+  testing.expectEqual('highlight', highlight.type);
+  highlight.type = 'nope';
+  testing.expectEqual('highlight', highlight.type);
+  highlight.type = 'spelling-error';
+  testing.expectEqual('spelling-error', highlight.type);
+  testing.expectError('TypeError', () => highlight.add({}));
+
+  // Deleting while iterating doesn't skip the next range.
+  const seen = [];
+  highlight.forEach((r) => { seen.push(r); highlight.delete(r); });
+  testing.expectEqual(2, seen.length);
+  testing.expectEqual(0, highlight.size);
+</script>
+
+<script id=registry>
+  testing.expectEqual(CSS.highlights, CSS.highlights);
+  testing.expectEqual('[object HighlightRegistry]', Object.prototype.toString.call(CSS.highlights));
+  testing.expectEqual(undefined, CSS.highlights.get('a'));
+  testing.expectEqual(CSS.highlights, CSS.highlights.set('a', highlight));
+  CSS.highlights.set('b', new Highlight());
+  CSS.highlights.set('a', highlight);
+  testing.expectEqual(2, CSS.highlights.size);
+  testing.expectEqual(highlight, CSS.highlights.get('a'));
+  testing.expectEqual('a,b', [...CSS.highlights.keys()].join());
+  testing.expectEqual(highlight, [...CSS.highlights][0][1]);
+  testing.expectEqual(true, CSS.highlights.delete('a'));
+  testing.expectEqual(false, CSS.highlights.delete('a'));
+  CSS.highlights.clear();
+  testing.expectEqual(0, CSS.highlights.size);
+  testing.expectError('Error', () => new HighlightRegistry());
+</script>

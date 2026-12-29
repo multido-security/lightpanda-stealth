@@ -429,8 +429,8 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const request = bridge.function(LockManager.request, .{});
     pub const query = bridge.function(LockManager.query, .{});
+    pub const request = bridge.function(LockManager.request, .{});
 };
 
 const testing = @import("../../testing.zig");

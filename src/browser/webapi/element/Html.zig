@@ -133,7 +133,8 @@ pub fn construct(new_target: js.Function, frame: *Frame) !*Element {
 // be extended, so super() has to create them. All of these types have their
 // constructors routed here.
 pub fn upgradeConstruct(frame: *Frame) !*Element {
-    const node = frame._upgrading_element orelse return error.TypeError;
+    // `new HTMLDivElement()` outside an upgrade: Chrome's "Illegal constructor"
+    const node = frame._upgrading_element orelse return error.IllegalConstructor;
     if (frame._upgrading_consumed) {
         return error.TypeError;
     }
@@ -506,6 +507,71 @@ pub fn setDraggable(self: *HtmlElement, draggable: bool, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("draggable"), .wrap(if (draggable) "true" else "false"), frame);
 }
 
+// spellcheck: the nearest element with the attribute decides; on by
+// default.
+pub fn getSpellcheck(self: *HtmlElement) bool {
+    var element: ?*Element = self.asElement();
+    while (element) |el| : (element = el.parentElement()) {
+        const value = el.getAttributeSafe(comptime .wrap("spellcheck")) orelse continue;
+        if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "true")) return true;
+        if (std.ascii.eqlIgnoreCase(value, "false")) return false;
+    }
+    return true;
+}
+
+pub fn setSpellcheck(self: *HtmlElement, value: bool, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(comptime .wrap("spellcheck"), .wrap(if (value) "true" else "false"), frame);
+}
+
+pub fn getAutocapitalize(self: *HtmlElement) []const u8 {
+    const value = self.asElement().getAttributeSafe(.wrap("autocapitalize")) orelse return "";
+    if (std.ascii.eqlIgnoreCase(value, "off") or std.ascii.eqlIgnoreCase(value, "none")) return "none";
+    if (std.ascii.eqlIgnoreCase(value, "words")) return "words";
+    if (std.ascii.eqlIgnoreCase(value, "characters")) return "characters";
+    // "on", "sentences" and anything invalid
+    return "sentences";
+}
+
+pub fn setAutocapitalize(self: *HtmlElement, value: []const u8, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(.wrap("autocapitalize"), .wrap(value), frame);
+}
+
+// No EditContext is ever attached.
+pub fn getEditContext(_: *HtmlElement) ?*HtmlElement {
+    return null;
+}
+
+pub fn setEditContext(_: *HtmlElement, value: js.Value, frame: *Frame) !void {
+    if (!value.isNullOrUndefined()) {
+        return frame.js.fail(error.TypeError, "Failed to convert value to 'EditContext'.", .{});
+    }
+}
+
+// writingSuggestions: "false" when the nearest element with a valid value
+// says so.
+pub fn getWritingSuggestions(self: *HtmlElement) []const u8 {
+    var element: ?*Element = self.asElement();
+    while (element) |el| : (element = el.parentElement()) {
+        const value = el.getAttributeSafe(.wrap("writingsuggestions")) orelse continue;
+        if (std.ascii.eqlIgnoreCase(value, "false")) return "false";
+        if (value.len == 0 or std.ascii.eqlIgnoreCase(value, "true")) return "true";
+    }
+    return "true";
+}
+
+pub fn setWritingSuggestions(self: *HtmlElement, value: []const u8, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(.wrap("writingsuggestions"), .wrap(value), frame);
+}
+
+pub fn getAutocorrect(self: *HtmlElement) bool {
+    const value = self.asElement().getAttributeSafe(comptime .wrap("autocorrect")) orelse return true;
+    return !std.ascii.eqlIgnoreCase(value, "off");
+}
+
+pub fn setAutocorrect(self: *HtmlElement, value: bool, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(comptime .wrap("autocorrect"), .wrap(if (value) "on" else "off"), frame);
+}
+
 // accessKeyLabel: the UA-assigned shortcut for a valid (single character)
 // accesskey, or the empty string. We report an Alt+ chord like Chromium.
 pub fn getAccessKeyLabel(self: *HtmlElement, frame: *Frame) ![]const u8 {
@@ -734,7 +800,10 @@ const InnerTextState = struct {
 const ChildFilter = enum { none, select, optgroup };
 
 fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Error!void {
-    const el = self.asElement();
+    return collectElementInnerText(self.asElement(), state);
+}
+
+fn collectElementInnerText(el: *Element, state: *InnerTextState) std.Io.Writer.Error!void {
     const self_tag = el.getTag();
 
     // special filtering type applied to children based on the tag
@@ -766,6 +835,10 @@ fn collectInnerText(self: *HtmlElement, state: *InnerTextState) std.Io.Writer.Er
                 const e = child.subtype(Node.Element);
                 switch (e._type) {
                     .svg => {},
+                    // Rendered inline, like any text.
+                    .mathml => if (child_filter == .none and !state.style_manager.hasDisplayNone(e)) {
+                        try collectElementInnerText(e, state);
+                    },
                     .html => {
                         const tag = e.getTag();
                         switch (child_filter) {
@@ -1087,18 +1160,41 @@ fn renderedTextFragment(document: *const Node.Document, value: []const u8, frame
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(HtmlElement);
+    const forward = Element.Forward(HtmlElement);
 
     pub const Meta = struct {
         pub const name = "HTMLElement";
+        pub const constructor_after = "focusGroupStart";
         pub var class_id: bridge.ClassId = undefined;
     };
 
     const reflect = Element.Reflect(HtmlElement);
-    pub const inputMode = reflect.enumerated("inputmode", &.{ "none", "text", "tel", "url", "email", "numeric", "decimal", "search" }, .{});
-    pub const enterKeyHint = reflect.enumerated("enterkeyhint", &.{ "enter", "done", "go", "next", "previous", "search", "send" }, .{});
 
     pub const constructor = bridge.constructor(HtmlElement.construct, .{ .new_target = true });
+
+    pub const title = bridge.accessor(HtmlElement.getTitle, HtmlElement.setTitle, .{ .ce_reactions = true });
+    pub const lang = bridge.accessor(HtmlElement.getLang, HtmlElement.setLang, .{ .ce_reactions = true });
+    pub const translate = bridge.accessor(HtmlElement.getTranslate, HtmlElement.setTranslate, .{ .ce_reactions = true });
+    pub const dir = reflect.enumerated("dir", &.{ "ltr", "rtl", "auto" }, .{});
+    pub const hidden = bridge.accessor(HtmlElement.getHidden, HtmlElement.setHidden, .{ .ce_reactions = true });
+    pub const inert = bridge.accessor(HtmlElement.getInert, HtmlElement.setInert, .{ .ce_reactions = true });
+    pub const accessKey = bridge.accessor(HtmlElement.getAccessKey, HtmlElement.setAccessKey, .{ .ce_reactions = true });
+    pub const draggable = bridge.accessor(HtmlElement.getDraggable, HtmlElement.setDraggable, .{ .ce_reactions = true });
+    pub const spellcheck = bridge.accessor(HtmlElement.getSpellcheck, HtmlElement.setSpellcheck, .{ .ce_reactions = true });
+    pub const autocapitalize = bridge.accessor(HtmlElement.getAutocapitalize, HtmlElement.setAutocapitalize, .{ .ce_reactions = true });
+    pub const editContext = bridge.accessor(HtmlElement.getEditContext, HtmlElement.setEditContext, .{});
+    pub const contentEditable = bridge.accessor(HtmlElement.getContentEditable, HtmlElement.setContentEditable, .{ .ce_reactions = true });
+    pub const enterKeyHint = reflect.enumerated("enterkeyhint", &.{ "enter", "done", "go", "next", "previous", "search", "send" }, .{});
     pub const upgrade_constructor = bridge.constructor(HtmlElement.upgradeConstruct, .{});
+    pub const isContentEditable = bridge.accessor(HtmlElement.getIsContentEditable, null, .{});
+    pub const inputMode = reflect.enumerated("inputmode", &.{ "none", "text", "tel", "url", "email", "numeric", "decimal", "search" }, .{});
+    pub const virtualKeyboardPolicy = reflect.enumerated("virtualkeyboardpolicy", &.{ "auto", "manual" }, .{});
+    pub const offsetParent = bridge.accessor(forward.getOffsetParent, null, .{});
+    pub const offsetTop = bridge.accessor(forward.getOffsetTop, null, .{});
+    pub const offsetLeft = bridge.accessor(forward.getOffsetLeft, null, .{});
+    pub const offsetWidth = bridge.accessor(forward.getOffsetWidth, null, .{});
+    pub const offsetHeight = bridge.accessor(forward.getOffsetHeight, null, .{});
+    pub const popover = bridge.accessor(HtmlElement.getPopover, HtmlElement.setPopover, .{ .ce_reactions = true });
 
     pub const innerText = bridge.accessor(_innerText, _setInnerText, .{ .ce_reactions = true });
     fn _innerText(self: *HtmlElement, frame: *Frame) ![]const u8 {
@@ -1110,38 +1206,14 @@ pub const JsApi = struct {
         // `[LegacyNullToEmptyString]`: a JS null becomes "", not "null".
         return self.setInnerText(if (value.isNull()) "" else try value.toZig([]const u8), frame);
     }
+
     pub const outerText = bridge.accessor(_innerText, _setOuterText, .{ .ce_reactions = true });
     fn _setOuterText(self: *HtmlElement, value: js.Value, frame: *Frame) !void {
         return self.setOuterText(if (value.isNull()) "" else try value.toZig([]const u8), frame);
     }
-    pub const click = bridge.function(HtmlElement.click, .{});
-    pub const attachInternals = bridge.function(HtmlElement.attachInternals, .{});
 
-    pub const accessKey = bridge.accessor(HtmlElement.getAccessKey, HtmlElement.setAccessKey, .{ .ce_reactions = true });
-    pub const autofocus = bridge.accessor(HtmlElement.getAutofocus, HtmlElement.setAutofocus, .{ .ce_reactions = true });
-    pub const dir = reflect.enumerated("dir", &.{ "ltr", "rtl", "auto" }, .{});
-    pub const draggable = bridge.accessor(HtmlElement.getDraggable, HtmlElement.setDraggable, .{ .ce_reactions = true });
-    pub const hidden = bridge.accessor(HtmlElement.getHidden, HtmlElement.setHidden, .{ .ce_reactions = true });
-    pub const inert = bridge.accessor(HtmlElement.getInert, HtmlElement.setInert, .{ .ce_reactions = true });
-    pub const translate = bridge.accessor(HtmlElement.getTranslate, HtmlElement.setTranslate, .{ .ce_reactions = true });
-    pub const accessKeyLabel = bridge.accessor(HtmlElement.getAccessKeyLabel, null, .{});
-    pub const popover = bridge.accessor(HtmlElement.getPopover, HtmlElement.setPopover, .{ .ce_reactions = true });
-    pub const showPopover = bridge.function(HtmlElement.showPopover, .{});
-    pub const hidePopover = bridge.function(HtmlElement.hidePopover, .{});
-    pub const togglePopover = bridge.function(HtmlElement.togglePopover, .{});
-    pub const contentEditable = bridge.accessor(HtmlElement.getContentEditable, HtmlElement.setContentEditable, .{ .ce_reactions = true });
-    pub const isContentEditable = bridge.accessor(HtmlElement.getIsContentEditable, null, .{});
-    pub const lang = bridge.accessor(HtmlElement.getLang, HtmlElement.setLang, .{ .ce_reactions = true });
-    pub const nonce = bridge.accessor(HtmlElement.getNonce, HtmlElement.setNonce, .{ .ce_reactions = true });
-    pub const tabIndex = bridge.accessor(HtmlElement.getTabIndex, HtmlElement.setTabIndex, .{ .ce_reactions = true });
-    pub const title = bridge.accessor(HtmlElement.getTitle, HtmlElement.setTitle, .{ .ce_reactions = true });
-
+    pub const writingSuggestions = bridge.accessor(HtmlElement.getWritingSuggestions, HtmlElement.setWritingSuggestions, .{ .ce_reactions = true });
     pub const onabort = EventTarget.handlerAccessor(HtmlElement, "abort");
-    pub const onanimationcancel = EventTarget.handlerAccessor(HtmlElement, "animationcancel");
-    pub const onanimationend = EventTarget.handlerAccessor(HtmlElement, "animationend");
-    pub const onanimationiteration = EventTarget.handlerAccessor(HtmlElement, "animationiteration");
-    pub const onanimationstart = EventTarget.handlerAccessor(HtmlElement, "animationstart");
-    pub const onauxclick = EventTarget.handlerAccessor(HtmlElement, "auxclick");
     pub const onbeforeinput = EventTarget.handlerAccessor(HtmlElement, "beforeinput");
     pub const onbeforematch = EventTarget.handlerAccessor(HtmlElement, "beforematch");
     pub const onbeforetoggle = EventTarget.handlerAccessor(HtmlElement, "beforetoggle");
@@ -1157,9 +1229,7 @@ pub const JsApi = struct {
     pub const oncontextlost = EventTarget.handlerAccessor(HtmlElement, "contextlost");
     pub const oncontextmenu = EventTarget.handlerAccessor(HtmlElement, "contextmenu");
     pub const oncontextrestored = EventTarget.handlerAccessor(HtmlElement, "contextrestored");
-    pub const oncopy = EventTarget.handlerAccessor(HtmlElement, "copy");
     pub const oncuechange = EventTarget.handlerAccessor(HtmlElement, "cuechange");
-    pub const oncut = EventTarget.handlerAccessor(HtmlElement, "cut");
     pub const ondblclick = EventTarget.handlerAccessor(HtmlElement, "dblclick");
     pub const ondrag = EventTarget.handlerAccessor(HtmlElement, "drag");
     pub const ondragend = EventTarget.handlerAccessor(HtmlElement, "dragend");
@@ -1174,9 +1244,6 @@ pub const JsApi = struct {
     pub const onerror = EventTarget.handlerAccessor(HtmlElement, "error");
     pub const onfocus = EventTarget.handlerAccessor(HtmlElement, "focus");
     pub const onformdata = EventTarget.handlerAccessor(HtmlElement, "formdata");
-    pub const onfullscreenchange = EventTarget.handlerAccessor(HtmlElement, "fullscreenchange");
-    pub const onfullscreenerror = EventTarget.handlerAccessor(HtmlElement, "fullscreenerror");
-    pub const ongotpointercapture = EventTarget.handlerAccessor(HtmlElement, "gotpointercapture");
     pub const oninput = EventTarget.handlerAccessor(HtmlElement, "input");
     pub const oninvalid = EventTarget.handlerAccessor(HtmlElement, "invalid");
     pub const onkeydown = EventTarget.handlerAccessor(HtmlElement, "keydown");
@@ -1186,7 +1253,6 @@ pub const JsApi = struct {
     pub const onloadeddata = EventTarget.handlerAccessor(HtmlElement, "loadeddata");
     pub const onloadedmetadata = EventTarget.handlerAccessor(HtmlElement, "loadedmetadata");
     pub const onloadstart = EventTarget.handlerAccessor(HtmlElement, "loadstart");
-    pub const onlostpointercapture = EventTarget.handlerAccessor(HtmlElement, "lostpointercapture");
     pub const onmousedown = EventTarget.handlerAccessor(HtmlElement, "mousedown");
     pub const onmouseenter = EventTarget.handlerAccessor(HtmlElement, "mouseenter");
     pub const onmouseleave = EventTarget.handlerAccessor(HtmlElement, "mouseleave");
@@ -1194,19 +1260,10 @@ pub const JsApi = struct {
     pub const onmouseout = EventTarget.handlerAccessor(HtmlElement, "mouseout");
     pub const onmouseover = EventTarget.handlerAccessor(HtmlElement, "mouseover");
     pub const onmouseup = EventTarget.handlerAccessor(HtmlElement, "mouseup");
-    pub const onpaste = EventTarget.handlerAccessor(HtmlElement, "paste");
+    pub const onmousewheel = EventTarget.handlerAccessor(HtmlElement, "mousewheel");
     pub const onpause = EventTarget.handlerAccessor(HtmlElement, "pause");
     pub const onplay = EventTarget.handlerAccessor(HtmlElement, "play");
     pub const onplaying = EventTarget.handlerAccessor(HtmlElement, "playing");
-    pub const onpointercancel = EventTarget.handlerAccessor(HtmlElement, "pointercancel");
-    pub const onpointerdown = EventTarget.handlerAccessor(HtmlElement, "pointerdown");
-    pub const onpointerenter = EventTarget.handlerAccessor(HtmlElement, "pointerenter");
-    pub const onpointerleave = EventTarget.handlerAccessor(HtmlElement, "pointerleave");
-    pub const onpointermove = EventTarget.handlerAccessor(HtmlElement, "pointermove");
-    pub const onpointerout = EventTarget.handlerAccessor(HtmlElement, "pointerout");
-    pub const onpointerover = EventTarget.handlerAccessor(HtmlElement, "pointerover");
-    pub const onpointerrawupdate = EventTarget.handlerAccessor(HtmlElement, "pointerrawupdate");
-    pub const onpointerup = EventTarget.handlerAccessor(HtmlElement, "pointerup");
     pub const onprogress = EventTarget.handlerAccessor(HtmlElement, "progress");
     pub const onratechange = EventTarget.handlerAccessor(HtmlElement, "ratechange");
     pub const onreset = EventTarget.handlerAccessor(HtmlElement, "reset");
@@ -1217,21 +1274,66 @@ pub const JsApi = struct {
     pub const onseeked = EventTarget.handlerAccessor(HtmlElement, "seeked");
     pub const onseeking = EventTarget.handlerAccessor(HtmlElement, "seeking");
     pub const onselect = EventTarget.handlerAccessor(HtmlElement, "select");
-    pub const onselectionchange = EventTarget.handlerAccessor(HtmlElement, "selectionchange");
-    pub const onselectstart = EventTarget.handlerAccessor(HtmlElement, "selectstart");
     pub const onslotchange = EventTarget.handlerAccessor(HtmlElement, "slotchange");
     pub const onstalled = EventTarget.handlerAccessor(HtmlElement, "stalled");
     pub const onsubmit = EventTarget.handlerAccessor(HtmlElement, "submit");
     pub const onsuspend = EventTarget.handlerAccessor(HtmlElement, "suspend");
     pub const ontimeupdate = EventTarget.handlerAccessor(HtmlElement, "timeupdate");
     pub const ontoggle = EventTarget.handlerAccessor(HtmlElement, "toggle");
-    pub const ontransitioncancel = EventTarget.handlerAccessor(HtmlElement, "transitioncancel");
-    pub const ontransitionend = EventTarget.handlerAccessor(HtmlElement, "transitionend");
-    pub const ontransitionrun = EventTarget.handlerAccessor(HtmlElement, "transitionrun");
-    pub const ontransitionstart = EventTarget.handlerAccessor(HtmlElement, "transitionstart");
     pub const onvolumechange = EventTarget.handlerAccessor(HtmlElement, "volumechange");
     pub const onwaiting = EventTarget.handlerAccessor(HtmlElement, "waiting");
+    pub const onwebkitanimationend = EventTarget.handlerAccessor(HtmlElement, "webkitanimationend");
+    pub const onwebkitanimationiteration = EventTarget.handlerAccessor(HtmlElement, "webkitanimationiteration");
+    pub const onwebkitanimationstart = EventTarget.handlerAccessor(HtmlElement, "webkitanimationstart");
+    pub const onwebkittransitionend = EventTarget.handlerAccessor(HtmlElement, "webkittransitionend");
     pub const onwheel = EventTarget.handlerAccessor(HtmlElement, "wheel");
+    pub const onauxclick = EventTarget.handlerAccessor(HtmlElement, "auxclick");
+    pub const ongotpointercapture = EventTarget.handlerAccessor(HtmlElement, "gotpointercapture");
+    pub const onlostpointercapture = EventTarget.handlerAccessor(HtmlElement, "lostpointercapture");
+    pub const onpointerdown = EventTarget.handlerAccessor(HtmlElement, "pointerdown");
+    pub const onpointermove = EventTarget.handlerAccessor(HtmlElement, "pointermove");
+    pub const onpointerup = EventTarget.handlerAccessor(HtmlElement, "pointerup");
+    pub const onpointercancel = EventTarget.handlerAccessor(HtmlElement, "pointercancel");
+    pub const onpointerover = EventTarget.handlerAccessor(HtmlElement, "pointerover");
+    pub const onpointerout = EventTarget.handlerAccessor(HtmlElement, "pointerout");
+    pub const onpointerenter = EventTarget.handlerAccessor(HtmlElement, "pointerenter");
+    pub const onpointerleave = EventTarget.handlerAccessor(HtmlElement, "pointerleave");
+    pub const onselectstart = EventTarget.handlerAccessor(HtmlElement, "selectstart");
+    pub const onselectionchange = EventTarget.handlerAccessor(HtmlElement, "selectionchange");
+    pub const onanimationcancel = EventTarget.handlerAccessor(HtmlElement, "animationcancel");
+    pub const onanimationend = EventTarget.handlerAccessor(HtmlElement, "animationend");
+    pub const onanimationiteration = EventTarget.handlerAccessor(HtmlElement, "animationiteration");
+    pub const onanimationstart = EventTarget.handlerAccessor(HtmlElement, "animationstart");
+    pub const ontransitionrun = EventTarget.handlerAccessor(HtmlElement, "transitionrun");
+    pub const ontransitionstart = EventTarget.handlerAccessor(HtmlElement, "transitionstart");
+    pub const ontransitionend = EventTarget.handlerAccessor(HtmlElement, "transitionend");
+    pub const ontransitioncancel = EventTarget.handlerAccessor(HtmlElement, "transitioncancel");
+
+    // Chrome's non-standard GlobalEventHandlers.
+    pub const onbeforexrselect = EventTarget.handlerAccessor(HtmlElement, "beforexrselect");
+
+    pub const oncopy = EventTarget.handlerAccessor(HtmlElement, "copy");
+    pub const oncut = EventTarget.handlerAccessor(HtmlElement, "cut");
+    pub const onpaste = EventTarget.handlerAccessor(HtmlElement, "paste");
+    pub const dataset = bridge.accessor(forward.getDataset, null, .{});
+    pub const nonce = bridge.accessor(HtmlElement.getNonce, HtmlElement.setNonce, .{ .ce_reactions = true });
+    pub const autofocus = bridge.accessor(HtmlElement.getAutofocus, HtmlElement.setAutofocus, .{ .ce_reactions = true });
+    pub const tabIndex = bridge.accessor(HtmlElement.getTabIndex, HtmlElement.setTabIndex, .{ .ce_reactions = true });
+    pub const style = bridge.accessor(forward.getOrCreateStyle, forward.setStyle, .{ .ce_reactions = true });
+    pub const attributeStyleMap = bridge.accessor(forward.attributeStyleMap, null, .{});
+    pub const attachInternals = bridge.function(HtmlElement.attachInternals, .{});
+    pub const blur = bridge.function(forward.blur, .{});
+    pub const click = bridge.function(HtmlElement.click, .{});
+    pub const focus = bridge.function(forward.focus, .{});
+    pub const hidePopover = bridge.function(HtmlElement.hidePopover, .{});
+    pub const showPopover = bridge.function(HtmlElement.showPopover, .{});
+    pub const togglePopover = bridge.function(HtmlElement.togglePopover, .{});
+    pub const autocorrect = bridge.accessor(HtmlElement.getAutocorrect, HtmlElement.setAutocorrect, .{ .ce_reactions = true });
+    pub const onscrollsnapchange = EventTarget.handlerAccessor(HtmlElement, "scrollsnapchange");
+    pub const onscrollsnapchanging = EventTarget.handlerAccessor(HtmlElement, "scrollsnapchanging");
+    pub const focusGroup = bridge.accessor(forward.getFocusGroup, forward.setFocusGroup, .{ .ce_reactions = true });
+    pub const focusGroupStart = reflect.boolean("focusgroupstart");
+    pub const onpointerrawupdate = EventTarget.handlerAccessor(HtmlElement, "pointerrawupdate");
 };
 
 pub const Build = struct {
@@ -1272,4 +1374,7 @@ test "WebApi: HTMLElement.props" {
 }
 test "WebApi: HTMLElement.contenteditable" {
     try testing.htmlRunner("element/html/contenteditable.html", .{});
+}
+test "WebApi: HTMLElement chrome members" {
+    try testing.htmlRunner("element/html/chrome_members.html", .{});
 }

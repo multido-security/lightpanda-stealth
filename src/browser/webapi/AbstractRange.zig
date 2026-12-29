@@ -23,8 +23,10 @@ const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
 
 const Node = @import("Node.zig");
+const Element = @import("Element.zig");
 const Range = @import("Range.zig");
 const StaticRange = @import("StaticRange.zig");
+const OpaqueRange = @import("OpaqueRange.zig");
 
 const AbstractRange = @This();
 
@@ -47,8 +49,8 @@ pub fn acquireRef(self: *AbstractRange) void {
 }
 
 pub fn deinit(self: *AbstractRange, page: *Page) void {
-    // StaticRanges are never registered in the live-range list
-    if (self._type != .static_range) {
+    // Only a Range is registered in the live-range list
+    if (self._type == .range) {
         if (page.findFrameByLoaderId(self._frame_loader_id)) |frame| {
             frame._live_ranges.remove(&self._range_link);
         }
@@ -63,6 +65,7 @@ pub fn releaseRef(self: *AbstractRange, page: *Page) void {
 pub const Type = union(enum) {
     range: *Range,
     static_range: *StaticRange,
+    opaque_range: *OpaqueRange,
 };
 
 pub fn as(self: *AbstractRange, comptime T: type) *T {
@@ -73,6 +76,7 @@ pub fn is(self: *AbstractRange, comptime T: type) ?*T {
     switch (self._type) {
         .range => |r| return if (T == Range) r else null,
         .static_range => |sr| return if (T == StaticRange) sr else null,
+        .opaque_range => |r| return if (T == OpaqueRange) r else null,
     }
 }
 
@@ -287,6 +291,27 @@ pub fn updateForSplitText(self: *AbstractRange, target: *Node, new_node: *Node, 
     }
 }
 
+/// normalize() steps 6.1-6.4: a boundary in, or just before, the Text node
+/// `current` that merges into `node`, whose data was `length` long before it.
+pub fn updateForNormalize(self: *AbstractRange, node: *Node, current: *Node, parent: *Node, current_index: u32, length: u32) void {
+    if (self._start_container == current) {
+        self._start_container = node;
+        self._start_offset += length;
+    }
+    if (self._end_container == current) {
+        self._end_container = node;
+        self._end_offset += length;
+    }
+    if (self._start_container == parent and self._start_offset == current_index) {
+        self._start_container = node;
+        self._start_offset = length;
+    }
+    if (self._end_container == parent and self._end_offset == current_index) {
+        self._end_container = node;
+        self._end_offset = length;
+    }
+}
+
 /// Update this range's boundaries after a node insertion.
 pub fn updateForNodeInsertion(self: *AbstractRange, parent: *Node, child_index: u32) void {
     if (self._start_container == parent and self._start_offset > child_index) {
@@ -336,9 +361,32 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const startContainer = bridge.accessor(AbstractRange.getStartContainer, null, .{});
-    pub const startOffset = bridge.accessor(AbstractRange.getStartOffset, null, .{});
-    pub const endContainer = bridge.accessor(AbstractRange.getEndContainer, null, .{});
-    pub const endOffset = bridge.accessor(AbstractRange.getEndOffset, null, .{});
-    pub const collapsed = bridge.accessor(AbstractRange.getCollapsed, null, .{});
+    // An OpaqueRange's offsets follow its element's value. Its containers
+    // aren't exposed: they're NodeRange's.
+
+    fn syncOpaque(self: *AbstractRange) void {
+        const range = self.is(OpaqueRange) orelse return;
+        const element = range._element;
+        const value = if (element.is(Element.Html.Input)) |input| input.getValue() else if (element.is(Element.Html.TextArea)) |textarea| textarea.getValue() else return;
+        range.sync(value);
+    }
+
+    fn _startOffset(self: *AbstractRange) u32 {
+        syncOpaque(self);
+        return self._start_offset;
+    }
+
+    fn _endOffset(self: *AbstractRange) u32 {
+        syncOpaque(self);
+        return self._end_offset;
+    }
+
+    fn _collapsed(self: *AbstractRange) bool {
+        syncOpaque(self);
+        return self.getCollapsed();
+    }
+
+    pub const startOffset = bridge.accessor(_startOffset, null, .{});
+    pub const endOffset = bridge.accessor(_endOffset, null, .{});
+    pub const collapsed = bridge.accessor(_collapsed, null, .{});
 };

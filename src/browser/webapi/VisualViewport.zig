@@ -18,6 +18,7 @@
 
 const js = @import("../js/js.zig");
 const Frame = @import("../Frame.zig");
+const Layout = @import("../layout/Layout.zig");
 const EventTarget = @import("EventTarget.zig");
 
 const VisualViewport = @This();
@@ -38,12 +39,15 @@ fn getPageTop(_: *const VisualViewport, frame: *Frame) u32 {
     return frame.window.getScrollY();
 }
 
-pub fn getWidth(_: *const VisualViewport, frame: *Frame) u32 {
-    return frame.page.getViewport().width;
+/// The viewport less its scrollbars, as documentElement.clientWidth.
+pub fn getWidth(_: *const VisualViewport, frame: *Frame) f64 {
+    if (Layout.of(frame)) |l| return @round(l.icb_w);
+    return @floatFromInt(frame.page.getViewport().width);
 }
 
-pub fn getHeight(_: *const VisualViewport, frame: *Frame) u32 {
-    return frame.page.getViewport().height;
+pub fn getHeight(_: *const VisualViewport, frame: *Frame) f64 {
+    if (Layout.of(frame)) |l| return @round(l.icb_h);
+    return @floatFromInt(frame.page.getViewport().height);
 }
 
 pub const JsApi = struct {
@@ -56,11 +60,14 @@ pub const JsApi = struct {
 
     // Static viewport properties for headless browser
     // No pinch-zoom or mobile viewport, so values are straightforward
-    pub const offsetLeft = bridge.property(0, .{ .template = false });
-    pub const offsetTop = bridge.property(0, .{ .template = false });
+    pub const offsetLeft = bridge.fixed(0, .{});
+    pub const offsetTop = bridge.fixed(0, .{});
     pub const pageLeft = bridge.accessor(VisualViewport.getPageLeft, null, .{});
     pub const pageTop = bridge.accessor(VisualViewport.getPageTop, null, .{});
     pub const width = bridge.accessor(VisualViewport.getWidth, null, .{});
     pub const height = bridge.accessor(VisualViewport.getHeight, null, .{});
-    pub const scale = bridge.property(1.0, .{ .template = false });
+    pub const scale = bridge.fixed(1.0, .{});
+    pub const onresize = EventTarget.handlerAccessor(VisualViewport, "resize");
+    pub const onscroll = EventTarget.handlerAccessor(VisualViewport, "scroll");
+    pub const onscrollend = EventTarget.handlerAccessor(VisualViewport, "scrollend");
 };

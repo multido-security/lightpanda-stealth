@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
+const Page = @import("../../Page.zig");
 
 const Event = @import("../Event.zig");
 const MouseEvent = @import("MouseEvent.zig");
@@ -66,14 +67,21 @@ _twist: i32,
 _altitude_angle: f64,
 _azimuth_angle: f64,
 _is_primary: bool,
+_persistent_device_id: i32 = 0,
+// given in the init dictionary; each holds a reference
+_coalesced_events: []const *PointerEvent = &.{},
+_predicted_events: []const *PointerEvent = &.{},
 
 const PointerEventOptions = struct {
     altitudeAngle: f64 = std.math.pi / 2.0,
     azimuthAngle: f64 = 0.0,
+    coalescedEvents: []const *PointerEvent = &.{},
     height: f64 = 1.0,
     isPrimary: bool = false,
+    persistentDeviceId: i32 = 0,
     pointerId: i32 = 0,
     pointerType: []const u8 = "",
+    predictedEvents: []const *PointerEvent = &.{},
     pressure: f64 = 0.0,
     tangentialPressure: f64 = 0.0,
     tiltX: i32 = 0,
@@ -133,6 +141,9 @@ fn initWithTrusted(typ: []const u8, _opts: ?Options, trusted: bool, frame: *Fram
             ._tilt_y = opts.tiltY,
             ._twist = opts.twist,
             ._altitude_angle = opts.altitudeAngle,
+            ._persistent_device_id = opts.persistentDeviceId,
+            ._coalesced_events = try holdEvents(arena.allocator(), opts.coalescedEvents),
+            ._predicted_events = try holdEvents(arena.allocator(), opts.predictedEvents),
             ._azimuth_angle = opts.azimuthAngle,
             ._is_primary = opts.isPrimary,
         },
@@ -140,6 +151,19 @@ fn initWithTrusted(typ: []const u8, _opts: ?Options, trusted: bool, frame: *Fram
 
     Event.populatePrototypes(event, opts, trusted);
     return event;
+}
+
+fn holdEvents(allocator: std.mem.Allocator, events: []const *PointerEvent) ![]const *PointerEvent {
+    if (events.len == 0) return &.{};
+    const held = try allocator.dupe(*PointerEvent, events);
+    for (held) |event| event.asEvent().acquireRef();
+    return held;
+}
+
+pub fn deinit(self: *PointerEvent, page: *Page) void {
+    for ([_][]const *PointerEvent{ self._coalesced_events, self._predicted_events }) |list| {
+        for (list) |event| event.asEvent().releaseRef(page);
+    }
 }
 
 pub fn asEvent(self: *PointerEvent) *Event {
@@ -150,7 +174,7 @@ fn getPointerId(self: *const PointerEvent) i32 {
     return self._pointer_id;
 }
 
-fn getPointerType(self: *const PointerEvent) []const u8 {
+pub fn getPointerType(self: *const PointerEvent) []const u8 {
     return self._pointer_type.toString();
 }
 
@@ -194,27 +218,59 @@ fn getIsPrimary(self: *const PointerEvent) bool {
     return self._is_primary;
 }
 
+fn getPersistentDeviceId(self: *const PointerEvent) i32 {
+    return self._persistent_device_id;
+}
+
+fn eventArray(events: []const *PointerEvent, frame: *Frame) !js.Array {
+    const array = frame.js.local.?.newArray(@intCast(events.len));
+    for (events, 0..) |event, i| {
+        _ = try array.set(@intCast(i), event, .{});
+    }
+    return array;
+}
+
+// A trusted pointermove stands for the moves coalesced into it: here, only
+// itself. A script's event has what its init dictionary gave.
+fn getCoalescedEvents(self: *PointerEvent, frame: *Frame) !js.Array {
+    const event = self._proto._proto._proto;
+    if (!event._is_trusted) return eventArray(self._coalesced_events, frame);
+    const typ = event.getType();
+    const coalesces = std.mem.eql(u8, typ, "pointermove") or std.mem.eql(u8, typ, "pointerrawupdate");
+    if (!coalesces) return eventArray(&.{}, frame);
+    return eventArray(&.{self}, frame);
+}
+
+fn getPredictedEvents(self: *PointerEvent, frame: *Frame) !js.Array {
+    return eventArray(self._predicted_events, frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(PointerEvent);
 
     pub const Meta = struct {
         pub const name = "PointerEvent";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "getPredictedEvents";
     };
 
     pub const constructor = bridge.constructor(PointerEvent.init, .{});
+
     pub const pointerId = bridge.accessor(PointerEvent.getPointerId, null, .{});
-    pub const pointerType = bridge.accessor(PointerEvent.getPointerType, null, .{});
     pub const width = bridge.accessor(PointerEvent.getWidth, null, .{});
     pub const height = bridge.accessor(PointerEvent.getHeight, null, .{});
     pub const pressure = bridge.accessor(PointerEvent.getPressure, null, .{});
-    pub const tangentialPressure = bridge.accessor(PointerEvent.getTangentialPressure, null, .{});
     pub const tiltX = bridge.accessor(PointerEvent.getTiltX, null, .{});
     pub const tiltY = bridge.accessor(PointerEvent.getTiltY, null, .{});
-    pub const twist = bridge.accessor(PointerEvent.getTwist, null, .{});
-    pub const altitudeAngle = bridge.accessor(PointerEvent.getAltitudeAngle, null, .{});
     pub const azimuthAngle = bridge.accessor(PointerEvent.getAzimuthAngle, null, .{});
+    pub const altitudeAngle = bridge.accessor(PointerEvent.getAltitudeAngle, null, .{});
+    pub const tangentialPressure = bridge.accessor(PointerEvent.getTangentialPressure, null, .{});
+    pub const twist = bridge.accessor(PointerEvent.getTwist, null, .{});
+    pub const pointerType = bridge.accessor(PointerEvent.getPointerType, null, .{});
     pub const isPrimary = bridge.accessor(PointerEvent.getIsPrimary, null, .{});
+    pub const persistentDeviceId = bridge.accessor(PointerEvent.getPersistentDeviceId, null, .{});
+    pub const getPredictedEvents = bridge.function(PointerEvent.getPredictedEvents, .{});
+    pub const getCoalescedEvents = bridge.function(PointerEvent.getCoalescedEvents, .{});
 };
 
 const testing = @import("../../../testing.zig");

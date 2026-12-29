@@ -93,18 +93,22 @@ const PaymentOptions = struct {
 
 pub fn init(
     method_data: []const PaymentMethodData,
-    details: PaymentDetailsInit,
+    details_: ?PaymentDetailsInit,
     options_: ?PaymentOptions,
     exec: *const Execution,
 ) !*PaymentRequest {
     // Chrome's order decides which error a multiply-invalid request throws.
-    if (details.id) |id| {
+    if (details_) |details| if (details.id) |id| {
         try validateLength(id, exec);
-    }
+    };
 
     if (method_data.len == 0) {
-        return exec.js.typeError("At least one payment method is required");
+        return exec.js.fail(error.TypeError, "At least one payment method is required", .{});
     }
+    // Optional in the IDL, so the constructor's length is 1, yet required.
+    const details = details_ orelse {
+        return exec.js.fail(error.TypeError, "required member details is undefined.", .{});
+    };
     try validateListLength(method_data.len, exec);
     for (method_data, 0..) |md, i| {
         try validateMethod(md.supportedMethods, exec);
@@ -339,18 +343,16 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(PaymentRequest.init, .{});
 
-    pub const show = bridge.function(PaymentRequest.show, .{});
-    pub const abort = bridge.function(PaymentRequest.abort, .{});
-    pub const canMakePayment = bridge.function(PaymentRequest.canMakePayment, .{});
-    pub const hasEnrolledInstrument = bridge.function(PaymentRequest.hasEnrolledInstrument, .{});
-
     pub const id = bridge.accessor(getId, null, .{});
     pub const shippingAddress = bridge.accessor(getShippingAddress, null, .{});
     pub const shippingOption = bridge.accessor(getShippingOption, null, .{});
     pub const shippingType = bridge.accessor(getShippingType, null, .{});
-
     pub const onshippingaddresschange = EventTarget.handlerAccessor(PaymentRequest, "shippingaddresschange");
     pub const onshippingoptionchange = EventTarget.handlerAccessor(PaymentRequest, "shippingoptionchange");
+    pub const abort = bridge.function(PaymentRequest.abort, .{});
+    pub const canMakePayment = bridge.function(PaymentRequest.canMakePayment, .{});
+    pub const hasEnrolledInstrument = bridge.function(PaymentRequest.hasEnrolledInstrument, .{});
+    pub const show = bridge.function(PaymentRequest.show, .{});
     pub const onpaymentmethodchange = EventTarget.handlerAccessor(PaymentRequest, "paymentmethodchange");
 };
 

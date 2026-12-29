@@ -25,6 +25,7 @@ const Factory = @import("../../../Factory.zig");
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
 const TreeWalker = @import("../../TreeWalker.zig");
+const NodeList = @import("../../collections/NodeList.zig");
 
 const HtmlElement = @import("../Html.zig");
 
@@ -111,16 +112,24 @@ pub const LabelByForIndex = struct {
 };
 
 /// The `<label>` elements whose labeled control is `control`, in tree order.
-pub fn getControlLabels(control: *Element, frame: *Frame) !js.Array {
-    const local = frame.js.local orelse return error.NotHandled;
-    var arr = local.newArray(0);
-    var idx: u32 = 0;
+// A control's `labels`: one live NodeList for the control's life.
+pub fn labelsList(control: *Element, frame: *Frame) !js.Value {
+    return control.asNode().cachedCollection("labels", "", makeLabelsList, .{ control, frame }, frame);
+}
+
+fn makeLabelsList(control: *Element, frame: *Frame) !*NodeList {
+    return frame._factory.create(NodeList{ ._data = .{ .labels = control } });
+}
+
+// The labels of `control`, in tree order.
+pub fn controlLabels(control: *Element, allocator: std.mem.Allocator) ![]*Element {
+    var list: std.ArrayList(*Element) = .empty;
 
     // Like Chrome: a control outside a document or shadow tree has no labels,
     // not even a wrapping one.
     const node = control.asNode();
     if (!node.isConnected() and !node.isInShadowTree()) {
-        return arr;
+        return list.items;
     }
 
     const root = node.getRootNode(.{});
@@ -135,38 +144,24 @@ pub fn getControlLabels(control: *Element, frame: *Frame) !js.Array {
     if (by_id) {
         var it = TreeWalker.Full.ElementsOf(Label).init(root, .{});
         while (it.next()) |label| {
-            if (label.getControl() != control) {
-                continue;
+            if (label.getControl() == control) {
+                try list.append(allocator, label.asElement());
             }
-            _ = try arr.set(idx, label.asElement(), .{});
-            idx += 1;
         }
-        return arr;
+        return list.items;
     }
 
-    // Otherwise only ancestor labels can apply. Count first so nested labels
-    // land outermost-first, i.e. in tree order.
-    var count: u32 = 0;
+    // Otherwise only ancestor labels can apply, found innermost first and
+    // reversed into tree order.
     var current: ?*Node = node._parent;
     while (current) |n| : (current = n._parent) {
         const label = n.is(Label) orelse continue;
         if (label.getControl() == control) {
-            count += 1;
+            try list.append(allocator, label.asElement());
         }
     }
-
-    idx = count;
-    current = node._parent;
-    while (current) |n| : (current = n._parent) {
-        const label = n.is(Label) orelse continue;
-        if (label.getControl() != control) {
-            continue;
-        }
-        idx -= 1;
-        _ = try arr.set(idx, label.asElement(), .{});
-    }
-
-    return arr;
+    std.mem.reverse(*Element, list.items);
+    return list.items;
 }
 
 pub const JsApi = struct {

@@ -39,7 +39,9 @@ pub fn parseFromString(
     mime_type: []const u8,
 ) !*Document {
     const frame = self._frame;
-    const target_mime = std.meta.stringToEnum(SupportedType, mime_type) orelse return error.TypeError;
+    const target_mime = std.meta.stringToEnum(SupportedType, mime_type) orelse {
+        return frame.js.fail(error.TypeError, "The provided value '{s}' is not a valid enum value of type SupportedType.", .{mime_type});
+    };
 
     switch (target_mime) {
         .@"text/html" => {

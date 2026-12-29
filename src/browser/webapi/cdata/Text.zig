@@ -91,7 +91,9 @@ pub fn splitText(self: *Text, offset: usize, frame: *Frame) !*Text {
 
     const data = cdata._data.str();
 
-    const byte_offset = CData.utf16OffsetToUtf8(data, offset) catch return error.IndexSizeError;
+    const byte_offset = CData.utf16OffsetToUtf8(data, offset) catch {
+        return frame.js.fail(error.IndexSizeError, "The offset {d} is larger than the Text node's length.", .{offset});
+    };
 
     const new_data = data[byte_offset..];
     const new_node = try Frame.node_factory.createTextNode(node.getDocument(frame), new_data);

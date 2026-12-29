@@ -50,6 +50,24 @@ pub fn size(_: *const ByteLengthQueuingStrategy, chunk: Chunk) !?f64 {
     };
 }
 
+// `size` is an attribute: every strategy of a realm hands out the same
+// function, which ignores `this` and returns GetV(chunk, "byteLength").
+fn getSize(_: *const ByteLengthQueuingStrategy, exec: *const Execution) !js.Function {
+    return exec.js.local.?.cachedFunction("ByteLengthQueuingStrategy.size", "size", 1, byteLengthSize);
+}
+
+fn byteLengthSize(chunk: ?js.Value, exec: *const Execution) !js.Value {
+    const local = exec.js.local.?;
+    const undef: js.Value = .{ .local = local, .handle = local.isolate.initUndefined() };
+    const value = chunk orelse undef;
+    if (value.isNullOrUndefined()) {
+        return exec.js.fail(error.TypeError, "Cannot convert undefined or null to object", .{});
+    }
+    // A primitive has no byteLength of its own.
+    if (!value.isObject()) return undef;
+    return value.toObject().get("byteLength");
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(ByteLengthQueuingStrategy);
 
@@ -60,5 +78,5 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(ByteLengthQueuingStrategy.init, .{});
     pub const highWaterMark = bridge.accessor(ByteLengthQueuingStrategy.getHighWaterMark, null, .{});
-    pub const size = bridge.function(ByteLengthQueuingStrategy.size, .{ .null_as_undefined = true });
+    pub const size = bridge.accessor(ByteLengthQueuingStrategy.getSize, null, .{});
 };

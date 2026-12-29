@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+
+<!-- Served with an Accept-CH, see test_routes.zig -->
+<script id=client_hints type=module>
+  const state = await testing.async();
+  const echo = async (url) => {
+    const lines = (await (await fetch(url)).text()).trim().split('\n');
+    return Object.fromEntries(lines.map((l) => [l.slice(0, l.indexOf(': ')).toLowerCase(), l.slice(l.indexOf(': ') + 2)]));
+  };
+  const same = await echo('/echo_headers');
+  const cross = await echo('/redirect_cross_echo_headers');
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('10', same.downlink);
+    testing.expectEqual('50', same.rtt);
+    testing.expectEqual('light', same['sec-ch-prefers-color-scheme']);
+    testing.expectEqual('"64"', same['sec-ch-ua-bitness']);
+    // Not asked for.
+    testing.expectEqual(undefined, same.dpr);
+    // For the origin that asked, not for others.
+    testing.expectEqual(undefined, cross.downlink);
+    testing.expectEqual(undefined, cross['sec-ch-ua-bitness']);
+  });
+</script>

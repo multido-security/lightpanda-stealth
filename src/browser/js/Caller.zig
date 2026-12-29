@@ -125,6 +125,10 @@ pub fn deinit(self: *Caller) void {
     // is this (the main) context's call_arena, but only the world's
     // call_depth was raised.
     if (call_depth == 0 and self.prev_context.call_depth == 0) {
+        // A reason (Context.fail) that no error carried out lives in the
+        // call_arena too.
+        ctx.env.error_message = null;
+        ctx.env.error_message_is_reason = false;
         const arena: *ArenaAllocator = @ptrCast(@alignCast(ctx.call_arena.ptr));
         _ = arena.reset(.{ .retain_with_limit = CALL_ARENA_RETAIN });
     }
@@ -157,8 +161,17 @@ pub fn constructor(self: *Caller, comptime T: type, func: anytype, handle: *cons
 
     const info = FunctionCallbackInfo{ .handle = handle };
 
+    if (comptime lp.build_config.api_trace) {
+        api_trace.note(v8.v8__FunctionCallbackInfo__GetIsolate(handle).?, handle);
+    }
+
     if (!info.isConstructCall()) {
-        handleError(T, @TypeOf(func), local, error.InvalidArgument, info);
+        var buf: [256]u8 = undefined;
+        const err = if (operationLabel(local, info, &buf)) |label| blk: {
+            const message = std.fmt.allocPrint(local.call_arena, "Failed to construct '{s}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.", .{label}) catch break :blk error.InvalidArgument;
+            break :blk local.typeError(message);
+        } else error.InvalidArgument;
+        handleError(T, @TypeOf(func), local, err, info);
         return;
     }
 
@@ -572,8 +585,17 @@ fn handleError(comptime T: type, comptime F: type, local: *const Local, err: any
 
     const err_local = errorLocal(T, local, info);
     const env = local.ctx.env;
-    const message = env.error_message orelse "";
+    const raw_message = env.error_message orelse "";
     env.error_message = null;
+    // Only a reason given through Context.fail gets the operation's prefix.
+    const message = if (env.error_message_is_reason) withOperation(local, info, raw_message) else raw_message;
+    env.error_message_is_reason = false;
+
+    if (comptime lp.build_config.api_trace) {
+        var label_buf: [256]u8 = undefined;
+        const label = if (@TypeOf(info) == FunctionCallbackInfo) operationLabel(local, info, &label_buf) orelse "?" else "?";
+        std.debug.print("API-THROW {s}: {s} \"{s}\"\n", .{ label, @errorName(err), raw_message });
+    }
 
     const js_err: *const v8.Value = blk: {
         // Error constructors use the isolate's current context: enter the
@@ -585,12 +607,14 @@ fn handleError(comptime T: type, comptime F: type, local: *const Local, err: any
         break :blk switch (err) {
             error.InvalidArgument => isolate.createTypeError("invalid argument"),
             error.TypeError => isolate.createTypeError(message),
-            error.RangeError => isolate.createRangeError(""),
+            error.RangeError => isolate.createRangeError(message),
             error.InvalidStringLength => isolate.createRangeError("Invalid string length"),
             error.OutOfMemory => isolate.createError("out of memory"),
-            error.IllegalConstructor => isolate.createError("Illegal Constructor"),
+            error.IllegalConstructor => isolate.createTypeError(withOperation(local, info, "Illegal constructor")),
+            error.IllegalInvocation => isolate.createTypeError(withOperation(local, info, "Illegal invocation")),
             error.TryCatchRethrow, error.JsException => unreachable, // early exited a few lines up
-            else => domExceptionToJs(&err_local, err) orelse isolate.createError(@errorName(err)),
+            else => domExceptionWithMessage(&err_local, err, message) orelse
+                domExceptionToJs(&err_local, err) orelse isolate.createError(@errorName(err)),
         };
     };
 
@@ -622,6 +646,51 @@ fn returnsPromise(comptime F: type) bool {
 }
 
 // Convert a Zig error to a DOMException. If the error is unknown, return null.
+// A reason given through Context.fail, prefixed with the operation the way
+// Blink words it. A reason that already names it is kept as it is.
+fn withOperation(local: *const Local, info: anytype, message: []const u8) []const u8 {
+    if (message.len == 0 or namesOperation(message)) return message;
+    if (@TypeOf(info) != FunctionCallbackInfo) return message;
+    var buf: [256]u8 = undefined;
+    const label = operationLabel(local, info, &buf) orelse return message;
+    const arena = local.call_arena;
+    if (info.isConstructCall()) {
+        return std.fmt.allocPrint(arena, "Failed to construct '{s}': {s}", .{ label, message }) catch message;
+    }
+    const dot = std.mem.findScalarLast(u8, label, '.') orelse return message;
+    const iface = label[0..dot];
+    const member = label[dot + 1 ..];
+    // A dictionary member's reason ("Failed to read the 'x' property from
+    // 'SomeOptions': ...") nests in the operation's, as in Blink; only the
+    // accessor's own prefix isn't repeated.
+    const head = if (std.mem.endsWith(u8, member, "="))
+        std.fmt.allocPrint(arena, "Failed to set the '{s}' property on '{s}': ", .{ member[0 .. member.len - 1], iface })
+    else if (std.mem.endsWith(u8, member, "?"))
+        std.fmt.allocPrint(arena, "Failed to read the '{s}' property from '{s}': ", .{ member[0 .. member.len - 1], iface })
+    else
+        std.fmt.allocPrint(arena, "Failed to execute '{s}' on '{s}': ", .{ member, iface });
+    const prefix = head catch return message;
+    if (std.mem.startsWith(u8, message, prefix)) return message;
+    return std.mem.concat(arena, u8, &.{ prefix, message }) catch message;
+}
+
+fn namesOperation(message: []const u8) bool {
+    inline for (.{ "Failed to execute '", "Failed to construct '" }) |prefix| {
+        if (std.mem.startsWith(u8, message, prefix)) return true;
+    }
+    return false;
+}
+
+fn domExceptionWithMessage(local: *const Local, err: anyerror, message: []const u8) ?*const v8.Value {
+    if (message.len == 0) return null;
+    const DOMException = @import("../webapi/DOMException.zig");
+    var ex = DOMException.fromError(err) orelse return null;
+    // The exception outlives the call.
+    ex._custom_message = local.ctx.arena.dupe(u8, message) catch return null;
+    const value = local.zigValueToJs(ex, .{}) catch return null;
+    return value.handle;
+}
+
 fn domExceptionToJs(local: *const Local, err: anyerror) ?*const v8.Value {
     const DOMException = @import("../webapi/DOMException.zig");
     const ex = DOMException.fromError(err) orelse return null;
@@ -787,6 +856,8 @@ pub const Function = struct {
         static: bool = false,
         wpt_only: bool = false,
         deletable: bool = true,
+        // Accessors only: false for a non-enumerable property.
+        enumerable: bool = true,
         as_typed_array: bool = false,
         null_as_undefined: bool = false,
         cache: ?Caching = null,
@@ -795,6 +866,15 @@ pub const Function = struct {
         ce_reactions: bool = false,
         js_name: ?[:0]const u8 = null,
         unforgeable: bool = false,
+        // The function's `length` where it isn't what the parameters give,
+        // e.g. an optional argument that Chrome counts.
+        length: ?usize = null,
+        // Accessors only: defined only where this returns true, for what
+        // depends on the V8 linked in.
+        when: ?*const fn () bool = null,
+        // A Web IDL overloaded operation: Blink resolves the overload, which
+        // checks the argument count, before it checks the receiver.
+        overloaded: bool = false,
 
         pub const Exposed = enum { both, window, worker };
 
@@ -824,6 +904,9 @@ pub const Function = struct {
 
     pub fn call(comptime T: type, info_handle: *const v8.FunctionCallbackInfo, func: anytype, comptime opts: Opts) void {
         const v8_isolate = v8.v8__FunctionCallbackInfo__GetIsolate(info_handle).?;
+        if (comptime lp.build_config.api_trace) {
+            api_trace.note(v8_isolate, info_handle);
+        }
         const ctx, const v8_context = Context.fromIsolate(.{ .handle = v8_isolate }) orelse {
             throwDetachedError(v8_isolate);
             return;
@@ -922,8 +1005,17 @@ pub const Function = struct {
             args = try getArgs(F, 1, local, info);
             @field(args, "0") = @ptrCast(@alignCast(info.getData() orelse unreachable));
         } else {
-            args = try getArgs(F, 1, local, info);
-            @field(args, "0") = try TaggedOpaque.fromJS(*T, info.getThis());
+            // The receiver first, as Web IDL checks it before the arguments.
+            // V8's signature check does it for most operations; a promise-
+            // returning one has none, as it must reject rather than throw.
+            if (comptime opts.overloaded) {
+                args = try getArgs(F, 1, local, info);
+                @field(args, "0") = try receiver(T, comptime returnsPromise(F), local, info.getThis());
+            } else {
+                const this = try receiver(T, comptime returnsPromise(F), local, info.getThis());
+                args = try getArgs(F, 1, local, info);
+                @field(args, "0") = this;
+            }
         }
         const res = @call(.auto, func, args);
         const js_value = try local.zigValueToJs(res, .{
@@ -1049,12 +1141,34 @@ fn argToZig(comptime T: type, local: *const Local, js_val: js.Value) !T {
             // the termination, is pending; propagate it untouched
             return err;
         }
+        if (err == error.TypeError and local.ctx.env.error_message_is_reason) {
+            // the conversion gave its reason ("Cannot convert a Symbol value
+            // to a number"), which gets the operation's prefix
+            return error.TypeError;
+        }
         const DOMException = @import("../webapi/DOMException.zig");
         if (DOMException.fromError(err) != null) {
             return err;
         }
         return error.InvalidArgument;
     };
+}
+
+/// An operation's `this` as its interface's Zig type, or IllegalInvocation,
+/// which Chrome reports as "Failed to execute 'op' on 'Iface': Illegal
+/// invocation". An empty type's objects hold nothing that says what made
+/// them, so when V8 did no signature check (`unchecked`), it asks V8 whether
+/// the interface's template did.
+fn receiver(comptime T: type, comptime unchecked: bool, local: *const Local, this: *const v8.Object) !*T {
+    const JsApi = js.bridge.Struct(T).JsApi;
+    if (comptime unchecked and @hasDecl(JsApi.Meta, "empty_with_no_proto")) {
+        if (js.Snapshot.templateHasInstance()) |hasInstance| {
+            if (!hasInstance(local.ctx.templates[JsApi.Meta.class_id], @ptrCast(this))) {
+                return error.IllegalInvocation;
+            }
+        }
+    }
+    return TaggedOpaque.fromJS(*T, this) catch error.IllegalInvocation;
 }
 
 fn getArgs(comptime F: type, comptime offset: usize, local: *const Local, info: FunctionCallbackInfo) !ParameterTypes(F) {
@@ -1104,11 +1218,18 @@ fn getArgs(comptime F: type, comptime offset: usize, local: *const Local, info: 
             @compileError("Variadic must be the last JS parameter: " ++ @typeName(F));
         } else if (i >= js_parameter_count) {
             if (@typeInfo(param_type.?) != .optional) {
-                return error.InvalidArgument;
+                return notEnoughArguments(local, info, comptime requiredCount(fixed_params), js_parameter_count);
             }
             @field(args, tupleFieldName(field_index)) = null;
         } else {
-            @field(args, tupleFieldName(field_index)) = try argToZig(param_type.?, local, info.getArg(@intCast(i), local));
+            @field(args, tupleFieldName(field_index)) = argToZig(param_type.?, local, info.getArg(@intCast(i), local)) catch |err| {
+                if (err == error.InvalidArgument) {
+                    if (comptime interfaceName(param_type.?)) |iface| {
+                        return wrongInterface(local, info, i + 1, iface);
+                    }
+                }
+                return err;
+            };
         }
     }
 
@@ -1125,6 +1246,254 @@ fn getArgs(comptime F: type, comptime offset: usize, local: *const Local, info: 
     return args;
 }
 
+// The interface a parameter takes, when it takes a platform object.
+fn interfaceName(comptime T: type) ?[]const u8 {
+    const P = switch (@typeInfo(T)) {
+        .optional => |o| o.child,
+        else => T,
+    };
+    if (P == js.Function or P == js.Function.Global) return "Function";
+    const ptr = switch (@typeInfo(P)) {
+        .pointer => |ptr| ptr,
+        else => return null,
+    };
+    if (ptr.size != .one or @typeInfo(ptr.child) != .@"struct" or !@hasDecl(ptr.child, "JsApi")) return null;
+    if (!@hasDecl(ptr.child.JsApi.Meta, "name")) return null;
+    return ptr.child.JsApi.Meta.name;
+}
+
+// The operation's "Interface.member" label (see notEnoughArguments).
+fn operationLabel(local: *const Local, info: FunctionCallbackInfo, buf: []u8) ?[]const u8 {
+    const data = v8.v8__FunctionCallbackInfo__Data(info.handle) orelse return null;
+    if (!v8.v8__Value__IsString(data)) return null;
+    const n = v8.v8__String__WriteUtf8(@ptrCast(data), local.isolate.handle, buf.ptr, buf.len, v8.WRITE_REPLACE_INVALID_UTF8, null);
+    return buf[0..n];
+}
+
+// Failed to execute 'appendChild' on 'Node': parameter 1 is not of type 'Node'.
+fn wrongInterface(local: *const Local, info: FunctionCallbackInfo, position: usize, comptime iface: []const u8) error{ TypeError, InvalidArgument } {
+    var buf: [256]u8 = undefined;
+    const label = operationLabel(local, info, &buf) orelse return error.InvalidArgument;
+    const tail = "parameter {d} is not of type '" ++ iface ++ "'.";
+    const message = blk: {
+        if (info.isConstructCall()) {
+            break :blk std.fmt.allocPrint(local.call_arena, "Failed to construct '{s}': " ++ tail, .{ label, position });
+        }
+        const dot = std.mem.findScalarLast(u8, label, '.') orelse return error.InvalidArgument;
+        break :blk std.fmt.allocPrint(local.call_arena, "Failed to execute '{s}' on '{s}': " ++ tail, .{ label[dot + 1 ..], label[0..dot], position });
+    } catch return error.InvalidArgument;
+    return local.typeError(message);
+}
+
+fn requiredCount(comptime params: anytype) usize {
+    var count: usize = 0;
+    for (params) |param_type| {
+        if (@typeInfo(param_type.?) != .optional) count += 1;
+    }
+    return count;
+}
+
+// Blink's message, built from the "Interface.member" label Snapshot gives each
+// operation's callback (a constructor's is just "Interface"):
+//   Failed to execute 'member' on 'Interface': 1 argument required, but only 0 present.
+fn notEnoughArguments(local: *const Local, info: FunctionCallbackInfo, comptime required: usize, present: usize) error{ TypeError, InvalidArgument } {
+    var buf: [256]u8 = undefined;
+    const label = operationLabel(local, info, &buf) orelse return error.InvalidArgument;
+
+    const counts = comptime std.fmt.comptimePrint("{d} argument{s} required, but only ", .{ required, if (required == 1) "" else "s" });
+    const message = blk: {
+        if (info.isConstructCall()) {
+            break :blk std.fmt.allocPrint(local.call_arena, "Failed to construct '{s}': " ++ counts ++ "{d} present.", .{ label, present });
+        }
+        const dot = std.mem.findScalarLast(u8, label, '.') orelse return error.InvalidArgument;
+        break :blk std.fmt.allocPrint(local.call_arena, "Failed to execute '{s}' on '{s}': " ++ counts ++ "{d} present.", .{ label[dot + 1 ..], label[0..dot], present });
+    } catch return error.InvalidArgument;
+    return local.typeError(message);
+}
+
 fn isVariadic(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "js_variadic");
 }
+
+/// -Dapi_trace: prints each Web API member, by the label Snapshot gave its
+/// callback, the first time a page calls it with a given set of arguments.
+/// Primitive arguments are shown (strings cut at 80 bytes); objects only by kind.
+/// -Dapi_trace: how many of the next calls to print even when seen before,
+/// as API* lines, so a loop's every step shows.
+pub var api_trace_burst: std.atomic.Value(u32) = .init(0);
+
+const api_trace = struct {
+    var mutex: std.Io.Mutex = .init;
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+
+    fn note(isolate: *v8.Isolate, info_handle: *const v8.FunctionCallbackInfo) void {
+        const data = v8.v8__FunctionCallbackInfo__Data(info_handle) orelse return;
+        if (!v8.v8__Value__IsString(data)) return;
+        var buf: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        const len = v8.v8__String__WriteUtf8(@ptrCast(data), isolate, &buf, 128, v8.WRITE_REPLACE_INVALID_UTF8, null);
+        w.end = len;
+
+        const argc: usize = @intCast(v8.v8__FunctionCallbackInfo__Length(info_handle));
+        // A shader's whole source: the line below keeps only 80 bytes.
+        if (argc >= 2 and std.mem.endsWith(u8, buf[0..len], ".shaderSource")) {
+            const source = v8.v8__FunctionCallbackInfo__INDEX(info_handle, 1).?;
+            if (v8.v8__Value__IsString(source)) noteSource(isolate, buf[0..len], source);
+        }
+        // A font made from bytes: their size and start, to tell a real font
+        // from a probe's filler.
+        if (argc >= 2 and std.mem.eql(u8, buf[0..len], "FontFace")) {
+            noteBytes(buf[0..len], v8.v8__FunctionCallbackInfo__INDEX(info_handle, 1).?);
+        }
+        // Code a page hands a worker to run, whole.
+        if (argc >= 1 and (std.mem.endsWith(u8, buf[0..len], "Worker.postMessage") or std.mem.endsWith(u8, buf[0..len], ".createScript"))) {
+            const code = v8.v8__FunctionCallbackInfo__INDEX(info_handle, 0).?;
+            if (v8.v8__Value__IsString(code) and v8.v8__String__Utf8Length(@ptrCast(code), isolate) > 80) noteSource(isolate, buf[0..len], code);
+        }
+        // Style text a page copies in, such as a widget's CSS.
+        if (argc >= 1 and (std.mem.endsWith(u8, buf[0..len], ".innerText=") or std.mem.endsWith(u8, buf[0..len], ".textContent="))) {
+            const text = v8.v8__FunctionCallbackInfo__INDEX(info_handle, 0).?;
+            if (v8.v8__Value__IsString(text) and v8.v8__String__Utf8Length(@ptrCast(text), isolate) > 80) noteSource(isolate, buf[0..len], text);
+        }
+        // Every value a script serializes, in full and in order: a
+        // challenge's telemetry passes through here before it is encrypted.
+        if (argc >= 1 and std.mem.endsWith(u8, buf[0..len], "TextEncoder.encode")) {
+            const value = v8.v8__FunctionCallbackInfo__INDEX(info_handle, 0).?;
+            if (v8.v8__Value__IsString(value)) noteEncoded(isolate, value);
+        }
+        // A 2D canvas drawing is replayed elsewhere to compare its pixels, so
+        // its calls print whole and every time, in order.
+        const label = buf[0..len];
+        const canvas = std.mem.startsWith(u8, label, "OffscreenCanvasRenderingContext2D.") or
+            std.mem.startsWith(u8, label, "CanvasRenderingContext2D.") or
+            std.mem.startsWith(u8, label, "CanvasGradient.") or
+            std.mem.startsWith(u8, label, "Path2D.");
+        const max_args: usize = if (canvas) 12 else 4;
+        if (argc > 0) {
+            const context = v8.v8__Isolate__GetCurrentContext(isolate);
+            w.writeByte('(') catch {};
+            for (0..@min(argc, max_args)) |i| {
+                if (i > 0) w.writeAll(", ") catch {};
+                const arg = v8.v8__FunctionCallbackInfo__INDEX(info_handle, @intCast(i)).?;
+                writeArg(&w, isolate, context, arg) catch break;
+            }
+            if (argc > max_args) w.writeAll(", ...") catch {};
+            w.writeByte(')') catch {};
+        }
+        const line = w.buffered();
+
+        mutex.lockUncancelable(lp.io);
+        defer mutex.unlock(lp.io);
+        if (canvas) {
+            std.debug.print("API-CANVAS {s}\n", .{line});
+            return;
+        }
+        if (api_trace_burst.load(.monotonic) > 0) {
+            _ = api_trace_burst.fetchSub(1, .monotonic);
+            std.debug.print("API* {s} @{d}\n", .{ line, log.elapsedMs() });
+            return;
+        }
+        // Requests and messages print every time, so their timing shows.
+        const always = std.mem.endsWith(u8, label, ".send") or
+            std.mem.endsWith(u8, label, ".open") or
+            std.mem.endsWith(u8, label, ".fetch") or
+            std.mem.endsWith(u8, label, ".postMessage") or
+            std.mem.eql(u8, label, "MessageEvent.data?") or
+            std.mem.startsWith(u8, label, "WebSocket");
+        if (always) {
+            std.debug.print("API {s} @{d}\n", .{ line, log.elapsedMs() });
+            return;
+        }
+        const gop = seen.getOrPut(std.heap.page_allocator, line) catch return;
+        if (gop.found_existing) {
+            return;
+        }
+        gop.key_ptr.* = std.heap.page_allocator.dupe(u8, line) catch {
+            _ = seen.swapRemove(line);
+            return;
+        };
+        std.debug.print("API {s} @{d}\n", .{ line, log.elapsedMs() });
+    }
+
+    fn noteEncoded(isolate: *v8.Isolate, value: *const v8.Value) void {
+        const size: usize = @intCast(v8.v8__String__Utf8Length(@ptrCast(value), isolate));
+        const text = std.heap.page_allocator.alloc(u8, size) catch return;
+        defer std.heap.page_allocator.free(text);
+        const n = v8.v8__String__WriteUtf8(@ptrCast(value), isolate, text.ptr, @intCast(size), v8.WRITE_REPLACE_INVALID_UTF8, null);
+        mutex.lockUncancelable(lp.io);
+        defer mutex.unlock(lp.io);
+        std.debug.print("API-ENC {f}\n", .{std.json.fmt(text[0..n], .{})});
+    }
+
+    fn noteBytes(label: []const u8, value: *const v8.Value) void {
+        var bytes: []const u8 = &.{};
+        if (v8.v8__Value__IsArrayBufferView(value)) {
+            const view: *const v8.ArrayBufferView = @ptrCast(value);
+            const len = v8.v8__ArrayBufferView__ByteLength(view);
+            const buffer = v8.v8__ArrayBufferView__Buffer(view) orelse return;
+            if (len > 0) {
+                const base: [*]const u8 = @ptrCast(js.arrayBufferData(buffer) orelse return);
+                const offset = v8.v8__ArrayBufferView__ByteOffset(view);
+                bytes = base[offset .. offset + len];
+            }
+        } else if (v8.v8__Value__IsArrayBuffer(value)) {
+            const buffer: *const v8.ArrayBuffer = @ptrCast(value);
+            const len = v8.v8__ArrayBuffer__ByteLength(buffer);
+            if (len > 0) {
+                const base: [*]const u8 = @ptrCast(js.arrayBufferData(buffer) orelse return);
+                bytes = base[0..len];
+            }
+        } else return;
+        mutex.lockUncancelable(lp.io);
+        defer mutex.unlock(lp.io);
+        std.debug.print("API-BYTES {s} len={d} head={x}\n", .{ label, bytes.len, bytes[0..@min(bytes.len, 64)] });
+    }
+
+    fn noteSource(isolate: *v8.Isolate, label: []const u8, source: *const v8.Value) void {
+        const size: usize = @intCast(v8.v8__String__Utf8Length(@ptrCast(source), isolate));
+        const text = std.heap.page_allocator.alloc(u8, size) catch return;
+        const n = v8.v8__String__WriteUtf8(@ptrCast(source), isolate, text.ptr, @intCast(size), v8.WRITE_REPLACE_INVALID_UTF8, null);
+        mutex.lockUncancelable(lp.io);
+        defer mutex.unlock(lp.io);
+        const gop = seen.getOrPut(std.heap.page_allocator, text[0..n]) catch return;
+        if (gop.found_existing) {
+            std.heap.page_allocator.free(text);
+            return;
+        }
+        std.debug.print("API-SOURCE {s} <<<\n{s}\n>>>\n", .{ label, text[0..n] });
+    }
+
+    fn writeArg(w: *std.Io.Writer, isolate: *v8.Isolate, context: ?*const v8.Context, arg: *const v8.Value) !void {
+        if (v8.v8__Value__IsString(arg)) {
+            var tmp: [80]u8 = undefined;
+            const n = v8.v8__String__WriteUtf8(@ptrCast(arg), isolate, &tmp, tmp.len, v8.WRITE_REPLACE_INVALID_UTF8, null);
+            try w.print("\"{s}\"", .{tmp[0..n]});
+        } else if (v8.v8__Value__IsNumber(arg)) {
+            var out: v8.MaybeF64 = undefined;
+            v8.v8__Value__NumberValue(arg, context, &out);
+            try w.print("{d}", .{out.value});
+        } else if (v8.v8__Value__IsBoolean(arg)) {
+            try w.writeAll(if (v8.v8__Value__BooleanValue(arg, isolate)) "true" else "false");
+        } else if (v8.v8__Value__IsNull(arg)) {
+            try w.writeAll("null");
+        } else if (v8.v8__Value__IsUndefined(arg)) {
+            try w.writeAll("undefined");
+        } else if (v8.v8__Value__IsFunction(arg)) {
+            try w.writeAll("fn");
+        } else if (v8.v8__Value__IsArray(arg)) {
+            try w.writeAll("[]");
+        } else if (v8.v8__Value__IsArrayBufferView(arg)) {
+            try w.print("obj:view[{d}]", .{v8.v8__ArrayBufferView__ByteLength(@ptrCast(arg))});
+        } else if (v8.v8__Value__IsArrayBuffer(arg)) {
+            try w.print("obj:ArrayBuffer[{d}]", .{v8.v8__ArrayBuffer__ByteLength(@ptrCast(arg))});
+        } else if (v8.v8__Value__IsObject(arg)) {
+            // The constructor's name tells a String wrapper from a dictionary.
+            var name: [40]u8 = undefined;
+            const ctor = v8.v8__Object__GetConstructorName(@ptrCast(arg)).?;
+            const n = v8.v8__String__WriteUtf8(ctor, isolate, &name, name.len, v8.WRITE_REPLACE_INVALID_UTF8, null);
+            try w.print("obj:{s}", .{name[0..n]});
+        } else {
+            try w.writeAll("obj");
+        }
+    }
+};

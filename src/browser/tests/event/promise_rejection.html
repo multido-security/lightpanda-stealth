@@ -3,20 +3,30 @@
 
 <script id=project_rejection>
   {
-    let e1 = new PromiseRejectionEvent("rejectionhandled");
+    // As in Chrome, the init dictionary and its promise are required.
+    testing.withError((err) => {
+      testing.expectEqual("Failed to construct 'PromiseRejectionEvent': 2 arguments required, but only 1 present.", err.message);
+    }, () => new PromiseRejectionEvent("rejectionhandled"));
+    testing.withError((err) => {
+      testing.expectEqual("Failed to construct 'PromiseRejectionEvent': Failed to read the 'promise' property from 'PromiseRejectionEventInit': Required member is undefined.", err.message);
+    }, () => new PromiseRejectionEvent("rejectionhandled", {reason: ['tea']}));
+
+    const promise = Promise.resolve(1);
+    let e1 = new PromiseRejectionEvent("rejectionhandled", {promise});
     testing.expectEqual(true, e1 instanceof PromiseRejectionEvent);
     testing.expectEqual(true, e1 instanceof Event);
 
     testing.expectEqual("rejectionhandled", e1.type);
-    testing.expectEqual(null, e1.reason);
-    testing.expectEqual(null, e1.promise);
+    testing.expectEqual(undefined, e1.reason);
+    testing.expectEqual(promise, e1.promise);
+    testing.expectEqual(false, e1.isTrusted);
 
-    let e2 = new PromiseRejectionEvent("rejectionhandled", {reason: ['tea']});
+    let e2 = new PromiseRejectionEvent("rejectionhandled", {promise, reason: ['tea']});
     testing.expectEqual(true, e2 instanceof PromiseRejectionEvent);
     testing.expectEqual(true, e2 instanceof Event);
 
     testing.expectEqual("rejectionhandled", e2.type);
     testing.expectEqual(['tea'], e2.reason);
-    testing.expectEqual(null, e2.promise);
+    testing.expectEqual(promise, e2.promise);
   }
 </script>

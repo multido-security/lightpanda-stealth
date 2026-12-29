@@ -1033,3 +1033,17 @@
     testing.expectEqual('replacement', event.returnValue);
   }
 </script>
+
+<script id=event_target_when>
+  {
+    // Chrome 155: the Observable API's when() on every event target, right
+    // after removeEventListener, length 1, returning an Observable.
+    const names = Object.getOwnPropertyNames(EventTarget.prototype);
+    testing.expectEqual('addEventListener,dispatchEvent,removeEventListener,when,constructor', names.join(','));
+    testing.expectEqual(1, EventTarget.prototype.when.length);
+    for (const target of [window, document, screen, new EventTarget()]) {
+      testing.expectEqual(true, target.when('x') instanceof Observable);
+    }
+    testing.expectError('TypeError', () => document.when());
+  }
+</script>

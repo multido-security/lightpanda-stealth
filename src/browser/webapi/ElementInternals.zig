@@ -37,6 +37,7 @@ const Custom = @import("element/html/Custom.zig");
 const Form = @import("element/html/Form.zig");
 const Label = @import("element/html/Label.zig");
 const ValidityState = @import("element/html/ValidityState.zig");
+const aria_elements = @import("element/aria_elements.zig");
 
 const String = lp.String;
 
@@ -53,6 +54,15 @@ _files: ?*FileList = null,
 _flags: ValidityFlags = .{},
 _validation_message: []const u8 = "",
 _validity: ?*ValidityState = null,
+// Element references set from script. Unlike an element's own, they never
+// show in the host's attributes.
+_aria_elements: std.EnumArray(aria_elements.Attribute, AriaElements) = .initFill(.{}),
+
+const AriaElements = struct {
+    elements: ?[]*Element = null,
+    // the frozen array handed out since the last set
+    frozen: ?js.Object.Global = null,
+};
 
 pub const Submission = union(enum) {
     none,
@@ -112,9 +122,9 @@ fn getStates(self: *ElementInternals, frame: *Frame) !*CustomStateSet {
     return s;
 }
 
-fn assertFormAssociated(self: *const ElementInternals) !void {
+fn assertFormAssociated(self: *const ElementInternals, frame: *Frame) !void {
     if (!self._host.isFormAssociated()) {
-        return error.NotSupported;
+        return frame.js.fail(error.NotSupported, "The target element is not a form-associated custom element.", .{});
     }
 }
 
@@ -127,7 +137,7 @@ const FormValue = union(enum) {
 // The `state` argument is only used to restore a control after navigation,
 // which we never do, so it's ignored.
 fn setFormValue(self: *ElementInternals, value_: ?FormValue, frame: *Frame) !void {
-    try self.assertFormAssociated();
+    try self.assertFormAssociated(frame);
 
     const value = value_ orelse {
         try self.replaceFiles(&.{}, frame);
@@ -196,27 +206,27 @@ fn replaceFiles(self: *ElementInternals, files: []const *File, frame: *Frame) !v
     fl._files = dupe;
 }
 
-fn getForm(self: *const ElementInternals) !?*Form {
-    try self.assertFormAssociated();
+fn getForm(self: *const ElementInternals, frame: *Frame) !?*Form {
+    try self.assertFormAssociated(frame);
     return Form.ownerOf(self.asElement());
 }
 
-fn getLabels(self: *const ElementInternals, frame: *Frame) !js.Array {
-    try self.assertFormAssociated();
-    return Label.getControlLabels(self.asElement(), frame);
+fn getLabels(self: *const ElementInternals, frame: *Frame) !js.Value {
+    try self.assertFormAssociated(frame);
+    return Label.labelsList(self.asElement(), frame);
 }
 
 fn willValidate(self: *const ElementInternals) bool {
     return self._host.willValidate();
 }
 
-fn getWillValidate(self: *const ElementInternals) !bool {
-    try self.assertFormAssociated();
+fn getWillValidate(self: *const ElementInternals, frame: *Frame) !bool {
+    try self.assertFormAssociated(frame);
     return self.willValidate();
 }
 
 fn getValidity(self: *ElementInternals, frame: *Frame) !*ValidityState {
-    try self.assertFormAssociated();
+    try self.assertFormAssociated(frame);
     if (self._validity) |v| {
         return v;
     }
@@ -225,8 +235,8 @@ fn getValidity(self: *ElementInternals, frame: *Frame) !*ValidityState {
     return v;
 }
 
-fn getValidationMessage(self: *const ElementInternals) ![]const u8 {
-    try self.assertFormAssociated();
+fn getValidationMessage(self: *const ElementInternals, frame: *Frame) ![]const u8 {
+    try self.assertFormAssociated(frame);
     if (!self.willValidate()) {
         return "";
     }
@@ -234,7 +244,7 @@ fn getValidationMessage(self: *const ElementInternals) ![]const u8 {
 }
 
 fn setValidity(self: *ElementInternals, flags_: ?ValidityFlags, message_: ?[]const u8, anchor_: ?*HtmlElement, frame: *Frame) !void {
-    try self.assertFormAssociated();
+    try self.assertFormAssociated(frame);
 
     const flags = flags_ orelse ValidityFlags{};
     const message = message_ orelse "";
@@ -291,8 +301,14 @@ fn normalizeNewlines(message: []const u8, frame: *Frame) ![]const u8 {
 }
 
 fn checkValidity(self: *ElementInternals, frame: *Frame) !bool {
-    try self.assertFormAssociated();
+    try self.assertFormAssociated(frame);
     return ValidityState.checkValidity(self.asElement(), frame);
+}
+
+fn storeAria(self: *ElementInternals, comptime attribute: aria_elements.Attribute, elements: ?[]*Element) void {
+    const slot = self._aria_elements.getPtr(attribute);
+    if (slot.frozen) |frozen| frozen.release();
+    slot.* = .{ .elements = elements };
 }
 
 pub const JsApi = struct {
@@ -303,30 +319,25 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const shadowRoot = bridge.accessor(ElementInternals.getShadowRoot, null, .{});
-    pub const states = bridge.accessor(ElementInternals.getStates, null, .{});
-
-    pub const setFormValue = bridge.function(ElementInternals.setFormValue, .{});
     pub const form = bridge.accessor(ElementInternals.getForm, null, .{});
-    pub const labels = bridge.accessor(ElementInternals.getLabels, null, .{});
-    pub const setValidity = bridge.function(ElementInternals.setValidity, .{});
     pub const willValidate = bridge.accessor(ElementInternals.getWillValidate, null, .{});
     pub const validity = bridge.accessor(ElementInternals.getValidity, null, .{});
     pub const validationMessage = bridge.accessor(ElementInternals.getValidationMessage, null, .{});
-    pub const checkValidity = bridge.function(ElementInternals.checkValidity, .{});
-    pub const reportValidity = bridge.function(ElementInternals.checkValidity, .{});
+    pub const labels = bridge.accessor(ElementInternals.getLabels, null, .{});
+    pub const states = bridge.accessor(ElementInternals.getStates, null, .{});
+    pub const shadowRoot = bridge.accessor(ElementInternals.getShadowRoot, null, .{});
 
     // ARIAMixin
     pub const role = ariaAccessor("role");
+
     pub const ariaAtomic = ariaAccessor("aria-atomic");
     pub const ariaAutoComplete = ariaAccessor("aria-autocomplete");
+    pub const ariaBusy = ariaAccessor("aria-busy");
     pub const ariaBrailleLabel = ariaAccessor("aria-braillelabel");
     pub const ariaBrailleRoleDescription = ariaAccessor("aria-brailleroledescription");
-    pub const ariaBusy = ariaAccessor("aria-busy");
     pub const ariaChecked = ariaAccessor("aria-checked");
     pub const ariaColCount = ariaAccessor("aria-colcount");
     pub const ariaColIndex = ariaAccessor("aria-colindex");
-    pub const ariaColIndexText = ariaAccessor("aria-colindextext");
     pub const ariaColSpan = ariaAccessor("aria-colspan");
     pub const ariaCurrent = ariaAccessor("aria-current");
     pub const ariaDescription = ariaAccessor("aria-description");
@@ -352,7 +363,6 @@ pub const JsApi = struct {
     pub const ariaRoleDescription = ariaAccessor("aria-roledescription");
     pub const ariaRowCount = ariaAccessor("aria-rowcount");
     pub const ariaRowIndex = ariaAccessor("aria-rowindex");
-    pub const ariaRowIndexText = ariaAccessor("aria-rowindextext");
     pub const ariaRowSpan = ariaAccessor("aria-rowspan");
     pub const ariaSelected = ariaAccessor("aria-selected");
     pub const ariaSetSize = ariaAccessor("aria-setsize");
@@ -360,7 +370,60 @@ pub const JsApi = struct {
     pub const ariaValueMax = ariaAccessor("aria-valuemax");
     pub const ariaValueMin = ariaAccessor("aria-valuemin");
     pub const ariaValueNow = ariaAccessor("aria-valuenow");
+
     pub const ariaValueText = ariaAccessor("aria-valuetext");
+
+    fn ariaElementsAccessor(comptime attribute: aria_elements.Attribute, comptime single: bool) js.bridge.Accessor {
+        const R = struct {
+            fn getList(self: *ElementInternals, frame: *Frame) !?js.Value {
+                const slot = self._aria_elements.getPtr(attribute);
+                const elements = slot.elements orelse return null;
+                const local = frame.js.local.?;
+                if (slot.frozen) |frozen| return frozen.local(local).toValue();
+                const array = local.newArray(@intCast(elements.len));
+                for (elements, 0..) |element, i| {
+                    _ = try array.set(@intCast(i), element, .{});
+                }
+                try aria_elements.freeze(array, frame);
+                slot.frozen = try array.toObject().persist();
+                return array.toValue();
+            }
+
+            fn setList(self: *ElementInternals, value: js.Value, frame: *Frame) !void {
+                if (value.isNullOrUndefined()) return self.storeAria(attribute, null);
+                if (!value.isObject()) {
+                    return frame.js.fail(error.TypeError, "The provided value cannot be converted to a sequence.", .{});
+                }
+                const items = value.toZig([]const js.Value) catch {
+                    return frame.js.fail(error.TypeError, "The provided value cannot be converted to a sequence.", .{});
+                };
+                const elements = try frame.page_arena.alloc(*Element, items.len);
+                for (items, elements) |item, *slot| {
+                    slot.* = item.toZig(*Element) catch {
+                        return frame.js.fail(error.TypeError, "Failed to convert value to 'Element'.", .{});
+                    };
+                }
+                self.storeAria(attribute, elements);
+            }
+
+            fn getSingle(self: *ElementInternals) ?*Element {
+                const elements = self._aria_elements.get(attribute).elements orelse return null;
+                return if (elements.len > 0) elements[0] else null;
+            }
+
+            fn setSingle(self: *ElementInternals, value: js.Value, frame: *Frame) !void {
+                if (value.isNullOrUndefined()) return self.storeAria(attribute, null);
+                const target = value.toZig(*Element) catch {
+                    return frame.js.fail(error.TypeError, "Failed to convert value to 'Element'.", .{});
+                };
+                const elements = try frame.page_arena.alloc(*Element, 1);
+                elements[0] = target;
+                self.storeAria(attribute, elements);
+            }
+        };
+        if (single) return bridge.accessor(R.getSingle, R.setSingle, .{});
+        return bridge.accessor(R.getList, R.setList, .{});
+    }
 
     fn ariaAccessor(comptime attr: []const u8) js.bridge.Accessor {
         const R = struct {
@@ -378,4 +441,19 @@ pub const JsApi = struct {
         };
         return bridge.accessor(R.get, R.set, .{});
     }
+
+    pub const checkValidity = bridge.function(ElementInternals.checkValidity, .{});
+    pub const reportValidity = bridge.function(ElementInternals.checkValidity, .{});
+    pub const setFormValue = bridge.function(ElementInternals.setFormValue, .{ .length = 1 });
+    pub const setValidity = bridge.function(ElementInternals.setValidity, .{ .length = 1 });
+    pub const ariaColIndexText = ariaAccessor("aria-colindextext");
+    pub const ariaRowIndexText = ariaAccessor("aria-rowindextext");
+    pub const ariaActionsElements = ariaElementsAccessor(.actions, false);
+    pub const ariaActiveDescendantElement = ariaElementsAccessor(.activedescendant, true);
+    pub const ariaControlsElements = ariaElementsAccessor(.controls, false);
+    pub const ariaDescribedByElements = ariaElementsAccessor(.describedby, false);
+    pub const ariaDetailsElements = ariaElementsAccessor(.details, false);
+    pub const ariaErrorMessageElements = ariaElementsAccessor(.errormessage, false);
+    pub const ariaFlowToElements = ariaElementsAccessor(.flowto, false);
+    pub const ariaLabelledByElements = ariaElementsAccessor(.labelledby, false);
 };

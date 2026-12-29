@@ -468,6 +468,16 @@ fn viewportRect(element: *DOMNode.Element, frame: *Frame) DOMNode.Element.DOMRec
     return rect;
 }
 
+/// `rect` moved in by top, right, bottom, left `edges` (out for a `sign` of -1).
+fn insetRect(rect: DOMNode.Element.DOMRect.Data, edges: [4]f64, sign: f64) DOMNode.Element.DOMRect.Data {
+    return .{
+        .x = rect.x + sign * edges[3],
+        .y = rect.y + sign * edges[0],
+        .width = @max(0, rect.width - sign * (edges[1] + edges[3])),
+        .height = @max(0, rect.height - sign * (edges[0] + edges[2])),
+    };
+}
+
 fn rectToQuad(rect: DOMNode.Element.DOMRect.Data) Quad {
     return Quad{
         rect.x,
@@ -576,18 +586,26 @@ fn getBoxModel(cmd: *CDP.Command) !void {
     // TODO implement for document or text
     const element = node.dom.is(DOMNode.Element) orelse return error.NodeIsNotAnElement;
 
-    // Without padding, border or margin in the layout, the four boxes coincide.
-    // Drivers read `border` for boundingBox(), so it must not be zero.
+    // The border box, then its edges: inward for the padding and content
+    // boxes, outward for the margin box. Drivers read `border` for
+    // boundingBox().
     const rect = viewportRect(element, frame);
-    const quad = rectToQuad(rect);
-
+    var border: [4]f64 = .{ 0, 0, 0, 0 };
+    var padding: [4]f64 = .{ 0, 0, 0, 0 };
+    var margin: [4]f64 = .{ 0, 0, 0, 0 };
+    if (element.laidOut(frame)) |lo| {
+        border = lo.box.border;
+        padding = lo.box.padding;
+        margin = lo.box.margin;
+    }
+    const padding_rect = insetRect(rect, border, 1);
     return cmd.sendResult(.{ .model = BoxModel{
-        .content = quad,
-        .padding = quad,
-        .border = quad,
-        .margin = quad,
-        .width = @trunc(rect.width),
-        .height = @trunc(rect.height),
+        .content = rectToQuad(insetRect(padding_rect, padding, 1)),
+        .padding = rectToQuad(padding_rect),
+        .border = rectToQuad(rect),
+        .margin = rectToQuad(insetRect(rect, margin, -1)),
+        .width = @round(rect.width),
+        .height = @round(rect.height),
     } }, .{});
 }
 
@@ -1021,7 +1039,9 @@ test "cdp.dom: scrollIntoViewIfNeeded brings the node's quads into the viewport"
     // Push the target below the fold.
     _ = try ls.local.compileAndRun(
         \\const far = document.getElementById('btn');
-        \\for (let i = 0; i < 300; i++) document.body.insertBefore(document.createElement('p'), far);
+        \\const spacer = document.createElement('div');
+        \\spacer.style.height = '3000px';
+        \\document.body.insertBefore(spacer, far);
     , null);
     try testing.expect((try ls.local.compileAndRun("far.getBoundingClientRect().top > window.innerHeight", null)).isTrue());
 
@@ -1681,10 +1701,10 @@ test "cdp.dom: getContentQuads of a node in a nested iframe is in the top-level 
     const nested = child.child_frames.items[0];
     const inner = nested.document.getElementById("inner").?;
     const inner_rect = inner.boundingClientRectValues(nested);
-    const child_rect = child.iframe.?.asElement().boundingClientRectValues(main);
-    const nested_rect = nested.iframe.?.asElement().boundingClientRectValues(child);
-    const x = inner_rect.x + nested_rect.x + child_rect.x;
-    const y = inner_rect.y + nested_rect.y + child_rect.y;
+    // In the top-level viewport: past both iframes' borders.
+    const origin = Frame.user_input.pointInFrame(nested, main, inner_rect.x, inner_rect.y);
+    const x = origin.x;
+    const y = origin.y;
 
     const node = try bc.node_registry.register(inner.asNode());
     try ctx.processMessage(.{
@@ -1734,13 +1754,14 @@ test "cdp.dom: getBoxModel" {
         .method = "DOM.getBoxModel",
         .params = .{ .nodeId = 3 },
     });
-    // A block in normal flow is as wide as the body.
+    // A block in normal flow is as wide as body's content box; its 16px
+    // margins collapse with body's 8px, so it starts 16px down.
     try ctx.expectSentResult(.{ .model = BoxModel{
-        .content = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
-        .padding = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
-        .border = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
-        .margin = Quad{ 0.0, 25.0, 1920.0, 25.0, 1920.0, 30.0, 0.0, 30.0 },
-        .width = 1920,
-        .height = 5,
+        .content = Quad{ 8.0, 16.0, 1912.0, 16.0, 1912.0, 34.0, 8.0, 34.0 },
+        .padding = Quad{ 8.0, 16.0, 1912.0, 16.0, 1912.0, 34.0, 8.0, 34.0 },
+        .border = Quad{ 8.0, 16.0, 1912.0, 16.0, 1912.0, 34.0, 8.0, 34.0 },
+        .margin = Quad{ 8.0, 0.0, 1912.0, 0.0, 1912.0, 50.0, 8.0, 50.0 },
+        .width = 1904,
+        .height = 18,
     } }, .{ .id = 5 });
 }

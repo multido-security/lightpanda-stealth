@@ -22,6 +22,8 @@ const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const Frame = @import("../../../Frame.zig");
+const std = @import("std");
 
 const HtmlElement = @import("../Html.zig");
 
@@ -39,6 +41,26 @@ pub fn asNode(self: *Marquee) *Node {
     return self.asElement().asNode();
 }
 
+fn getLoop(self: *Marquee) i32 {
+    const value = self.asElement().getAttributeSafe(.wrap("loop")) orelse return -1;
+    const parsed = HtmlElement.parseInteger(value) orelse return -1;
+    if (parsed == -1 or parsed > 0) return @intCast(@min(parsed, std.math.maxInt(i32)));
+    return -1;
+}
+
+fn setLoop(self: *Marquee, value: i32, frame: *Frame) !void {
+    if (value != -1 and value <= 0) {
+        return frame.js.fail(error.IndexSizeError, "The provided value ({d}) is neither positive nor -1.", .{value});
+    }
+    var buf: [16]u8 = undefined;
+    const str = std.fmt.bufPrint(&buf, "{d}", .{value}) catch unreachable;
+    try self.asElement().setAttributeSafe(.wrap("loop"), .wrap(str), frame);
+}
+
+// Nothing scrolls, so there is nothing to start or stop.
+fn start(_: *Marquee) void {}
+fn stop(_: *Marquee) void {}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Marquee);
 
@@ -54,11 +76,14 @@ pub const JsApi = struct {
     pub const direction = reflect.enumerated("direction", &.{ "up", "right", "down", "left" }, .{ .missing = "left" });
     pub const height = reflect.string("height");
     pub const hspace = reflect.unsignedLong("hspace", .{});
+    pub const loop = bridge.accessor(Marquee.getLoop, Marquee.setLoop, .{ .ce_reactions = true });
     pub const scrollAmount = reflect.unsignedLong("scrollamount", .{ .default = 6 });
     pub const scrollDelay = reflect.unsignedLong("scrolldelay", .{ .default = 85 });
     pub const trueSpeed = reflect.boolean("truespeed");
     pub const vspace = reflect.unsignedLong("vspace", .{});
     pub const width = reflect.string("width");
+    pub const start = bridge.function(Marquee.start, .{});
+    pub const stop = bridge.function(Marquee.stop, .{});
 };
 
 const testing = @import("../../../../testing.zig");

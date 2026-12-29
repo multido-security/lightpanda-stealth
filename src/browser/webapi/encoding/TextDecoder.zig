@@ -43,21 +43,24 @@ const InitOpts = struct {
 
 /// The encoding a TextDecoder or TextDecoderStream label names: a RangeError
 /// for an unknown label, and for "replacement", which can't decode.
-pub fn encodingForLabel(label_: ?[]const u8) !html5ever.EncodingInfo {
-    const info = html5ever.EncodingInfo.forLabel(label_ orelse "utf-8") orelse return error.RangeError;
+pub fn encodingForLabel(label_: ?[]const u8, exec: *const js.Execution) !html5ever.EncodingInfo {
+    const label = label_ orelse "utf-8";
+    const info = html5ever.EncodingInfo.forLabel(label) orelse {
+        return exec.js.fail(error.RangeError, "The encoding label provided ('{s}') is invalid.", .{label});
+    };
     if (std.mem.eql(u8, info.name(), "replacement")) {
-        return error.RangeError;
+        return exec.js.fail(error.RangeError, "The encoding label provided ('{s}') is invalid.", .{label});
     }
     return info;
 }
 
-pub fn init(label_: ?[]const u8, opts_: ?InitOpts, page: *Page) !*TextDecoder {
-    const info = try encodingForLabel(label_);
+pub fn init(label_: ?[]const u8, opts_: ?InitOpts, exec: *const js.Execution) !*TextDecoder {
+    const info = try encodingForLabel(label_, exec);
     const enc_name = info.name();
 
     // Only ever holds the decoder itself and the lazily-lowercased encoding
     // name; decode output comes from the caller's call_arena.
-    const arena = try page.getArena(.tiny, "TextDecoder");
+    const arena = try exec.page.getArena(.tiny, "TextDecoder");
     errdefer arena.release();
 
     const opts = opts_ orelse InitOpts{};
@@ -135,6 +138,12 @@ pub fn decode(self: *TextDecoder, input_: ?js.AllowSharedBufferSource, opts_: ?D
     html5ever.encoding_decoder_free(decoder);
     self._decoder = null;
     self._bom_seen = false;
+    if (comptime lp.build_config.api_trace) {
+        // What a script decodes right after a traced style write.
+        if (@import("../../js/Caller.zig").api_trace_burst.load(.monotonic) > 0) {
+            std.debug.print("API-DEC {f}\n", .{std.json.fmt(result[0..@min(result.len, 300)], .{})});
+        }
+    }
     return result;
 }
 
@@ -232,10 +241,11 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(TextDecoder.init, .{});
-    pub const decode = bridge.function(TextDecoder.decode, .{});
+
     pub const encoding = bridge.accessor(TextDecoder.getEncoding, null, .{});
     pub const fatal = bridge.accessor(TextDecoder.getFatal, null, .{});
     pub const ignoreBOM = bridge.accessor(TextDecoder.getIgnoreBOM, null, .{});
+    pub const decode = bridge.function(TextDecoder.decode, .{});
 };
 
 const testing = @import("../../../testing.zig");

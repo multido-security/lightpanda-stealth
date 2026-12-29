@@ -67,6 +67,7 @@ pub const actions = @import("browser/actions.zig");
 pub const Browser = @import("browser/Browser.zig");
 pub const Session = @import("browser/Session.zig");
 pub const markdown = @import("browser/markdown.zig");
+pub const Turnstile = @import("browser/Turnstile.zig");
 pub const screenshot = @import("browser/screenshot.zig");
 pub const RenderTree = @import("browser/RenderTree.zig");
 pub const interactive = @import("browser/interactive.zig");
@@ -229,6 +230,10 @@ fn resolveWaitUntil(opts: FetchOpts) ?Config.WaitUntil {
     return null;
 }
 
+/// How long a page still on a bot challenge keeps running before it counts
+/// as failed.
+const bot_challenge_grace_ms = 5000;
+
 fn remainingMs(timer: std.Io.Timestamp, budget_ms: u32) u32 {
     return budget_ms -| @as(u32, @intCast(timer.untilNow(io, .boot).toMilliseconds()));
 }
@@ -268,6 +273,7 @@ pub fn fetch(app: *App, browser: *Browser, urls: []const [:0]const u8, opts: Fet
 
     // Stash scripts user want to inject.
     session.inject_scripts = opts.inject_script.items;
+    session.solve_bot_challenges = true;
 
     // One page per url. `PageHandle.frame()` always re-resolves the live frame,
     // so the handles stay valid across navigate / wait. The Runner's wait paths
@@ -365,6 +371,34 @@ pub fn fetch(app: *App, browser: *Browser, urls: []const [:0]const u8, opts: Fet
                 err.* = e;
             };
         }
+    }
+
+    // Solve Cloudflare Turnstile challenges before judging the pages.
+    for (pages.items, errors) |page, *err| {
+        if (err.* != null) continue;
+        const frame = page.frame() orelse continue;
+        const challenge = frame._bot_challenge orelse continue;
+        if (challenge != .cloudflare) continue;
+        const remaining = remainingMs(timer, opts.wait_ms);
+        if (remaining == 0) continue;
+        log.info(.app, "bot challenge solving", .{ .url = frame.url });
+        const solved = Turnstile.solveCloudflare(&runner, frame._frame_id, remaining) catch false;
+        if (solved) {
+            const left = remainingMs(timer, opts.wait_ms);
+            if (left > 0) {
+                runner.waitForAll(left, .{ .until = .load }) catch {};
+            }
+        }
+    }
+
+    // A page still on a challenge keeps running a little longer before it
+    // counts as failed, past the wait budget: a challenge can pass late.
+    for (pages.items, errors) |page, *err| {
+        if (err.* != null) continue;
+        const frame = page.frame() orelse continue;
+        if (frame._bot_challenge == null) continue;
+        log.info(.app, "bot challenge grace", .{ .url = frame.url, .ms = bot_challenge_grace_ms });
+        Turnstile.waitOutChallenge(&runner, frame._frame_id, bot_challenge_grace_ms);
     }
 
     var http_error = false;

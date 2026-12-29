@@ -66,8 +66,8 @@ pub fn getForm(self: *Button) ?*Form {
     return Form.ownerOf(self.asElement());
 }
 
-fn getLabels(self: *Button, frame: *Frame) !js.Array {
-    return @import("Label.zig").getControlLabels(self.asElement(), frame);
+fn getLabels(self: *Button, frame: *Frame) !js.Value {
+    return @import("Label.zig").labelsList(self.asElement(), frame);
 }
 
 // Form submission attribute overrides
@@ -191,6 +191,44 @@ pub fn getValue(self: *const Button) []const u8 {
     return self.asConstElement().getAttributeInterned("value") orelse "";
 }
 
+fn getCommandForElement(self: *Button) ?*Element {
+    const el = self.asElement();
+    const id = el.getAttributeSafe(.wrap("commandfor")) orelse return null;
+    return Frame.getElementByIdFromNode(el.asNode(), id);
+}
+
+fn setCommandForElement(self: *Button, value: ?*Element, frame: *Frame) !void {
+    const el = self.asElement();
+    const target = value orelse return el.removeAttribute(.wrap("commandfor"), frame);
+    try el.setAttributeSafe(.wrap("commandfor"), .wrap(target.getId() orelse ""), frame);
+}
+
+fn getInterestForElement(self: *Button) ?*Element {
+    const el = self.asElement();
+    const id = el.getAttributeSafe(.wrap("interestfor")) orelse return null;
+    return Frame.getElementByIdFromNode(el.asNode(), id);
+}
+
+fn setInterestForElement(self: *Button, value: ?*Element, frame: *Frame) !void {
+    const el = self.asElement();
+    const target = value orelse return el.removeAttribute(.wrap("interestfor"), frame);
+    try el.setAttributeSafe(.wrap("interestfor"), .wrap(target.getId() orelse ""), frame);
+}
+
+// The command attribute: a built-in command or a custom one ("--name").
+fn getCommand(self: *Button) []const u8 {
+    const value = self.asElement().getAttributeSafe(.wrap("command")) orelse return "";
+    if (std.mem.startsWith(u8, value, "--")) return value;
+    inline for (.{ "toggle-popover", "show-popover", "hide-popover", "close", "request-close", "show-modal" }) |keyword| {
+        if (std.ascii.eqlIgnoreCase(value, keyword)) return keyword;
+    }
+    return "";
+}
+
+fn setCommand(self: *Button, value: []const u8, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(.wrap("command"), .wrap(value), frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Button);
 
@@ -202,21 +240,24 @@ pub const JsApi = struct {
     const reflect = Element.Reflect(Button);
 
     pub const disabled = reflect.boolean("disabled");
-    pub const name = reflect.string("name");
     pub const form = bridge.accessor(Button.getForm, null, .{});
     pub const formAction = bridge.accessor(Button.getFormAction, Button.setFormAction, .{ .ce_reactions = true });
     pub const formEnctype = bridge.accessor(Button.getFormEnctype, Button.setFormEnctype, .{ .ce_reactions = true });
     pub const formMethod = bridge.accessor(Button.getFormMethod, Button.setFormMethod, .{ .ce_reactions = true });
     pub const formNoValidate = bridge.accessor(Button.getFormNoValidate, Button.setFormNoValidate, .{ .ce_reactions = true });
     pub const formTarget = reflect.string("formtarget");
-    pub const value = reflect.string("value");
+    pub const name = reflect.string("name");
     pub const @"type" = reflect.enumerated("type", &.{ "submit", "reset", "button" }, .{ .missing = "submit" });
-    pub const labels = bridge.accessor(Button.getLabels, null, .{});
-    pub const popoverTargetElement = bridge.accessor(Button.getPopoverTargetElement, Button.setPopoverTargetElement, .{ .ce_reactions = true });
-    pub const popoverTargetAction = bridge.accessor(Button.getPopoverTargetAction, Button.setPopoverTargetAction, .{ .ce_reactions = true });
+    pub const value = reflect.string("value");
     pub const willValidate = bridge.accessor(Button.getWillValidate, null, .{});
     pub const validity = bridge.accessor(Button.getValidity, null, .{});
     pub const validationMessage = bridge.accessor(Button.getValidationMessage, null, .{});
+    pub const labels = bridge.accessor(Button.getLabels, null, .{});
+    pub const popoverTargetElement = bridge.accessor(Button.getPopoverTargetElement, Button.setPopoverTargetElement, .{ .ce_reactions = true });
+    pub const popoverTargetAction = bridge.accessor(Button.getPopoverTargetAction, Button.setPopoverTargetAction, .{ .ce_reactions = true });
+    pub const commandForElement = bridge.accessor(Button.getCommandForElement, Button.setCommandForElement, .{ .ce_reactions = true });
+    pub const command = bridge.accessor(Button.getCommand, Button.setCommand, .{ .ce_reactions = true });
+    pub const interestForElement = bridge.accessor(Button.getInterestForElement, Button.setInterestForElement, .{ .ce_reactions = true });
     pub const checkValidity = bridge.function(Button.checkValidity, .{});
     pub const reportValidity = bridge.function(Button.reportValidity, .{});
     pub const setCustomValidity = bridge.function(Button.setCustomValidity, .{});

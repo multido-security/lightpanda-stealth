@@ -53,7 +53,7 @@ default_sanitizer: *Sanitizer,
 render_fonts: screenshot.Fonts,
 
 pub fn init(allocator: Allocator, config: *const Config) !*App {
-    Fingerprint.randomize();
+    Fingerprint.init(config.deviceProfile());
 
     const platform = try Platform.init(.{
         .v8_flags = config.v8Flags(),

@@ -189,21 +189,24 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const toString = bridge.function(Location.toString, .{});
-    pub const href = bridge.accessor(Location.toString, setHref, .{});
+    // Every Location member is [LegacyUnforgeable]: an own, non-configurable
+    // property of the location object, Location.prototype keeping only its
+    // constructor. In Chrome's order.
+    const unforgeable: js.Caller.Function.Opts = .{ .unforgeable = true, .deletable = false };
+    pub const href = bridge.accessor(Location.toString, setHref, unforgeable);
     fn setHref(self: *const Location, url: [:0]const u8, frame: *Frame) !void {
         return self.assign(url, frame);
     }
-
-    pub const search = bridge.accessor(Location.getSearch, Location.setSearch, .{});
-    pub const hash = bridge.accessor(Location.getHash, Location.setHash, .{});
-    pub const pathname = bridge.accessor(Location.getPathname, Location.setPathname, .{});
-    pub const hostname = bridge.accessor(Location.getHostname, null, .{});
-    pub const host = bridge.accessor(Location.getHost, null, .{});
-    pub const port = bridge.accessor(Location.getPort, null, .{});
-    pub const origin = bridge.accessor(Location.getOrigin, null, .{});
-    pub const protocol = bridge.accessor(Location.getProtocol, null, .{});
-    pub const assign = bridge.function(Location.assign, .{});
-    pub const replace = bridge.function(Location.replace, .{});
-    pub const reload = bridge.function(Location.reload, .{});
+    pub const origin = bridge.accessor(Location.getOrigin, null, unforgeable);
+    pub const protocol = bridge.accessor(Location.getProtocol, null, unforgeable);
+    pub const host = bridge.accessor(Location.getHost, null, unforgeable);
+    pub const hostname = bridge.accessor(Location.getHostname, null, unforgeable);
+    pub const port = bridge.accessor(Location.getPort, null, unforgeable);
+    pub const pathname = bridge.accessor(Location.getPathname, Location.setPathname, unforgeable);
+    pub const search = bridge.accessor(Location.getSearch, Location.setSearch, unforgeable);
+    pub const hash = bridge.accessor(Location.getHash, Location.setHash, unforgeable);
+    pub const assign = bridge.function(Location.assign, unforgeable);
+    pub const reload = bridge.function(Location.reload, unforgeable);
+    pub const replace = bridge.function(Location.replace, unforgeable);
+    pub const toString = bridge.function(Location.toString, unforgeable);
 };

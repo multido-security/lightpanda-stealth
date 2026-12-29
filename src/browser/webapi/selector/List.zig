@@ -583,6 +583,38 @@ fn isReadWrite(el: *Node.Element) bool {
 
 // Only input, select and textarea can be required, and an input only for the
 // types the required attribute applies to.
+// The element's directionality, as :dir() takes it: from its nearest dir
+// attribute, dir=auto by the first strong character of its text, ltr
+// without one.
+fn directionality(el: *Node.Element) Selector.Direction {
+    var current: ?*Node.Element = el;
+    while (current) |e| : (current = e.parentElement()) {
+        const raw = e.getAttributeSafe(comptime .wrap("dir")) orelse continue;
+        const value = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (std.ascii.eqlIgnoreCase(value, "ltr")) return .ltr;
+        if (std.ascii.eqlIgnoreCase(value, "rtl")) return .rtl;
+        if (std.ascii.eqlIgnoreCase(value, "auto")) return firstStrong(e.asNode());
+        // an invalid value is as if there were none
+    }
+    return .ltr;
+}
+
+fn firstStrong(root: *Node) Selector.Direction {
+    var tw = TreeWalker.init(root, .{});
+    while (tw.next()) |node| {
+        const text = node.is(Node.CData.Text) orelse continue;
+        var it: std.unicode.Utf8Iterator = .{ .bytes = text.asCData()._data.str(), .i = 0 };
+        while (it.nextCodepoint()) |cp| {
+            switch (cp) {
+                0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF => return .rtl,
+                'A'...'Z', 'a'...'z', 0xC0...0x058F, 0x0900...0x1FFF, 0x3040...0x9FFF, 0xAC00...0xD7AF => return .ltr,
+                else => {},
+            }
+        }
+    }
+    return .ltr;
+}
+
 fn isRequired(el: *Node.Element) bool {
     if (el.hasAttributeInterned("required") == false) {
         return false;
@@ -776,6 +808,19 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, scope: *N
             const registry = &frame.window._custom_elements;
             return registry.get(tag_name) != null;
         },
+
+        .state => |name| {
+            const custom = el.is(Node.Element.Html.Custom) orelse return false;
+            const internals = custom._internals orelse return false;
+            const states = internals._states orelse return false;
+            return states.contains(name);
+        },
+        .open => {
+            if (el.is(Node.Element.Html.Details) == null and el.is(Node.Element.Html.Dialog) == null) return false;
+            return el.getAttributeSafe(comptime .wrap("open")) != null;
+        },
+        .dir => |dir| return dir != .other and directionality(el) == dir,
+        .never => return false,
 
         // Functional
         .lang => |expected| {

@@ -98,33 +98,30 @@ pub fn getOuterHTML(self: *Template, writer: *std.Io.Writer, frame: *Frame) !voi
     try writer.writeByte('>');
 }
 
+fn getShadowRootReferenceTarget(self: *Template) ?[]const u8 {
+    return self.asElement().getAttributeSafe(.wrap("shadowrootreferencetarget"));
+}
+
+fn setShadowRootReferenceTarget(self: *Template, value: ?[]const u8, frame: *Frame) !void {
+    const el = self.asElement();
+    const v = value orelse return el.removeAttribute(.wrap("shadowrootreferencetarget"), frame);
+    try el.setAttributeSafe(.wrap("shadowrootreferencetarget"), .wrap(v), frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Template);
 
     pub const Meta = struct {
         pub const name = "HTMLTemplateElement";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "htmlFor";
     };
 
+    const reflect = Element.Reflect(Template);
+
     pub const content = bridge.accessor(Template.getContent, null, .{});
-    pub const innerHTML = bridge.accessor(_getInnerHTML, _setInnerHTML, .{ .ce_reactions = true });
 
-    fn _getInnerHTML(self: *Template, frame: *Frame) ![]const u8 {
-        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-        try self._content.getInnerHTML(&buf.writer, frame);
-        return buf.written();
-    }
-    fn _setInnerHTML(self: *Template, value: js.Value, frame: *Frame) !void {
-        // `[LegacyNullToEmptyString] DOMString`: a JS null becomes "", not "null".
-        return self.setInnerHTML(if (value.isNull()) "" else try value.toZig([]const u8), frame);
-    }
-
-    pub const outerHTML = bridge.accessor(_getOuterHTML, null, .{});
-    fn _getOuterHTML(self: *Template, frame: *Frame) ![]const u8 {
-        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-        try self.getOuterHTML(&buf.writer, frame);
-        return buf.written();
-    }
+    // innerHTML and outerHTML are Element's, which serialize the content.
 
     pub const shadowRootMode = bridge.accessor(Template.getShadowRootMode, Template.setShadowRootMode, .{ .ce_reactions = true });
 
@@ -151,6 +148,11 @@ pub const JsApi = struct {
     fn _setShadowRootSerializable(self: *Template, value: bool, frame: *Frame) !void {
         try self.setBoolAttribute(.wrap("shadowrootserializable"), value, frame);
     }
+
+    pub const shadowRootCustomElementRegistry = reflect.string("shadowrootcustomelementregistry");
+    pub const shadowRootSlotAssignment = reflect.enumerated("shadowrootslotassignment", &.{ "manual", "named" }, .{ .missing = "named" });
+    pub const htmlFor = reflect.string("for");
+    pub const shadowRootReferenceTarget = bridge.accessor(Template.getShadowRootReferenceTarget, Template.setShadowRootReferenceTarget, .{ .ce_reactions = true });
 };
 
 pub const Build = struct {

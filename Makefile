@@ -57,6 +57,13 @@ V8_CACHE   := .lp-cache/prebuilt-v8/$(ZIG_V8_TAG)/$(V8_ARCHIVE)
 V8_SO_ASSET := libc_v8_$(V8_VERSION)_$(OS)_$(ARCH).so
 V8_SO_CACHE := .lp-cache/prebuilt-v8/$(ZIG_V8_TAG)/libc_v8.so
 
+# The prebuilt .so exports only the C binding, so a debug build can't reach
+# ObjectTemplate::SetCodeLike, and eval() can't compile a TrustedScript
+# (`trustedTypes` then stays hidden). `make relink-v8` relinks the .so from
+# the cached archive with that symbol exported too; build.zig prefers it.
+# The archive has CREL relocations: it needs clang++ and lld 19 or newer.
+V8_RELINKED := .lp-cache/prebuilt-v8/$(ZIG_V8_TAG)/code-like/libc_v8.so
+
 
 # Infos
 # -----
@@ -77,7 +84,7 @@ help:
 
 # $(ZIG) commands
 # ------------
-.PHONY: build build-v8-snapshot build-dev download-v8 run run-release test coverage bench data end2end clean
+.PHONY: build build-v8-snapshot build-dev download-v8 relink-v8 run run-release test coverage bench data end2end clean
 
 ## Download the prebuilt V8 libraries (skips the 10+ min source build)
 download-v8:
@@ -96,6 +103,14 @@ ifeq ($(OS)_$(ARCH),linux_x86_64)
 		|| (rm -f $(V8_SO_CACHE); printf "\033[31mDownload ERROR\033[0m\n"; exit 1) )
 	@printf "\033[32mShared V8 ready: %s\033[0m\n" "$(V8_SO_CACHE)"
 endif
+
+## Relink the shared V8 so eval() can compile a TrustedScript (see V8_RELINKED)
+relink-v8: download-v8
+	@mkdir -p $(dir $(V8_RELINKED))
+	clang++ -shared -fuse-ld=lld -nostdlib++ -o $(V8_RELINKED) -Wl,-soname,libc_v8.so \
+		-Wl,--version-script=build_tools/v8_exports.map \
+		-Wl,--whole-archive $(V8_CACHE) -Wl,--no-whole-archive -lpthread -ldl -lm
+	@printf "\033[32mRelinked shared V8: %s\033[0m\n" "$(V8_RELINKED)"
 
 ## Build v8 snapshot
 build-v8-snapshot:

@@ -951,6 +951,7 @@ pub const Script = struct {
             .src = url,
             .kind = fe.kind,
         });
+        if (comptime lp.build_config.api_trace) traceDumpScript(url, self.source.content());
 
         // A script runs in the main world, even when an isolated world
         // inserted it (e.g. Playwright's setContent uses document.write).
@@ -1349,4 +1350,18 @@ test "ScriptManagerBase: evaluate drops a ready async module when termination is
     frame.js.localScope(&ls);
     defer ls.deinit();
     try testing.expectEqual(false, (try ls.local.exec("globalThis.__late_async_ran === true", null)).toBool());
+}
+
+// -Dapi_trace diagnostics: with LP_SCRIPT_DUMP set to a directory, write each
+// script's source there as NNN.js before it runs.
+var trace_script_count: u32 = 0;
+fn traceDumpScript(url: []const u8, source: []const u8) void {
+    const dir_path = std.c.getenv("LP_SCRIPT_DUMP") orelse return;
+    trace_script_count += 1;
+    var name_buf: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&name_buf, "{d:0>3}.js", .{trace_script_count}) catch return;
+    var dir = std.Io.Dir.cwd().openDir(lp.io, std.mem.span(dir_path), .{}) catch return;
+    defer dir.close(lp.io);
+    dir.writeFile(lp.io, .{ .sub_path = name, .data = source }) catch return;
+    std.debug.print("SCRIPT-DUMP {s} {s}\n", .{ name, url });
 }

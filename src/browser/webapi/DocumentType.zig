@@ -82,6 +82,30 @@ pub fn remove(self: *DocumentType, frame: *Frame) !void {
     _ = try parent.removeChild(node, frame);
 }
 
+// ChildNode, as CharacterData has it.
+fn before(self: *DocumentType, nodes: js.Variadic(Node.NodeOrText), frame: *Frame) !void {
+    const node = self.asNode();
+    const parent = node.parentNode() orelse return;
+    for (nodes.values) |node_or_text| {
+        const child = try node_or_text.toNode(node.getDocument(frame));
+        _ = try parent.insertBefore(child, node, frame);
+    }
+}
+
+fn after(self: *DocumentType, nodes: js.Variadic(Node.NodeOrText), frame: *Frame) !void {
+    const node = self.asNode();
+    const parent = node.parentNode() orelse return;
+    const viable_next = Node.NodeOrText.viableNextSibling(node, nodes.values);
+    for (nodes.values) |node_or_text| {
+        const child = try node_or_text.toNode(node.getDocument(frame));
+        _ = try parent.insertBefore(child, viable_next, frame);
+    }
+}
+
+fn replaceWith(self: *DocumentType, nodes: js.Variadic(Node.NodeOrText), frame: *Frame) !void {
+    return self.asNode().replaceWithNodes(nodes.values, frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(DocumentType);
 
@@ -93,5 +117,8 @@ pub const JsApi = struct {
     pub const name = bridge.accessor(DocumentType.getName, null, .{});
     pub const publicId = bridge.accessor(DocumentType.getPublicId, null, .{});
     pub const systemId = bridge.accessor(DocumentType.getSystemId, null, .{});
+    pub const after = bridge.function(DocumentType.after, .{ .ce_reactions = true });
+    pub const before = bridge.function(DocumentType.before, .{ .ce_reactions = true });
     pub const remove = bridge.function(DocumentType.remove, .{});
+    pub const replaceWith = bridge.function(DocumentType.replaceWith, .{ .ce_reactions = true });
 };

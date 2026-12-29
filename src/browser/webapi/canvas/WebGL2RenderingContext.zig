@@ -16,11 +16,12 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! A WebGL 2 context that renders nothing, see webgl_impl.zig.
+//! A WebGL 2 context rendered in software, see webgl_impl.zig and webgl/.
 
 const Canvas = @import("../element/html/Canvas.zig");
 const gen = @import("webgl_generated.zig");
 const impl = @import("webgl_impl.zig");
+const State = @import("webgl/State.zig");
 
 pub fn registerTypes() []const type {
     return &.{WebGL2RenderingContext};
@@ -28,33 +29,22 @@ pub fn registerTypes() []const type {
 
 const WebGL2RenderingContext = @This();
 
-_canvas: *Canvas,
+_canvas: impl.Owner,
 // getExtension's objects, by index in gen.webgl2_extensions.
 _extensions: [gen.webgl2_extensions.len]?*anyopaque = @splat(null),
+// The GL state and drawing buffer, set up on first use.
+_gl: State = .{},
 
 const C = impl.Common(WebGL2RenderingContext, 2);
-pub const get_canvas = C.get_canvas;
-pub const get_drawingBufferWidth = C.get_drawingBufferWidth;
-pub const get_drawingBufferHeight = C.get_drawingBufferHeight;
-pub const get_drawingBufferFormat = C.get_drawingBufferFormat;
-pub const get_drawingBufferColorSpace = C.get_drawingBufferColorSpace;
-pub const set_drawingBufferColorSpace = C.set_drawingBufferColorSpace;
-pub const get_unpackColorSpace = C.get_unpackColorSpace;
-pub const set_unpackColorSpace = C.set_unpackColorSpace;
-pub const getParameter = C.getParameter;
-pub const getExtension = C.getExtension;
-pub const getSupportedExtensions = C.getSupportedExtensions;
-pub const getContextAttributes = C.getContextAttributes;
-pub const getShaderParameter = C.getShaderParameter;
-pub const getProgramParameter = C.getProgramParameter;
-pub const getShaderPrecisionFormat = C.getShaderPrecisionFormat;
-pub const createShader = C.createShader;
-pub const checkFramebufferStatus = C.checkFramebufferStatus;
-pub const getAttribLocation = C.getAttribLocation;
-pub const getFragDataLocation = C.getFragDataLocation;
-pub const getUniformLocation = C.getUniformLocation;
-pub const getUniformBlockIndex = C.getUniformBlockIndex;
-pub const clientWaitSync = C.clientWaitSync;
-pub const getInternalformatParameter = C.getInternalformatParameter;
 
-pub const JsApi = gen.WebGL2RenderingContextApi(WebGL2RenderingContext);
+/// getContext's options (WebGLContextAttributes), before first use.
+pub const setAttributes = C.setAttributes;
+/// The drawing buffer as top-down, unpremultiplied RGBA8.
+pub const drawingBuffer = C.drawingBuffer;
+
+pub const JsApi = gen.WebGL2RenderingContextApi(WebGL2RenderingContext, C);
+
+const testing = @import("../../../testing.zig");
+test "WebApi: WebGL2 rendering" {
+    try testing.htmlRunner("canvas/webgl2_render.html", .{});
+}

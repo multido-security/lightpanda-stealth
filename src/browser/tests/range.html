@@ -1247,3 +1247,13 @@
   host.remove();
 }
 </script>
+
+<script id=expand>
+{
+  // Blink's expand(): present, returns undefined, ignores an unknown unit.
+  const r = document.createRange();
+  testing.expectEqual(0, Range.prototype.expand.length);
+  testing.expectEqual(undefined, r.expand('word'));
+  testing.expectEqual(undefined, r.expand('bogus'));
+}
+</script>

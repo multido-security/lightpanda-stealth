@@ -320,11 +320,11 @@ pub const JsApi = struct {
     pub const defaultValue = bridge.accessor(AudioParam.getDefaultValue, null, .{});
     pub const minValue = bridge.accessor(AudioParam.getMinValue, null, .{});
     pub const maxValue = bridge.accessor(AudioParam.getMaxValue, null, .{});
-    pub const setValueAtTime = bridge.function(AudioParam.setValueAtTime, .{});
-    pub const linearRampToValueAtTime = bridge.function(AudioParam.linearRampToValueAtTime, .{});
-    pub const exponentialRampToValueAtTime = bridge.function(AudioParam.exponentialRampToValueAtTime, .{});
-    pub const setTargetAtTime = bridge.function(AudioParam.setTargetAtTime, .{});
-    pub const setValueCurveAtTime = bridge.function(AudioParam.setValueCurveAtTime, .{});
-    pub const cancelScheduledValues = bridge.function(AudioParam.cancelScheduledValues, .{});
     pub const cancelAndHoldAtTime = bridge.function(AudioParam.cancelAndHoldAtTime, .{});
+    pub const cancelScheduledValues = bridge.function(AudioParam.cancelScheduledValues, .{});
+    pub const exponentialRampToValueAtTime = bridge.function(AudioParam.exponentialRampToValueAtTime, .{});
+    pub const linearRampToValueAtTime = bridge.function(AudioParam.linearRampToValueAtTime, .{});
+    pub const setTargetAtTime = bridge.function(AudioParam.setTargetAtTime, .{});
+    pub const setValueAtTime = bridge.function(AudioParam.setValueAtTime, .{});
+    pub const setValueCurveAtTime = bridge.function(AudioParam.setValueCurveAtTime, .{});
 };

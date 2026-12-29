@@ -23,6 +23,8 @@ const Frame = @import("../../../Frame.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const ValidityState = @import("ValidityState.zig");
+const Form = @import("Form.zig");
 const DOMTokenList = @import("../../collections.zig").DOMTokenList;
 
 const HtmlElement = @import("../Html.zig");
@@ -33,6 +35,8 @@ const Output = @This();
 pub const Proto = HtmlElement;
 
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
+_custom_validity: ?[]const u8 = null,
+_validity: ?*ValidityState = null,
 _default_value_override: ?[]const u8 = null,
 
 pub fn asElement(self: *Output) *Element {
@@ -71,8 +75,8 @@ pub fn reset(self: *Output, frame: *Frame) !void {
     self._default_value_override = null;
 }
 
-fn getLabels(self: *Output, frame: *Frame) !js.Array {
-    return @import("Label.zig").getControlLabels(self.asElement(), frame);
+fn getLabels(self: *Output, frame: *Frame) !js.Value {
+    return @import("Label.zig").labelsList(self.asElement(), frame);
 }
 
 fn getHtmlFor(self: *Output, frame: *Frame) !?*DOMTokenList {
@@ -88,6 +92,39 @@ fn setHtmlFor(self: *Output, value: String, frame: *Frame) !void {
     try list.setValue(value, frame);
 }
 
+// Barred from constraint validation: it never validates, yet keeps a custom
+// validity message (validity.customError) as Chrome does.
+pub fn getForm(self: *Output) ?*Form {
+    return Form.ownerOf(self.asElement());
+}
+
+fn getWillValidate(_: *const Output) bool {
+    return false;
+}
+
+fn getValidity(self: *Output, frame: *Frame) !*ValidityState {
+    if (self._validity) |v| return v;
+    const v = try frame._factory.create(ValidityState{ ._owner = self.asElement() });
+    self._validity = v;
+    return v;
+}
+
+fn getValidationMessage(_: *const Output) []const u8 {
+    return "";
+}
+
+fn checkValidity(_: *const Output) bool {
+    return true;
+}
+
+fn setCustomValidity(self: *Output, message: []const u8, frame: *Frame) !void {
+    self._custom_validity = if (message.len == 0) null else try frame.dupeString(message);
+}
+
+pub fn hasCustomValidity(self: *const Output) bool {
+    return self._custom_validity != null;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Output);
 
@@ -97,13 +134,20 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Output);
-    pub const name = reflect.string("name");
-    pub const @"type" = bridge.property("output", .{ .template = false, .readonly = true });
 
-    pub const value = bridge.accessor(Output.getValue, Output.setValue, .{ .ce_reactions = true });
-    pub const defaultValue = bridge.accessor(Output.getDefaultValue, Output.setDefaultValue, .{ .ce_reactions = true });
-    pub const labels = bridge.accessor(Output.getLabels, null, .{});
     pub const htmlFor = bridge.accessor(Output.getHtmlFor, Output.setHtmlFor, .{ .null_as_undefined = true, .ce_reactions = true });
+    pub const form = bridge.accessor(Output.getForm, null, .{});
+    pub const name = reflect.string("name");
+    pub const @"type" = bridge.fixed("output", .{});
+    pub const defaultValue = bridge.accessor(Output.getDefaultValue, Output.setDefaultValue, .{ .ce_reactions = true });
+    pub const value = bridge.accessor(Output.getValue, Output.setValue, .{ .ce_reactions = true });
+    pub const willValidate = bridge.accessor(Output.getWillValidate, null, .{});
+    pub const validity = bridge.accessor(Output.getValidity, null, .{});
+    pub const validationMessage = bridge.accessor(Output.getValidationMessage, null, .{});
+    pub const labels = bridge.accessor(Output.getLabels, null, .{});
+    pub const checkValidity = bridge.function(Output.checkValidity, .{});
+    pub const reportValidity = bridge.function(Output.checkValidity, .{});
+    pub const setCustomValidity = bridge.function(Output.setCustomValidity, .{});
 };
 
 const testing = @import("../../../../testing.zig");

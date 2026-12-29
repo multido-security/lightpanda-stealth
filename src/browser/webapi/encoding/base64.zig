@@ -39,6 +39,28 @@ pub const BinInput = union(enum) {
     }
 };
 
+// btoa and atob, with Blink's reasons for a refusal.
+pub fn btoa(ctx: *const js.Context, alloc: Allocator, value: js.Value) ![]const u8 {
+    const input = value.toZig(BinInput) catch |err| return switch (err) {
+        error.InvalidCharacterError => ctx.fail(error.InvalidCharacterError, "The string to be encoded contains characters outside of the Latin1 range.", .{}),
+        else => err,
+    };
+    return encode(alloc, input);
+}
+
+pub fn atob(ctx: *const js.Context, alloc: Allocator, value: js.Value) !js.String.OneByte {
+    const not_encoded = "The string to be decoded is not correctly encoded.";
+    const input = value.toZig(BinInput) catch |err| return switch (err) {
+        error.InvalidCharacterError => ctx.fail(error.InvalidCharacterError, not_encoded, .{}),
+        else => err,
+    };
+    const decoded = decode(alloc, input) catch |err| return switch (err) {
+        error.InvalidCharacterError => ctx.fail(error.InvalidCharacterError, not_encoded, .{}),
+        else => err,
+    };
+    return .{ .bytes = decoded };
+}
+
 pub fn encode(alloc: Allocator, in: BinInput) ![]const u8 {
     const input = in.bytes();
     const encoded_len = std.base64.standard.Encoder.calcSize(input.len);

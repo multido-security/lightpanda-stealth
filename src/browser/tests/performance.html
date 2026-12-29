@@ -287,7 +287,7 @@
     // navigationStart must be a number (sites access performance.timing.navigationStart)
     const timing = performance.timing;
     testing.expectEqual('number', typeof timing.navigationStart);
-    testing.expectEqual(0, timing.navigationStart);
+    testing.expectEqual(Math.floor(performance.timeOrigin), timing.navigationStart);
   }
 </script>
 
@@ -307,7 +307,18 @@
     ];
     for (const prop of props) {
       testing.expectEqual('number', typeof timing[prop]);
+      testing.expectEqual(timing[prop], timing.toJSON()[prop]);
     }
+
+    // Steps that happened are in order, and in Unix time.
+    const steps = ['navigationStart', 'fetchStart', 'requestStart', 'responseStart', 'responseEnd', 'domLoading'];
+    for (let i = 1; i < steps.length; i++) {
+      testing.expectEqual(true, timing[steps[i]] >= timing[steps[i - 1]]);
+    }
+    // Still parsing.
+    testing.expectEqual(0, timing.loadEventEnd);
+    testing.expectEqual({ type: 0, redirectCount: 0 }, performance.navigation.toJSON());
+    testing.expectEqual(1, PerformanceNavigation.TYPE_RELOAD);
   }
 </script>
 
@@ -359,7 +370,7 @@
   {
     // The most commonly used property — must be a number (not undefined)
     testing.expectEqual('number', typeof performance.timing.navigationStart);
-    testing.expectEqual(0, performance.timing.navigationStart);
+    testing.expectEqual(Math.floor(performance.timeOrigin), performance.timing.navigationStart);
   }
 </script>
 
@@ -608,4 +619,29 @@
 <script id=timeOrigin_is_unix_epoch>
   // timeOrigin + now() is the current wall-clock time, like Date.now().
   testing.expectEqual(true, Math.abs(performance.timeOrigin + performance.now() - Date.now()) < 1000);
+</script>
+
+<script id=clamped_to_100us>
+  // Chrome clamps every DOMHighResTimeStamp to 100us in a page that isn't
+  // cross-origin isolated, and a finer clock is a tell.
+  {
+    const onGrid = (ms) => Math.abs(ms * 10 - Math.round(ms * 10)) < 1e-6;
+    let last = performance.now();
+    let steps = 0;
+    const end = last + 20;
+    while (last < end) {
+      const t = performance.now();
+      testing.expectEqual(true, onGrid(t));
+      if (t !== last) {
+        testing.expectEqual(true, t - last > 0.099);
+        steps += 1;
+      }
+      last = t;
+    }
+    testing.expectEqual(true, steps > 0);
+    // Too large for the float check: Chrome's prints one decimal at most.
+    testing.expectEqual(true, (String(performance.timeOrigin).split('.')[1] || '').length <= 1);
+    testing.expectEqual(true, onGrid(new Event('x').timeStamp));
+    testing.expectEqual(true, onGrid(performance.mark('grid').startTime));
+  }
 </script>

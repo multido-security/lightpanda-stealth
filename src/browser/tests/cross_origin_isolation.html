@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<script src="testing.js"></script>
+<body>
+<script id=top_isolated>
+{
+  // Served with COOP same-origin and COEP require-corp: Chrome 155 makes it
+  // cross-origin isolated, with the SharedArrayBuffer global and a 5us clock.
+  testing.expectEqual(true, crossOriginIsolated);
+  const d = Object.getOwnPropertyDescriptor(window, 'SharedArrayBuffer');
+  testing.expectEqual('function,false,true,true', [typeof d.value, d.enumerable, d.writable, d.configurable].join(','));
+  testing.expectEqual('function SharedArrayBuffer() { [native code] }', Function.prototype.toString.call(SharedArrayBuffer));
+  testing.expectEqual(8, new SharedArrayBuffer(8).byteLength);
+  const end = performance.now() + 5;
+  let fine = false;
+  while (!fine && performance.now() < end) fine = Math.round(performance.now() * 1000) % 100 !== 0;
+  testing.expectEqual(true, fine);
+}
+</script>
+<script id=frames_isolated type=module>
+{
+  // A frame is isolated when it sent a COEP too and its permissions policy
+  // allows cross-origin-isolated: a cross-origin one needs the allow attribute.
+  const state = await testing.async();
+  const reports = {};
+  addEventListener('message', (e) => {
+    if (!e.data || !e.data.coi) return;
+    reports[e.data.coi] = e.data.report;
+    if (Object.keys(reports).length === 4) state.resolve(reports);
+  });
+  const add = (src, allow) => {
+    const f = document.createElement('iframe');
+    if (allow) f.allow = allow;
+    f.src = src;
+    document.body.appendChild(f);
+  };
+  add('support/coi_child.html#same');
+  add('http://localhost:9582/src/browser/tests/support/coi_child.html#cross_allowed', 'cross-origin-isolated');
+  add('http://localhost:9582/src/browser/tests/support/coi_child.html#cross_default');
+  add('support/coi_plain.html#same_no_coep');
+  await state.done((r) => {
+    testing.expectEqual('true,function,true', r.same);
+    testing.expectEqual('true,function,true', r.cross_allowed);
+    testing.expectEqual('false,undefined,false', r.cross_default);
+    testing.expectEqual('false,undefined,false', r.same_no_coep);
+  });
+}
+</script>
+<script id=worker_isolated type=module>
+{
+  // A dedicated worker shares its owner's isolation: the clock and the
+  // SharedArrayBuffer global come with it.
+  const state = await testing.async();
+  const src = `
+    const end = performance.now() + 5;
+    let fine = false;
+    while (!fine && performance.now() < end) fine = Math.round(performance.now() * 1000) % 100 !== 0;
+    postMessage([crossOriginIsolated, typeof SharedArrayBuffer, fine].join(','));`;
+  const worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+  worker.onmessage = (e) => state.resolve(e.data);
+  await state.done((report) => {
+    testing.expectEqual('true,function,true', report);
+  });
+}
+</script>
+</body>

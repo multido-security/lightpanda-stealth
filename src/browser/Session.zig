@@ -46,6 +46,7 @@ const ArenaPool = App.ArenaPool;
 // navigation history) within a Browser. It owns a set of live Pages — each a
 // root Frame and all of its descendants — and is responsible for Page
 // lifecycle (create, remove, replace on root navigation).
+const ClientHints = @import("../network/ClientHints.zig");
 
 const Session = @This();
 
@@ -63,6 +64,8 @@ cache_store: CacheStore, // Per-origin CacheStorage
 bridge_store: std.StringHashMapUnmanaged([]const u8) = .empty,
 notification: *Notification,
 cookie_jar: storage.Cookie.Jar,
+// What each origin asked for with Accept-CH.
+client_hints: ClientHints,
 /// User-provided scripts to inject into header.
 inject_scripts: []const []const u8 = &.{},
 
@@ -115,6 +118,9 @@ load_resources: Config.LoadResources,
 
 // opt-in unstable features (--experimental-features)
 experimental_features: Config.ExperimentalFeatures,
+
+// fetch mode: try to solve Cloudflare bot challenges it encounters
+solve_bot_challenges: bool = false,
 
 // attachShadow treats every mode as "open" (--force-open-shadow-roots)
 force_open_shadow_roots: bool,
@@ -177,6 +183,7 @@ pub fn init(self: *Session, browser: *Browser, notification: *Notification) !voi
         .browser = browser,
         .notification = notification,
         .cookie_jar = storage.Cookie.Jar.init(allocator, notification),
+        .client_hints = .init(allocator),
         ._console_messages = .init(allocator),
         .load_resources = browser.app.config.loadResources(),
         .experimental_features = browser.app.config.experimentalFeatures(),
@@ -206,6 +213,7 @@ pub fn deinit(self: *Session) void {
     }
 
     self.cookie_jar.deinit();
+    self.client_hints.deinit();
 
     {
         // Every context is disposed; this GC must not arm a termination.

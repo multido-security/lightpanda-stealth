@@ -1,0 +1,14 @@
+[package]
+name = "lightpanda-webaudio"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lightpanda_webaudio"
+path = "lib.rs"
+
+[dependencies]
+# Chrome 155's FFTFrame (third_party/rust/rustfft/v6, features avx, sse, neon):
+# its planner picks the kernels from the CPU, so the same version on the same
+# machine gives Chrome's float results.
+rustfft = "=6.4.1"

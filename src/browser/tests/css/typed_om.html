@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<script>
+  // What a value looks like: its class and its serialization.
+  function t(f) {
+    try {
+      const v = f();
+      if (v === null) return 'null';
+      if (typeof v === 'object') return Object.prototype.toString.call(v) + ' ' + String(v);
+      return typeof v + ' ' + String(v);
+    } catch (e) {
+      return e.name + ': ' + e.message;
+    }
+  }
+</script>
+
+<script id=shape>
+  {
+    testing.expectEqual(['toString', 'constructor'], Object.getOwnPropertyNames(CSSStyleValue.prototype));
+    testing.expectEqual(['length', 'name', 'prototype', 'parse', 'parseAll'], Object.getOwnPropertyNames(CSSStyleValue));
+    testing.expectEqual(['add', 'div', 'equals', 'max', 'min', 'mul', 'sub', 'to', 'toSum', 'type', 'constructor'], Object.getOwnPropertyNames(CSSNumericValue.prototype));
+    testing.expectEqual(['value', 'unit', 'constructor'], Object.getOwnPropertyNames(CSSUnitValue.prototype));
+    testing.expectEqual(2, CSSUnitValue.length);
+    testing.expectTrue(Object.getPrototypeOf(CSSMathSum.prototype) === CSSMathValue.prototype);
+    testing.expectTrue(Object.getPrototypeOf(CSSMathValue.prototype) === CSSNumericValue.prototype);
+    testing.expectTrue(Object.getPrototypeOf(CSSKeywordValue.prototype) === CSSStyleValue.prototype);
+    testing.expectEqual([0, 1, 3], [CSSMathSum.length, CSSMathNegate.length, CSSMathClamp.length]);
+    testing.expectEqual("TypeError: Failed to construct 'CSSStyleValue': Illegal constructor", t(() => new CSSStyleValue()));
+    testing.expectEqual("SyntaxError: Failed to construct 'CSSMathSum': Arguments can't be empty", t(() => new CSSMathSum()));
+
+    const names = Object.getOwnPropertyNames(CSS).filter((n) => typeof CSS[n] === 'function');
+    testing.expectEqual(67, names.length);
+    testing.expectEqual(['Hz', 'Q', 'cap', 'ch', 'cm'], names.slice(0, 5));
+    testing.expectEqual([...names].sort(), names);
+    testing.expectEqual('highlights', Object.getOwnPropertyNames(CSS)[0]);
+    testing.expectEqual('[object CSSUnitValue] 1.5hz', t(() => CSS.Hz(1.5)));
+    testing.expectEqual('khz', CSS.kHz(1).unit);
+    testing.expectEqual('[object CSSUnitValue] 1.5x', t(() => CSS.x(1.5)));
+    testing.expectEqual('[object CSSUnitValue] 2s', t(() => CSS.s(2)));
+  }
+</script>
+
+<script id=unit>
+  {
+    const v = CSS.px(1.5);
+    testing.expectEqual(1.5, v.value);
+    v.value = 3;
+    testing.expectEqual('3px', String(v));
+    testing.expectEqual("TypeError: Failed to set the 'value' property on 'CSSUnitValue': The provided double value is non-finite.", t(() => { v.value = 'x'; }));
+    testing.expectEqual("TypeError: Failed to construct 'CSSUnitValue': Invalid unit: foo", t(() => new CSSUnitValue(1, 'foo')));
+    testing.expectEqual('px', new CSSUnitValue(1, 'PX').unit);
+    testing.expectEqual('percent', new CSSUnitValue(1, '%').unit);
+    testing.expectEqual('1%', String(new CSSUnitValue(1, 'percent')));
+    testing.expectEqual("TypeError: Failed to construct 'CSSUnitValue': The provided double value is non-finite.", t(() => new CSSUnitValue(NaN, 'px')));
+    testing.expectEqual("TypeError: Failed to execute 'px' on 'CSS': The provided double value is non-finite.", t(() => CSS.px(Infinity)));
+    testing.expectEqual(['0px', '0.3px', '1e+21px', '1.23457px', '1e-07px', '-5'],
+      [CSS.px(-0), CSS.px(0.1 + 0.2), CSS.px(1e21), CSS.px(1.23456789), CSS.px(1e-7), CSS.number(-5)].map(String));
+    testing.expectEqual("TypeError: Failed to execute 'px' on 'CSS': 1 argument required, but only 0 present.", t(() => CSS.px()));
+    testing.expectEqual('[object CSSUnitValue] 2px', t(() => CSS.px('2')));
+  }
+</script>
+
+<script id=arithmetic>
+  {
+    const cases = [
+      [() => CSS.px(1).add(CSS.px(2)), '[object CSSUnitValue] 3px'],
+      [() => CSS.px(1).add(CSS.em(2)), '[object CSSMathSum] calc(1px + 2em)'],
+      [() => CSS.px(1).add(2), "TypeError: Failed to execute 'add' on 'CSSNumericValue': Incompatible types"],
+      [() => CSS.number(1).add(2), '[object CSSUnitValue] 3'],
+      [() => CSS.px(3).sub(CSS.px(1)), '[object CSSUnitValue] 2px'],
+      [() => CSS.px(3).mul(2), '[object CSSUnitValue] 6px'],
+      [() => CSS.px(3).mul(CSS.px(2)), '[object CSSMathProduct] calc(3px * 2px)'],
+      [() => CSS.px(3).div(2), '[object CSSUnitValue] 1.5px'],
+      [() => CSS.px(3).div(0), "RangeError: Failed to execute 'div' on 'CSSNumericValue': Can't divide-by-zero"],
+      [() => CSS.px(3).min(CSS.px(1), CSS.px(5)), '[object CSSUnitValue] 1px'],
+      [() => CSS.px(3).max(CSS.px(1)), '[object CSSUnitValue] 3px'],
+      [() => CSS.px(3).min(CSS.em(1)), '[object CSSMathMin] min(3px, 1em)'],
+      [() => CSS.px(1).equals(CSS.px(1)), 'boolean true'],
+      [() => CSS.px(1).equals(CSS.px(1), CSS.px(2)), 'boolean false'],
+      [() => CSS.px(1).equals(), 'boolean true'],
+      [() => CSS.in(1).to('px'), '[object CSSUnitValue] 96px'],
+      [() => CSS.px(96).to('in'), '[object CSSUnitValue] 1in'],
+      [() => CSS.px(1).to('em'), "TypeError: Failed to execute 'to' on 'CSSNumericValue': Cannot convert to em"],
+      [() => CSS.px(1).to('foo'), "SyntaxError: Failed to execute 'to' on 'CSSNumericValue': Invalid unit for conversion"],
+      [() => CSS.deg(180).to('rad'), '[object CSSUnitValue] 3.14159rad'],
+      [() => CSS.s(1).to('ms'), '[object CSSUnitValue] 1000ms'],
+      [() => CSS.kHz(1).to('hz'), '[object CSSUnitValue] 1000hz'],
+      [() => CSS.dppx(1).to('dpi'), '[object CSSUnitValue] 96dpi'],
+      [() => CSS.x(1).to('dppx'), '[object CSSUnitValue] 1dppx'],
+      [() => JSON.stringify(CSS.px(1).type()), 'string {"length":1}'],
+      [() => JSON.stringify(CSS.number(1).type()), 'string {}'],
+      [() => JSON.stringify(CSS.percent(1).type()), 'string {"percent":1}'],
+      [() => JSON.stringify(CSS.deg(1).type()), 'string {"angle":1}'],
+      [() => JSON.stringify(CSS.fr(1).type()), 'string {"flex":1}'],
+      [() => JSON.stringify(CSS.dpi(1).type()), 'string {"resolution":1}'],
+      [() => JSON.stringify(CSS.s(1).type()), 'string {"time":1}'],
+      [() => JSON.stringify(CSS.Hz(1).type()), 'string {"frequency":1}'],
+      [() => CSS.px(1).toSum('px'), '[object CSSMathSum] calc(1px)'],
+      [() => CSS.px(1).toSum(), '[object CSSMathSum] calc(1px)'],
+      [() => CSS.px(1).mul(CSS.number(2)), '[object CSSUnitValue] 2px'],
+      [() => CSS.px(1).sub(CSS.em(2)), '[object CSSMathSum] calc(1px - 2em)'],
+      [() => CSS.px(1).div(CSS.em(2)), '[object CSSMathProduct] calc(1px / 2em)'],
+      [() => CSS.px(1).add(CSS.em(2)).mul(2), '[object CSSMathProduct] calc((1px + 2em) * 2)'],
+      [() => new CSSMathNegate(CSS.px(1)), '[object CSSMathNegate] calc(-1px)'],
+      [() => new CSSMathInvert(2), '[object CSSMathInvert] calc(1 / 2)'],
+      [() => new CSSMathClamp(CSS.px(1), CSS.em(2), CSS.px(3)), '[object CSSMathClamp] clamp(1px, 2em, 3px)'],
+      [() => JSON.stringify(CSS.px(1).add(CSS.percent(1)).type()), 'string {"length":1,"percentHint":"length"}'],
+      [() => JSON.stringify(CSS.px(1).mul(CSS.px(2)).type()), 'string {"length":2}'],
+      [() => CSS.px(1).add(CSS.cm(1)).to('px'), '[object CSSUnitValue] 38.7953px'],
+    ];
+    for (const [f, expected] of cases) {
+      testing.expectEqual(expected, t(f), f.toString());
+    }
+    const sum = CSS.px(1).add(CSS.em(2));
+    testing.expectEqual('sum', sum.operator);
+    testing.expectTrue(sum.values === sum.values);
+    testing.expectEqual(2, sum.values.length);
+    testing.expectEqual('2em', String(sum.values[1]));
+    testing.expectEqual(undefined, sum.values[2]);
+    testing.expectEqual(['1px', '2em'], [...sum.values].map(String));
+    testing.expectEqual([0, 1], [...sum.values.keys()]);
+    const seen = [];
+    sum.values.forEach((v, i, list) => seen.push(String(v) + i + (list === sum.values)));
+    testing.expectEqual(['1px0true', '2em1true'], seen);
+  }
+</script>
+
+<script id=parse>
+  {
+    const cases = [
+      [() => CSSNumericValue.parse('10px'), '[object CSSUnitValue] 10px'],
+      [() => CSSNumericValue.parse(' 2em '), '[object CSSUnitValue] 2em'],
+      [() => CSSNumericValue.parse('50%'), '[object CSSUnitValue] 50%'],
+      [() => CSSNumericValue.parse('3'), '[object CSSUnitValue] 3'],
+      [() => CSSNumericValue.parse('calc(1px + 2px)'), '[object CSSMathSum] calc(3px)'],
+      [() => CSSNumericValue.parse('red'), "SyntaxError: Failed to execute 'parse' on 'CSSNumericValue': Invalid math expression"],
+      [() => CSSNumericValue.parse('10PX').unit, 'string px'],
+      [() => CSSNumericValue.parse('1.1px').value, 'number 1.1'],
+      [() => CSSStyleValue.parse('width', '10px'), '[object CSSUnitValue] 10px'],
+      [() => CSSStyleValue.parse('color', 'red'), '[object CSSStyleValue] red'],
+      [() => CSSStyleValue.parse('display', 'block'), '[object CSSKeywordValue] block'],
+      [() => CSSStyleValue.parse('width', 'red'), "TypeError: Failed to execute 'parse' on 'CSSStyleValue': The value provided ('red') could not be parsed as a 'width'."],
+      [() => CSSStyleValue.parse('nope', '1'), "TypeError: Failed to execute 'parse' on 'CSSStyleValue': Invalid property name"],
+      [() => CSSStyleValue.parseAll('width', '10px'), '[object Array] 10px'],
+      [() => CSSStyleValue.parse('--x', 'anything'), '[object CSSUnparsedValue] anything'],
+      [() => CSSStyleValue.parse('width', 'auto'), '[object CSSKeywordValue] auto'],
+    ];
+    for (const [f, expected] of cases) {
+      testing.expectEqual(expected, t(f), f.toString());
+    }
+  }
+</script>
+
+<script id=keyword_and_unparsed>
+  {
+    testing.expectEqual('[object CSSKeywordValue] auto', t(() => new CSSKeywordValue('auto')));
+    testing.expectEqual("TypeError: Failed to construct 'CSSKeywordValue': CSSKeywordValue does not support empty strings", t(() => new CSSKeywordValue('')));
+    const k = new CSSKeywordValue('a');
+    k.value = 'b';
+    testing.expectEqual('b', k.value);
+    testing.expectEqual("TypeError: Failed to construct 'CSSKeywordValue': 1 argument required, but only 0 present.", t(() => new CSSKeywordValue()));
+
+    const ref = new CSSVariableReferenceValue('--x', new CSSUnparsedValue(['1px']));
+    const u = new CSSUnparsedValue(['a ', ref]);
+    testing.expectEqual('a var(--x,1px)', String(u));
+    testing.expectEqual(2, u.length);
+    testing.expectTrue(u[1] === ref);
+    testing.expectEqual("TypeError: Failed to construct 'CSSVariableReferenceValue': Invalid custom property name", t(() => new CSSVariableReferenceValue('x')));
+  }
+</script>
+
+<script id=register_property>
+  {
+    testing.expectEqual(1, CSS.registerProperty.length);
+    testing.expectEqual('undefined undefined', t(() => CSS.registerProperty({name: '--a', syntax: '<length>', inherits: false, initialValue: '0px'})));
+    testing.expectEqual("InvalidModificationError: Failed to execute 'registerProperty' on 'CSS': The name provided has already been registered.", t(() => CSS.registerProperty({name: '--a', syntax: '<length>', inherits: false, initialValue: '0px'})));
+    testing.expectEqual("SyntaxError: Failed to execute 'registerProperty' on 'CSS': Custom property names must start with '--'.", t(() => CSS.registerProperty({name: 'a', inherits: false})));
+    testing.expectEqual("SyntaxError: Failed to execute 'registerProperty' on 'CSS': An initial value must be provided if the syntax is not '*'", t(() => CSS.registerProperty({name: '--b', syntax: '<length>', inherits: false})));
+    testing.expectEqual('undefined undefined', t(() => CSS.registerProperty({name: '--c', inherits: false})));
+    testing.expectEqual("TypeError: Failed to execute 'registerProperty' on 'CSS': Failed to read the 'inherits' property from 'PropertyDefinition': Required member is undefined.", t(() => CSS.registerProperty({})));
+    testing.expectEqual("TypeError: Failed to execute 'registerProperty' on 'CSS': The provided value is not of type 'PropertyDefinition'.", t(() => CSS.registerProperty(1.5)));
+  }
+</script>

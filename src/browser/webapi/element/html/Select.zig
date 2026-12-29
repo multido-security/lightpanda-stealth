@@ -458,8 +458,8 @@ pub fn getForm(self: *Select) ?*Form {
     return Form.ownerOf(self.asElement());
 }
 
-fn getLabels(self: *Select, frame: *Frame) !js.Array {
-    return @import("Label.zig").getControlLabels(self.asElement(), frame);
+fn getLabels(self: *Select, frame: *Frame) !js.Value {
+    return @import("Label.zig").labelsList(self.asElement(), frame);
 }
 
 // Constraint validation
@@ -525,6 +525,55 @@ pub fn getRequired(self: *const Select) bool {
     return self.asConstElement().getAttributeInterned("required") != null;
 }
 
+// The autocomplete attribute's IDL value: "on", "off" or an autofill field
+// name, lowercased, and "" for anything else.
+fn autocompleteValue(element: *const Element) []const u8 {
+    const value = std.mem.trim(u8, element.getAttributeSafe(.wrap("autocomplete")) orelse return "", " \t\n\r\x0c");
+    var buf: [64]u8 = undefined;
+    if (value.len > buf.len) return "";
+    const lower = std.ascii.lowerString(&buf, value);
+    inline for (autofill_names) |name| {
+        if (std.mem.eql(u8, lower, name)) return name;
+    }
+    return "";
+}
+
+const autofill_names = [_][]const u8{
+    "on",              "off",                  "name",               "honorific-prefix",   "given-name",
+    "additional-name", "family-name",          "honorific-suffix",   "nickname",           "username",
+    "new-password",    "current-password",     "one-time-code",      "organization-title", "organization",
+    "street-address",  "address-line1",        "address-line2",      "address-line3",      "address-level4",
+    "address-level3",  "address-level2",       "address-level1",     "country",            "country-name",
+    "postal-code",     "cc-name",              "cc-given-name",      "cc-additional-name", "cc-family-name",
+    "cc-number",       "cc-exp",               "cc-exp-month",       "cc-exp-year",        "cc-csc",
+    "cc-type",         "transaction-currency", "transaction-amount", "language",           "bday",
+    "bday-day",        "bday-month",           "bday-year",          "sex",                "url",
+    "photo",           "tel",                  "tel-country-code",   "tel-national",       "tel-area-code",
+    "tel-local",       "tel-local-prefix",     "tel-local-suffix",   "tel-extension",      "email",
+    "impp",            "webauthn",
+};
+
+fn getAutocomplete(self: *Select) []const u8 {
+    return autocompleteValue(self.asElement());
+}
+
+fn setAutocomplete(self: *Select, value: []const u8, frame: *Frame) !void {
+    try self.asElement().setAttributeSafe(.wrap("autocomplete"), .wrap(value), frame);
+}
+
+fn item(self: *Select, index: u32, frame: *Frame) !?*Element {
+    return (try self.getOptions(frame)).getAtIndex(index, frame);
+}
+
+fn namedItem(self: *Select, name: []const u8, frame: *Frame) !?*Element {
+    return (try self.getOptions(frame)).getByName(name);
+}
+
+// A picker needs a user gesture, which a script never has here.
+fn showPicker(_: *Select, frame: *Frame) !void {
+    return frame.js.fail(error.NotAllowedError, "showPicker() requires a user gesture.", .{});
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Select);
 
@@ -535,27 +584,31 @@ pub const JsApi = struct {
 
     const reflect = Element.Reflect(Select);
 
-    pub const value = bridge.accessor(Select.getValue, Select.setValue, .{});
-    pub const @"type" = bridge.accessor(Select.getType, null, .{});
-    pub const selectedIndex = bridge.accessor(Select.getSelectedIndex, Select.setSelectedIndex, .{});
-    pub const multiple = reflect.boolean("multiple");
+    pub const autocomplete = bridge.accessor(Select.getAutocomplete, Select.setAutocomplete, .{ .ce_reactions = true });
     pub const disabled = reflect.boolean("disabled");
+    pub const form = bridge.accessor(Select.getForm, null, .{});
+    pub const multiple = reflect.boolean("multiple");
     pub const name = reflect.string("name");
     pub const required = reflect.boolean("required");
-    pub const options = bridge.accessor(Select.getOptions, null, .{});
-    pub const selectedOptions = bridge.accessor(Select.getSelectedOptions, null, .{});
-    pub const form = bridge.accessor(Select.getForm, null, .{});
     pub const size = reflect.unsignedLong("size", .{});
+    pub const @"type" = bridge.accessor(Select.getType, null, .{});
+    pub const options = bridge.accessor(Select.getOptions, null, .{ .cache = .{ .private = "options" } });
     pub const length = bridge.accessor(Select.getLength, Select.setLength, .{ .ce_reactions = true });
-    pub const labels = bridge.accessor(Select.getLabels, null, .{});
+    pub const selectedOptions = bridge.accessor(Select.getSelectedOptions, null, .{ .cache = .{ .private = "selected_options" } });
+    pub const selectedIndex = bridge.accessor(Select.getSelectedIndex, Select.setSelectedIndex, .{});
+    pub const value = bridge.accessor(Select.getValue, Select.setValue, .{});
     pub const willValidate = bridge.accessor(Select.getWillValidate, null, .{});
     pub const validity = bridge.accessor(Select.getValidity, null, .{});
     pub const validationMessage = bridge.accessor(Select.getValidationMessage, null, .{});
+    pub const labels = bridge.accessor(Select.getLabels, null, .{});
     pub const add = bridge.function(Select.add, .{ .ce_reactions = true });
-    pub const remove = bridge.function(Select.remove, .{ .ce_reactions = true });
     pub const checkValidity = bridge.function(Select.checkValidity, .{});
+    pub const item = bridge.function(Select.item, .{});
+    pub const namedItem = bridge.function(Select.namedItem, .{});
+    pub const remove = bridge.function(Select.remove, .{ .ce_reactions = true });
     pub const reportValidity = bridge.function(Select.reportValidity, .{});
     pub const setCustomValidity = bridge.function(Select.setCustomValidity, .{});
+    pub const showPicker = bridge.function(Select.showPicker, .{});
 };
 
 pub const Build = struct {

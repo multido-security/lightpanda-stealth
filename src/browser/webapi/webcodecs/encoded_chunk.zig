@@ -143,7 +143,27 @@ fn EncodedChunk(comptime interface_name: [:0]const u8) type {
             return create(chunk_type, timestamp, if (has_duration) duration else null, data, page);
         }
 
-        pub const JsApi = struct {
+        // Chrome lists byteLength before duration on EncodedAudioChunk, and
+        // after it on EncodedVideoChunk.
+        pub const JsApi = if (std.mem.eql(u8, interface_name, "EncodedAudioChunk")) AudioApi else VideoApi;
+
+        const AudioApi = struct {
+            pub const bridge = js.Bridge(Self);
+
+            pub const Meta = struct {
+                pub const name = interface_name;
+                pub var class_id: bridge.ClassId = undefined;
+            };
+
+            pub const constructor = bridge.constructor(Self.init, .{});
+            pub const @"type" = bridge.accessor(Self.getType, null, .{});
+            pub const timestamp = bridge.accessor(Self.getTimestamp, null, .{});
+            pub const byteLength = bridge.accessor(Self.getByteLength, null, .{});
+            pub const duration = bridge.accessor(Self.getDuration, null, .{});
+            pub const copyTo = bridge.function(Self.copyTo, .{});
+        };
+
+        const VideoApi = struct {
             pub const bridge = js.Bridge(Self);
 
             pub const Meta = struct {

@@ -823,11 +823,15 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const currentEntry = bridge.accessor(Navigation.getCurrentEntry, null, .{});
+    pub const transition = bridge.accessor(Navigation.getTransition, null, .{});
     pub const activation = bridge.accessor(Navigation.getActivation, null, .{});
     pub const canGoBack = bridge.accessor(Navigation.getCanGoBack, null, .{});
     pub const canGoForward = bridge.accessor(Navigation.getCanGoForward, null, .{});
-    pub const currentEntry = bridge.accessor(Navigation.getCurrentEntry, null, .{});
-    pub const transition = bridge.accessor(Navigation.getTransition, null, .{});
+    pub const onnavigate = EventTarget.handlerAccessor(Navigation, "navigate");
+    pub const onnavigatesuccess = EventTarget.handlerAccessor(Navigation, "navigatesuccess");
+    pub const onnavigateerror = EventTarget.handlerAccessor(Navigation, "navigateerror");
+    pub const oncurrententrychange = EventTarget.handlerAccessor(Navigation, "currententrychange");
     pub const back = bridge.function(Navigation.back, .{});
     pub const entries = bridge.function(Navigation.entries, .{});
     pub const forward = bridge.function(Navigation.forward, .{});
@@ -835,11 +839,6 @@ pub const JsApi = struct {
     pub const reload = bridge.function(Navigation.reload, .{});
     pub const traverseTo = bridge.function(Navigation.traverseTo, .{});
     pub const updateCurrentEntry = bridge.function(Navigation.updateCurrentEntry, .{});
-
-    pub const onnavigate = EventTarget.handlerAccessor(Navigation, "navigate");
-    pub const oncurrententrychange = EventTarget.handlerAccessor(Navigation, "currententrychange");
-    pub const onnavigatesuccess = EventTarget.handlerAccessor(Navigation, "navigatesuccess");
-    pub const onnavigateerror = EventTarget.handlerAccessor(Navigation, "navigateerror");
 };
 
 const testing = @import("../../../testing.zig");

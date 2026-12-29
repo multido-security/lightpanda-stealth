@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<script src="testing.js"></script>
+<body>
+<script id=paint_after_late_shadow_content type=module>
+{
+  // Chrome 155 paints once a document has content, though a script adds it
+  // after DOMContentLoaded, into a closed shadow tree as a widget does. A
+  // document with nothing to show gets no paint entries.
+  const state = await testing.async();
+  const late = document.createElement('iframe');
+  late.srcdoc = "<body><script>setTimeout(() => { const root = document.body.attachShadow({ mode: 'closed' }); root.appendChild(document.createElement('span')).textContent = 'shown'; }, 120)<\/script></body>";
+  const empty = document.createElement('iframe');
+  empty.srcdoc = '<body><div></div></body>';
+  document.body.append(late, empty);
+  setTimeout(() => state.resolve([
+    late.contentWindow.performance.getEntriesByType('paint').map((e) => e.name).join(','),
+    empty.contentWindow.performance.getEntriesByType('paint').length,
+  ]), 700);
+  await state.done(([names, emptyCount]) => {
+    testing.expectEqual('first-paint,first-contentful-paint', names);
+    testing.expectEqual(0, emptyCount);
+  });
+}
+</script>
+</body>

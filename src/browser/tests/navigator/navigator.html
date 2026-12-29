@@ -30,18 +30,17 @@
 
   testing.expectEqual(null, navigator.doNotTrack);
 
-  // GPC must default to false — per https://w3c.github.io/gpc/#javascript-property
-  // the signal reflects an explicit user preference (Firefox defaults to false;
-  // Chrome doesn't expose the property at all). A true default makes
-  // GPC-compliant consent managers reject-all and skip their consent UI.
-  testing.expectEqual(false, navigator.globalPrivacyControl);
+  // Chrome doesn't expose GPC at all.
+  testing.expectEqual(false, 'globalPrivacyControl' in navigator);
+  testing.expectEqual('20030107', navigator.productSub);
+  testing.expectEqual('', navigator.vendorSub);
 
   // Every Navigator attribute must be a native accessor on the prototype
   for (const name of [
     'userAgent', 'appName', 'appCodeName', 'appVersion', 'platform',
     'language', 'languages', 'onLine', 'cookieEnabled', 'hardwareConcurrency',
     'deviceMemory', 'maxTouchPoints', 'vendor', 'product', 'webdriver',
-    'plugins', 'doNotTrack', 'globalPrivacyControl',
+    'plugins', 'doNotTrack', 'productSub', 'vendorSub',
   ]) {
     const desc = Object.getOwnPropertyDescriptor(Navigator.prototype, name);
     testing.expectEqual('function', typeof desc.get); // accessor on prototype
@@ -105,6 +104,80 @@
   }
 </script>
 
+<script id=permission_names type=module>
+  {
+    // Chrome 155's answers for a fresh profile: the PermissionStatus names
+    // its internal permission type, a few are granted from the start, and a
+    // name it doesn't know is a TypeError.
+    const state = await testing.async();
+    const ask = async (d) => {
+      try { const s = await navigator.permissions.query(d); return s.state + '|' + s.name; }
+      catch (e) { return e.name + ': ' + e.message; }
+    };
+    const prefix = "Failed to execute 'query' on 'Permissions': ";
+    const results = {
+      camera: await ask({ name: 'camera' }),
+      microphone: await ask({ name: 'microphone' }),
+      accelerometer: await ask({ name: 'accelerometer' }),
+      clipboard_write: await ask({ name: 'clipboard-write' }),
+      persistent: await ask({ name: 'persistent-storage' }),
+      periodic: await ask({ name: 'periodic-background-sync' }),
+      storage_access: await ask({ name: 'storage-access' }),
+      push: await ask({ name: 'push' }),
+      push_visible: await ask({ name: 'push', userVisibleOnly: true }),
+      fullscreen: await ask({ name: 'fullscreen' }),
+      fullscreen_ok: await ask({ name: 'fullscreen', allowWithoutGesture: true }),
+      nfc: await ask({ name: 'nfc' }),
+      bogus: await ask({ name: 'bogus' }),
+      empty: await ask({}),
+      number: await ask(5),
+    };
+    state.resolve();
+
+    await state.done(() => {
+      testing.expectEqual('prompt|video_capture', results.camera);
+      testing.expectEqual('prompt|audio_capture', results.microphone);
+      testing.expectEqual('granted|sensors', results.accelerometer);
+      testing.expectEqual('granted|clipboard_write', results.clipboard_write);
+      testing.expectEqual('prompt|durable_storage', results.persistent);
+      testing.expectEqual('denied|periodic_background_sync', results.periodic);
+      testing.expectEqual('granted|storage-access', results.storage_access);
+      testing.expectEqual('NotSupportedError: ' + prefix + "Push Permission without userVisibleOnly:true isn't supported yet.", results.push);
+      testing.expectEqual('prompt|notifications', results.push_visible);
+      testing.expectEqual('TypeError: ' + prefix + 'Fullscreen Permission only supports allowWithoutGesture:true.', results.fullscreen);
+      testing.expectEqual('denied|fullscreen', results.fullscreen_ok);
+      testing.expectEqual('TypeError: ' + prefix + 'Web NFC is not enabled.', results.nfc);
+      testing.expectEqual('TypeError: ' + prefix + "Failed to read the 'name' property from 'PermissionDescriptor': The provided value 'bogus' is not a valid enum value of type PermissionName.", results.bogus);
+      testing.expectEqual('TypeError: ' + prefix + "Failed to read the 'name' property from 'PermissionDescriptor': Required member is undefined.", results.empty);
+      testing.expectEqual('TypeError: ' + prefix + "parameter 1 is not of type 'object'.", results.number);
+    });
+  }
+</script>
+
+<script id=animation_frames type=module>
+  {
+    // A 60 Hz display's frames: a frame's callbacks share its time, and one
+    // queued by a callback runs in the next frame.
+    const state = await testing.async();
+    const times = await new Promise((resolve) => {
+      const out = [];
+      requestAnimationFrame((a) => {
+        out.push(a);
+        requestAnimationFrame((c) => { out.push(c); resolve(out); });
+      });
+      requestAnimationFrame((b) => out.push(b));
+    });
+    state.resolve();
+
+    await state.done(() => {
+      testing.expectEqual(times[0], times[1]);
+      const gap = times[2] - times[0];
+      testing.expectTrue(gap >= 16 && gap < 34);
+      testing.expectTrue(times[2] <= performance.now());
+    });
+  }
+</script>
+
 <script id=storage_estimate type=module>
   {
     const state = await testing.async();
@@ -113,11 +186,16 @@
     testing.expectTrue(p instanceof Promise);
 
     const estimate = await p;
+    const await_persisted = await navigator.storage.persisted();
     state.resolve();
 
     await state.done(() =>{
       testing.expectEqual(0, estimate.usage);
-      testing.expectEqual(1024 * 1024 * 1024, estimate.quota);
+      testing.expectEqual(10 * 1024 * 1024 * 1024, estimate.quota);
+      // A dictionary: a plain object whose members are own data properties.
+      testing.expectEqual(Object.prototype, Object.getPrototypeOf(estimate));
+      testing.expectEqual('{"quota":10737418240,"usage":0,"usageDetails":{}}', JSON.stringify(estimate));
+      testing.expectEqual(false, await_persisted);
     });
   }
 </script>
@@ -150,7 +228,7 @@
 <script id=userAgentData_highEntropy type=module>
   {
     const state = await testing.async();
-    const p = navigator.userAgentData.getHighEntropyValues(['architecture', 'platformVersion', 'fullVersionList']);
+    const p = navigator.userAgentData.getHighEntropyValues(['wow64', 'platformVersion', 'fullVersionList', 'uaFullVersion', 'formFactors']);
     testing.expectTrue(p instanceof Promise);
     const v = await p;
     state.resolve();
@@ -163,8 +241,9 @@
       testing.expectEqual(true, v.fullVersionList.some((b) => b.brand === 'Google Chrome'));
       testing.expectEqual(true, /^\d+\.0\.\d+\.\d+$/.test(v.uaFullVersion));
       testing.expectEqual(false, v.wow64);
-      testing.expectEqual(true, Array.isArray(v.formFactor));
-      testing.expectEqual('Desktop', v.formFactor[0]);
+      testing.expectEqual(['Desktop'], v.formFactors);
+      // Only what was asked for, on top of the low-entropy ones.
+      testing.expectEqual(['brands', 'formFactors', 'fullVersionList', 'mobile', 'platform', 'platformVersion', 'uaFullVersion', 'wow64'], Object.keys(v));
     });
   }
 </script>

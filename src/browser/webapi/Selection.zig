@@ -638,7 +638,7 @@ fn selectAllChildren(self: *Selection, parent: *Node, frame: *Frame) !void {
     try dispatchSelectionChangeEvent(frame);
 }
 
-fn setBaseAndExtent(
+pub fn setBaseAndExtent(
     self: *Selection,
     anchor_node: *Node,
     anchor_offset: u32,
@@ -727,6 +727,23 @@ fn setRange(self: *Selection, new_range: ?*Range, frame: *Frame) void {
     self._range = new_range;
 }
 
+// The selection's range as a StaticRange (none when nothing is selected).
+// The shadow roots it may reach into make no difference here.
+fn getComposedRanges(self: *Selection, _: ?js.Value, frame: *Frame) !js.Array {
+    const local = frame.js.local.?;
+    if (self.getRangeCount() == 0) return local.newArray(0);
+    const range = (self._range orelse return local.newArray(0)).asAbstractRange();
+    const static = try @import("StaticRange.zig").init(.{
+        .startContainer = range.getStartContainer(),
+        .startOffset = range.getStartOffset(),
+        .endContainer = range.getEndContainer(),
+        .endOffset = range.getEndOffset(),
+    }, frame);
+    const array = local.newArray(1);
+    _ = try array.set(0, static, .{});
+    return array;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Selection);
 
@@ -737,29 +754,35 @@ pub const JsApi = struct {
 
     pub const anchorNode = bridge.accessor(Selection.getAnchorNode, null, .{});
     pub const anchorOffset = bridge.accessor(Selection.getAnchorOffset, null, .{});
-    pub const direction = bridge.accessor(Selection.getDirection, null, .{});
     pub const focusNode = bridge.accessor(Selection.getFocusNode, null, .{});
     pub const focusOffset = bridge.accessor(Selection.getFocusOffset, null, .{});
     pub const isCollapsed = bridge.accessor(Selection.getIsCollapsed, null, .{});
     pub const rangeCount = bridge.accessor(Selection.getRangeCount, null, .{});
     pub const @"type" = bridge.accessor(Selection.getType, null, .{});
-
+    pub const direction = bridge.accessor(Selection.getDirection, null, .{});
+    pub const baseNode = bridge.accessor(Selection.getAnchorNode, null, .{});
+    pub const baseOffset = bridge.accessor(Selection.getAnchorOffset, null, .{});
+    pub const extentNode = bridge.accessor(Selection.getFocusNode, null, .{});
+    pub const extentOffset = bridge.accessor(Selection.getFocusOffset, null, .{});
     pub const addRange = bridge.function(Selection.addRange, .{});
-    pub const collapse = bridge.function(Selection.collapse, .{});
+    pub const collapse = bridge.function(Selection.collapse, .{ .length = 1 });
     pub const collapseToEnd = bridge.function(Selection.collapseToEnd, .{});
     pub const collapseToStart = bridge.function(Selection.collapseToStart, .{});
-    pub const containsNode = bridge.function(Selection.containsNode, .{});
+    pub const containsNode = bridge.function(Selection.containsNode, .{ .length = 1 });
     pub const deleteFromDocument = bridge.function(Selection.deleteFromDocument, .{ .ce_reactions = true });
     pub const empty = bridge.function(Selection.removeAllRanges, .{});
     pub const extend = bridge.function(Selection.extend, .{});
+    pub const getComposedRanges = bridge.function(Selection.getComposedRanges, .{ .length = 0 });
+
     // unimplemented: getComposedRanges
     pub const getRangeAt = bridge.function(Selection.getRangeAt, .{});
-    pub const modify = bridge.function(Selection.modify, .{});
+
+    pub const modify = bridge.function(Selection.modify, .{ .length = 0 });
     pub const removeAllRanges = bridge.function(Selection.removeAllRanges, .{});
     pub const removeRange = bridge.function(Selection.removeRange, .{});
     pub const selectAllChildren = bridge.function(Selection.selectAllChildren, .{});
     pub const setBaseAndExtent = bridge.function(Selection.setBaseAndExtent, .{});
-    pub const setPosition = bridge.function(Selection.collapse, .{});
+    pub const setPosition = bridge.function(Selection.collapse, .{ .length = 1 });
     pub const toString = bridge.function(Selection.toString, .{});
 };
 

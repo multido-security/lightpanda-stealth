@@ -28,6 +28,8 @@ const Element = @import("../../Element.zig");
 const HtmlElement = @import("../Html.zig");
 
 const Picture = @import("Picture.zig");
+const data_url = @import("../../../data_url.zig");
+const image_dimensions = @import("../../../image_dimensions.zig");
 const Source = @import("Source.zig");
 
 const log = lp.log;
@@ -104,11 +106,11 @@ fn setLoading(self: *Image, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("loading"), .wrap(value), frame);
 }
 
-fn getNaturalWidth(self: *const Image) u32 {
+pub fn getNaturalWidth(self: *const Image) u32 {
     return self._natural_width;
 }
 
-fn getNaturalHeight(self: *const Image) u32 {
+pub fn getNaturalHeight(self: *const Image) u32 {
     return self._natural_height;
 }
 
@@ -130,12 +132,28 @@ fn renderedDimension(self: *const Image, comptime attr: []const u8, natural: u32
     return natural;
 }
 
-fn getWidth(self: *const Image) u32 {
+// HTMLImageElement::width(): a rendered image's content box, pixel
+// snapped; else the attribute, else the natural size.
+fn getWidth(self: *Image, frame: *Frame) u32 {
+    if (self.asElement().laidOut(frame)) |lo| {
+        const b = lo.box;
+        return snappedLength(b.border[3] + b.padding[3], b.contentWidth());
+    }
     return self.renderedDimension("width", self._natural_width);
 }
 
-fn getHeight(self: *const Image) u32 {
+fn getHeight(self: *Image, frame: *Frame) u32 {
+    if (self.asElement().laidOut(frame)) |lo| {
+        const b = lo.box;
+        return snappedLength(b.border[0] + b.padding[0], b.contentHeight());
+    }
     return self.renderedDimension("height", self._natural_height);
+}
+
+/// PixelSnappedWidth of a span starting `at`: both ends rounded.
+fn snappedLength(at: f64, len: f64) u32 {
+    const v = @round(at + len) - @round(at);
+    return if (v > 0) @intFromFloat(v) else 0;
 }
 
 fn setWidth(self: *Image, value: u32, frame: *Frame) !void {
@@ -190,11 +208,34 @@ fn imageAddedCallback(self: *Image, frame: *Frame) !void {
         return frame.queueImageEvent(self, .load);
     }
 
+    // Blink loads a data: URL at once (ImageLoader::ShouldLoadImmediately):
+    // its size is known to the next script and layout. The event still
+    // waits for a task.
+    if (std.mem.startsWith(u8, src, "data:")) {
+        self.loadDataUrl(frame, src) catch |err| {
+            log.debug(.http, "image data url", .{ .err = err });
+            self._broken = true;
+            return frame.queueImageEvent(self, .@"error");
+        };
+        return;
+    }
+
     Frame.resource_load.image(frame, self, src) catch |err| {
         log.debug(.http, "image fetch", .{ .err = err, .src = src });
         self._broken = true;
         return frame.queueImageEvent(self, .@"error");
     };
+}
+
+fn loadDataUrl(self: *Image, frame: *Frame, src: []const u8) !void {
+    const arena = try frame._session.getArena(.small, "Image.loadDataUrl");
+    defer arena.release();
+    const parsed = try data_url.parse(arena.allocator(), src);
+    if (image_dimensions.parse(parsed.body)) |d| {
+        self._natural_width = d.width;
+        self._natural_height = d.height;
+    }
+    try frame.queueImageEvent(self, .load);
 }
 
 /// An insertion or <picture> mutation: only restart the load if it changed the
@@ -408,6 +449,21 @@ const SrcsetIterator = struct {
     }
 };
 
+// x and y: where the image's box sits in the page, in CSS pixels.
+fn getX(self: *Image, frame: *Frame) i32 {
+    const el = self.asElement();
+    if (!el.asNode().isConnected()) return 0;
+    const rect = el.boundingClientRectValues(frame);
+    return @intFromFloat(@trunc(rect.x + @as(f64, @floatFromInt(frame.window.getScrollX()))));
+}
+
+fn getY(self: *Image, frame: *Frame) i32 {
+    const el = self.asElement();
+    if (!el.asNode().isConnected()) return 0;
+    const rect = el.boundingClientRectValues(frame);
+    return @intFromFloat(@trunc(rect.y + @as(f64, @floatFromInt(frame.window.getScrollY()))));
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Image);
 
@@ -418,31 +474,38 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(Image.constructor, .{});
-    pub const src = bridge.accessor(Image.getSrc, Image.setSrc, .{ .ce_reactions = true });
-    pub const currentSrc = bridge.accessor(Image.getCurrentSrc, null, .{});
+
     pub const alt = reflect.string("alt");
-    pub const width = bridge.accessor(Image.getWidth, Image.setWidth, .{ .ce_reactions = true });
-    pub const height = bridge.accessor(Image.getHeight, Image.setHeight, .{ .ce_reactions = true });
-    pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
-    pub const loading = bridge.accessor(Image.getLoading, Image.setLoading, .{ .ce_reactions = true });
-    const reflect = Element.Reflect(Image);
+    pub const src = bridge.accessor(Image.getSrc, Image.setSrc, .{ .ce_reactions = true });
     pub const srcset = reflect.string("srcset");
+    pub const sizes = reflect.string("sizes");
+    pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
     pub const useMap = reflect.string("usemap");
     pub const isMap = reflect.boolean("ismap");
+    pub const width = bridge.accessor(Image.getWidth, Image.setWidth, .{ .ce_reactions = true });
+    pub const height = bridge.accessor(Image.getHeight, Image.setHeight, .{ .ce_reactions = true });
+    pub const naturalWidth = bridge.accessor(Image.getNaturalWidth, null, .{});
+    pub const naturalHeight = bridge.accessor(Image.getNaturalHeight, null, .{});
+    pub const complete = bridge.accessor(Image.getComplete, null, .{});
+    pub const currentSrc = bridge.accessor(Image.getCurrentSrc, null, .{});
     pub const referrerPolicy = reflect.referrerPolicy();
     pub const decoding = reflect.enumerated("decoding", &.{ "async", "sync", "auto" }, .{ .missing = "auto" });
+    pub const fetchPriority = reflect.enumerated("fetchpriority", &.{ "high", "low", "auto" }, .{ .missing = "auto" });
+
+    pub const loading = bridge.accessor(Image.getLoading, Image.setLoading, .{ .ce_reactions = true });
+    const reflect = Element.Reflect(Image);
+
     // Obsolete
     pub const name = reflect.string("name");
+
     pub const lowsrc = reflect.url("lowsrc");
     pub const @"align" = reflect.string("align");
     pub const hspace = reflect.unsignedLong("hspace", .{});
     pub const vspace = reflect.unsignedLong("vspace", .{});
     pub const longDesc = reflect.url("longdesc");
     pub const border = reflect.stringNullToEmpty("border");
-
-    pub const naturalWidth = bridge.accessor(Image.getNaturalWidth, null, .{});
-    pub const naturalHeight = bridge.accessor(Image.getNaturalHeight, null, .{});
-    pub const complete = bridge.accessor(Image.getComplete, null, .{});
+    pub const x = bridge.accessor(Image.getX, null, .{});
+    pub const y = bridge.accessor(Image.getY, null, .{});
     pub const decode = bridge.function(Image.decode, .{});
 };
 

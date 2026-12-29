@@ -2,8 +2,9 @@
 <html>
 <head>
   <!-- Fixture for LP.getPageStatus: every resource type is skipped (the test
-       turns them all off), two WebGL probes, three 2D paints, one uncaught
-       error. Nothing here is ever fetched, so the targets need not exist. -->
+       turns them all off), two WebGL probes, three 2D paints with a filter
+       (not applied), one uncaught error. Nothing here is ever fetched, so the
+       targets need not exist. -->
   <link rel="stylesheet" href="/src/browser/tests/cdp/page_status.css">
 </head>
 <body>
@@ -17,6 +18,7 @@
     gl.getContext('experimental-webgl');
     const c = document.getElementById('c');
     const ctx = c.getContext('2d');
+    ctx.filter = 'blur(2px)';
     ctx.beginPath();
     ctx.rect(0, 0, 5, 5);
     ctx.fill();

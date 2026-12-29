@@ -70,6 +70,39 @@ pub fn matchIn(buckets: []const *Store.Bucket, input: Request.Input, ignore_sear
     return local.resolvePromise({});
 }
 
+// Every matching response in insertion order; all of them without a request.
+fn matchAll(self: *Cache, input_: ?Request.Input, opts_: ?QueryOptions, exec: *const Execution) !js.Promise {
+    const opts = opts_ orelse QueryOptions{};
+    const entries = self._bucket.entries.values();
+
+    // call_arena: resolving runs microtasks (see keys).
+    var responses: std.ArrayList(*Response) = try .initCapacity(exec.call_arena, entries.len);
+    defer for (responses.items) |response| {
+        response.releaseRef(exec.page);
+    };
+
+    if (input_) |input| {
+        const key = try Key.init(input, exec);
+        if (key.method == .GET) {
+            var start: usize = 0;
+            while (self._bucket.indexOf(key.url, opts.ignoreSearch, start)) |idx| {
+                const response = try toResponse(entries[idx], exec);
+                response.acquireRef();
+                responses.appendAssumeCapacity(response);
+                if (!opts.ignoreSearch) break;
+                start = idx + 1;
+            }
+        }
+    } else {
+        for (entries) |entry| {
+            const response = try toResponse(entry, exec);
+            response.acquireRef();
+            responses.appendAssumeCapacity(response);
+        }
+    }
+    return exec.js.local.?.resolvePromise(responses.items);
+}
+
 fn put(self: *Cache, input: Request.Input, response: *Response, exec: *const Execution) !js.Promise {
     // Errors reject: the bridge turns an error from a promise-returning
     // function into a rejection.
@@ -367,10 +400,11 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const match = bridge.function(Cache.match, .{});
     pub const add = bridge.function(Cache.add, .{});
     pub const addAll = bridge.function(Cache.addAll, .{});
-    pub const put = bridge.function(Cache.put, .{});
     pub const delete = bridge.function(Cache.delete, .{});
     pub const keys = bridge.function(Cache.keys, .{});
+    pub const match = bridge.function(Cache.match, .{});
+    pub const matchAll = bridge.function(Cache.matchAll, .{ .length = 0 });
+    pub const put = bridge.function(Cache.put, .{});
 };

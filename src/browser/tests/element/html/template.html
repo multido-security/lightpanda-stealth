@@ -295,3 +295,23 @@
     testing.expectEqual('<template><b>x</b></template>', parent.firstChild.outerHTML);
 }
 </script>
+
+<script id=element_serialization>
+{
+  // innerHTML and outerHTML are Element's, as in Chrome, and still serialize
+  // the content.
+  const desc = Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, 'innerHTML');
+  testing.expectEqual(undefined, desc);
+  testing.expectEqual(undefined, Object.getOwnPropertyDescriptor(HTMLTemplateElement.prototype, 'outerHTML'));
+  const t = document.createElement('template');
+  t.setAttribute('for', 'a b');
+  testing.expectEqual('a b', t.htmlFor);
+  t.htmlFor = 'q';
+  t.innerHTML = '<b>1</b>';
+  testing.expectEqual(1, t.content.childNodes.length);
+  testing.expectEqual(0, t.childNodes.length);
+  testing.expectEqual('<b>1</b>', t.innerHTML);
+  testing.expectEqual('<template for="q"><b>1</b></template>', t.outerHTML);
+  testing.expectEqual(undefined, document.createDocumentFragment().innerHTML);
+}
+</script>

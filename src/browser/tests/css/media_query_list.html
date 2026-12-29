@@ -84,8 +84,29 @@
 <script id=matchMedia_unsupported_feature>
 {
   // Unknown features evaluate to false per Media Queries Level 4.
+  testing.expectEqual(false, window.matchMedia('(foo: bar)').matches);
+  testing.expectEqual(false, window.matchMedia('(inverted-colors: none)').matches);
+  testing.expectEqual(false, window.matchMedia('not (foo: bar)').matches);
+}
+</script>
+
+<script id=matchMedia_desktop_features>
+{
+  // What desktop Chrome reports with a mouse and an sRGB screen, in light
+  // mode with no accessibility preference.
+  testing.expectEqual(true, window.matchMedia('(pointer: fine)').matches);
+  testing.expectEqual(true, window.matchMedia('(hover: hover)').matches);
+  testing.expectEqual(false, window.matchMedia('(any-pointer: coarse)').matches);
+  testing.expectEqual(true, window.matchMedia('(color-gamut: srgb)').matches);
+  testing.expectEqual(true, window.matchMedia('(display-mode: browser)').matches);
+  testing.expectEqual(true, window.matchMedia('(scripting: enabled)').matches);
+  testing.expectEqual(true, window.matchMedia('(prefers-color-scheme: light)').matches);
   testing.expectEqual(false, window.matchMedia('(prefers-color-scheme: dark)').matches);
-  testing.expectEqual(false, window.matchMedia('(hover: hover)').matches);
+  testing.expectEqual(true, window.matchMedia('(prefers-reduced-motion: no-preference)').matches);
+  testing.expectEqual(true, window.matchMedia('(color: 8)').matches);
+  testing.expectEqual(true, window.matchMedia('(resolution: ' + devicePixelRatio + 'dppx)').matches);
+  testing.expectEqual(true, window.matchMedia('(width: ' + innerWidth + 'px)').matches);
+  testing.expectEqual(true, window.matchMedia('(width >= 100px) and (height > 0)').matches);
 }
 </script>
 
@@ -142,14 +163,15 @@
 }
 </script>
 
-<script id=matchMedia_unimplemented_units>
+<script id=matchMedia_absolute_and_viewport_units>
 {
-  // Units the evaluator doesn't claim to support (cm/mm/pt/in/vw/vh) fail closed.
-  testing.expectEqual(false, window.matchMedia('(min-width: 5cm)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 50mm)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 10pt)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 1in)').matches);
-  testing.expectEqual(false, window.matchMedia('(min-width: 50vw)').matches);
+  testing.expectEqual(true, window.matchMedia('(min-width: 5cm)').matches);
+  testing.expectEqual(true, window.matchMedia('(min-width: 50mm)').matches);
+  testing.expectEqual(true, window.matchMedia('(min-width: 10pt)').matches);
+  testing.expectEqual(true, window.matchMedia('(min-width: 1in)').matches);
+  testing.expectEqual(true, window.matchMedia('(min-width: 50vw)').matches);
+  testing.expectEqual(true, window.matchMedia('(max-width: 100vw)').matches);
+  testing.expectEqual(false, window.matchMedia('(max-width: 99vw)').matches);
 }
 </script>
 

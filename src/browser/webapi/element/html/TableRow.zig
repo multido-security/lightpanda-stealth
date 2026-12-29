@@ -91,15 +91,15 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(TableRow);
-    pub const vAlign = reflect.string("valign");
-    pub const chOff = reflect.string("charoff");
-    pub const ch = reflect.string("char");
-    pub const bgColor = reflect.stringNullToEmpty("bgcolor");
-    pub const @"align" = reflect.string("align");
 
-    pub const cells = bridge.accessor(TableRow.getCells, null, .{});
-    pub const insertCell = bridge.function(TableRow.insertCell, .{ .ce_reactions = true });
-    pub const deleteCell = bridge.function(TableRow.deleteCell, .{ .ce_reactions = true });
     pub const rowIndex = bridge.accessor(TableRow.getRowIndex, null, .{});
     pub const sectionRowIndex = bridge.accessor(TableRow.getSectionRowIndex, null, .{});
+    pub const cells = bridge.accessor(TableRow.getCells, null, .{ .cache = .{ .private = "cells" } });
+    pub const @"align" = reflect.string("align");
+    pub const ch = reflect.string("char");
+    pub const chOff = reflect.string("charoff");
+    pub const vAlign = reflect.string("valign");
+    pub const bgColor = reflect.stringNullToEmpty("bgcolor");
+    pub const deleteCell = bridge.function(TableRow.deleteCell, .{ .ce_reactions = true });
+    pub const insertCell = bridge.function(TableRow.insertCell, .{ .ce_reactions = true });
 };

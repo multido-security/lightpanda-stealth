@@ -60,16 +60,18 @@ fn getMarkerUnits(self: *Marker, frame: *Frame) !*AnimatedEnumeration {
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Marker);
+
     pub const Meta = struct {
         pub const name = "SVGMarkerElement";
         pub var class_id: bridge.ClassId = undefined;
     };
+
+    pub const refX = bridge.accessor(Marker.getRefX, null, .{});
+    pub const refY = bridge.accessor(Marker.getRefY, null, .{});
+    pub const markerUnits = bridge.accessor(Marker.getMarkerUnits, null, .{});
+    pub const markerWidth = bridge.accessor(Marker.getMarkerWidth, null, .{});
+    pub const markerHeight = bridge.accessor(Marker.getMarkerHeight, null, .{});
     pub const SVG_MARKERUNITS_UNKNOWN = bridge.property(0, .{ .template = true });
     pub const SVG_MARKERUNITS_USERSPACEONUSE = bridge.property(1, .{ .template = true });
     pub const SVG_MARKERUNITS_STROKEWIDTH = bridge.property(2, .{ .template = true });
-    pub const refX = bridge.accessor(Marker.getRefX, null, .{});
-    pub const refY = bridge.accessor(Marker.getRefY, null, .{});
-    pub const markerWidth = bridge.accessor(Marker.getMarkerWidth, null, .{});
-    pub const markerHeight = bridge.accessor(Marker.getMarkerHeight, null, .{});
-    pub const markerUnits = bridge.accessor(Marker.getMarkerUnits, null, .{});
 };

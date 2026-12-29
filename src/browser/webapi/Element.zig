@@ -24,7 +24,8 @@ const dump = @import("../dump.zig");
 const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
 const StyleManager = @import("../StyleManager.zig");
-const layout = @import("../layout.zig");
+const Layout = @import("../layout/Layout.zig");
+const LayoutBox = @import("../layout/Box.zig");
 const text_measure = @import("../text_measure.zig");
 
 const CSS = @import("CSS.zig");
@@ -38,12 +39,21 @@ const Sanitizer = @import("Sanitizer.zig");
 const Selector = @import("selector/Selector.zig");
 const Animation = @import("animation/Animation.zig");
 const CSSStyleProperties = @import("css/CSSStyleProperties.zig");
+const CSSStyleDeclaration = @import("css/CSSStyleDeclaration.zig");
 
 const slotting = @import("element/slotting.zig");
 const DOMStringMap = @import("element/DOMStringMap.zig");
+const StylePropertyMap = @import("css/StylePropertyMap.zig");
+const CSSPseudoElement = @import("css/CSSPseudoElement.zig");
+const ViewTransition = @import("ViewTransition.zig");
+const DOMException = @import("DOMException.zig");
+const Event = @import("Event.zig");
+const CustomElementRegistry = @import("CustomElementRegistry.zig");
+pub const aria_elements = @import("element/aria_elements.zig");
 
 pub const DOMRect = @import("DOMRect.zig");
 pub const Svg = @import("element/Svg.zig");
+pub const MathML = @import("element/MathML.zig");
 pub const Html = @import("element/Html.zig");
 pub const Attribute = @import("element/Attribute.zig");
 pub const Reflect = @import("element/reflection.zig").Reflect;
@@ -177,12 +187,14 @@ _proto_canary: if (lp.IS_DEBUG) *Node else void = undefined,
 pub const Type = enum(u8) {
     html,
     svg,
+    mathml,
 };
 
 pub fn Subtype(comptime tag: Type) type {
     return switch (tag) {
         .html => Html,
         .svg => Svg,
+        .mathml => MathML,
     };
 }
 
@@ -219,6 +231,7 @@ pub fn is(self: *Element, comptime T: type) ?*T {
                 return svg.is(T);
             }
         },
+        .mathml => if (T == MathML) return self.subtype(MathML),
     }
     return null;
 }
@@ -360,6 +373,7 @@ pub fn getTagNameLower(self: *const Element) []const u8 {
             }
         },
         .svg => return self.subtype(Svg)._tag_name.str(),
+        .mathml => return self.subtype(MathML)._tag_name.str(),
     }
 }
 
@@ -446,6 +460,7 @@ pub fn getTagNameSpec(self: *const Element, allocator: Allocator) []const u8 {
             };
         },
         .svg => self.subtype(Svg)._tag_name.str(),
+        .mathml => self.subtype(MathML)._tag_name.str(),
     };
 }
 
@@ -453,6 +468,7 @@ pub fn getTagNameDump(self: *const Element) []const u8 {
     switch (self._type) {
         .html => return self.getTagNameLower(),
         .svg => return self.subtype(Svg)._tag_name.str(),
+        .mathml => return self.subtype(MathML)._tag_name.str(),
     }
 }
 
@@ -569,7 +585,7 @@ pub fn insertAdjacentHTML(
     const node = self.asNode();
 
     // The parse context is the node we insert into
-    const context_node, _ = try node.findAdjacentNodes(position, .html);
+    const context_node, _ = try node.findAdjacentNodes(position, .html, frame);
     const context = if (context_node.is(Element)) |el|
         if (el.is(Html.Html) == null) el else null
     else
@@ -578,7 +594,7 @@ pub fn insertAdjacentHTML(
     const fragment = (try Node.DocumentFragment.init(node.getDocument(frame), frame)).asNode();
     try Frame.parse.fragment(frame, fragment, html_or_xml, .{ .context = context });
 
-    const target_node, const prev_node = try node.findAdjacentNodes(position, .html);
+    const target_node, const prev_node = try node.findAdjacentNodes(position, .html, frame);
 
     var iter = fragment.childrenIterator();
     while (iter.next()) |child_node| {
@@ -586,11 +602,134 @@ pub fn insertAdjacentHTML(
     }
 }
 
-pub fn requestFullscreen(_: *const Element, frame: *Frame) js.Promise {
-    return frame.js.local.?.rejectPromise(.{ .type_error = "Fullscreen is not supported" });
+// Nothing is ever fullscreen: Chrome's permission check fails without a user
+// gesture, and the error event follows.
+pub fn requestFullscreen(self: *Element, options: ?js.Value, frame: *Frame) !js.Promise {
+    const local = frame.js.local.?;
+    if (options) |value| {
+        if (value.isObject()) {
+            const navigation_ui = try value.toObject().get("navigationUI");
+            if (!navigation_ui.isUndefined()) {
+                const text = try navigation_ui.toStringSlice();
+                const valid = [_][]const u8{ "auto", "show", "hide" };
+                for (valid) |keyword| {
+                    if (std.mem.eql(u8, keyword, text)) break;
+                } else {
+                    const message = try std.fmt.allocPrint(frame.call_arena, "Failed to execute 'requestFullscreen' on 'Element': Failed to read the 'navigationUI' property from 'FullscreenOptions': The provided value '{s}' is not a valid enum value of type FullscreenNavigationUI.", .{text});
+                    return local.rejectPromise(.{ .type_error = message });
+                }
+            }
+        }
+    }
+    if (!self.asNode().isConnected()) {
+        return local.rejectPromise(.{ .type_error = "Element is not connected" });
+    }
+    try self.queueFullscreenError(.wrap("fullscreenerror"), frame);
+    return local.rejectPromise(.{ .type_error = "Permissions check failed" });
+}
+
+// webkitRequestFullscreen() and webkitRequestFullScreen(): no promise, only
+// the prefixed error event.
+fn webkitRequestFullscreen(self: *Element, frame: *Frame) !void {
+    if (!self.asNode().isConnected()) return;
+    try self.queueFullscreenError(.wrap("webkitfullscreenerror"), frame);
+}
+
+const FullscreenError = struct {
+    frame: *Frame,
+    element: *Element,
+    name: String,
+
+    fn cancelled(ctx: *anyopaque) void {
+        const self: *FullscreenError = @ptrCast(@alignCast(ctx));
+        self.frame._factory.destroy(self);
+    }
+
+    fn run(ctx: *anyopaque) !?u32 {
+        const self: *FullscreenError = @ptrCast(@alignCast(ctx));
+        const frame = self.frame;
+        defer frame._factory.destroy(self);
+        const event = try Event.initTrusted(self.name, .{ .bubbles = true, .composed = true }, frame.page);
+        try frame._event_manager.dispatch(self.element.asEventTarget(), event);
+        return null;
+    }
+};
+
+fn queueFullscreenError(self: *Element, name: String, frame: *Frame) !void {
+    const callback = try frame._factory.create(FullscreenError{ .frame = frame, .element = self, .name = name });
+    try frame.js.scheduler.add(callback, FullscreenError.run, 5, .{
+        .name = "Element.fullscreenError",
+        .finalizer = FullscreenError.cancelled,
+    });
+}
+
+// Pointer 1, the mouse, is always active. No button is ever held down when a
+// script asks, so nothing gets captured.
+const mouse_pointer_id = 1;
+
+fn hasPointerCapture(_: *const Element, _: i32) bool {
+    return false;
+}
+
+fn setPointerCapture(self: *Element, pointer_id: i32, frame: *Frame) !void {
+    if (pointer_id != mouse_pointer_id) {
+        return frame.js.fail(error.NotFound, "No active pointer with the given id is found.", .{});
+    }
+    if (!self.asNode().isConnected()) {
+        return frame.js.fail(error.InvalidStateError, "InvalidStateError", .{});
+    }
+}
+
+fn releasePointerCapture(_: *Element, pointer_id: i32, frame: *Frame) !void {
+    if (pointer_id != mouse_pointer_id) {
+        return frame.js.fail(error.NotFound, "No active pointer with the given id is found.", .{});
+    }
+}
+
+fn requestPointerLock(_: *Element, _: ?js.Value, frame: *Frame) js.Promise {
+    const resolver = frame.js.local.?.createPromiseResolver();
+    resolver.reject("Element.requestPointerLock", DOMException.init("The root document of this element is not valid for pointer lock.", "WrongDocumentError"));
+    return resolver.promise();
+}
+
+fn getElementTiming(self: *const Element) []const u8 {
+    return self.getAttributeSafe(.wrap("elementtiming")) orelse "";
+}
+
+fn setElementTiming(self: *Element, value: []const u8, frame: *Frame) !void {
+    try self.setAttributeSafe(.wrap("elementtiming"), .wrap(value), frame);
+}
+
+// No `zoom` is applied.
+fn getCurrentCSSZoom(_: *const Element) f64 {
+    return 1;
+}
+
+// The registry of the window the element's document belongs to.
+fn getCustomElementRegistry(self: *Element, frame: *Frame) ?*CustomElementRegistry {
+    const document = self.asNode().ownerDocument(frame) orelse return null;
+    const owner = document._frame orelse return null;
+    return owner.window.getCustomElements();
+}
+
+// Nothing announces: there is no screen reader.
+fn ariaNotify(_: *Element, _: []const u8, _: ?js.Value) void {}
+
+fn getPseudo(self: *Element, pseudo_type: []const u8, frame: *Frame) !?*CSSPseudoElement {
+    return CSSPseudoElement.forElement(self, pseudo_type, frame);
+}
+
+fn getActiveViewTransition(self: *Element, frame: *Frame) ?*ViewTransition {
+    return ViewTransition.activeForElement(self, frame);
+}
+
+fn startViewTransition(self: *Element, options: ?js.Value, frame: *Frame) !*ViewTransition {
+    return ViewTransition.startForElement(self, options, frame);
 }
 
 pub fn getOuterHTML(self: *Element, writer: *std.Io.Writer, frame: *Frame) !void {
+    // A template serializes its content, not its own (empty) children.
+    if (self.is(Html.Template)) |template| return template.getOuterHTML(writer, frame);
     return dump.deep(self.asNode(), .{ .shadow = .skip }, writer, frame);
 }
 
@@ -655,6 +794,7 @@ pub fn setOuterHTML(self: *Element, html: []const u8, frame: *Frame) !void {
 }
 
 pub fn getInnerHTML(self: *Element, writer: *std.Io.Writer, frame: *Frame) !void {
+    if (self.is(Html.Template)) |template| return template.getContent().getInnerHTML(writer, frame);
     return dump.children(self.asNode(), .{ .shadow = .skip }, writer, frame);
 }
 
@@ -663,6 +803,7 @@ pub fn getHTML(self: *Element, opts: dump.Opts.Shadow.Declarative, writer: *std.
 }
 
 pub fn setInnerHTML(self: *Element, html: []const u8, frame: *Frame) !void {
+    if (self.is(Html.Template)) |template| return template.setInnerHTML(html, frame);
     const parent = self.asNode();
     return parent.setHTML(html, .{}, frame);
 }
@@ -880,7 +1021,9 @@ pub fn getAttributeNodeNS(self: *Element, namespace_: ?[]const u8, local_name: S
 }
 
 pub fn setAttribute(self: *Element, name: String, value: String, frame: *Frame) !void {
-    try Attribute.validateAttributeName(name);
+    Attribute.validateAttributeName(name) catch |err| {
+        return frame.js.fail(err, "'{s}' is not a valid attribute name.", .{name.str()});
+    };
     _ = try self._attributes.put(name, value, self, frame);
 }
 
@@ -997,7 +1140,7 @@ pub fn insertAdjacentElement(
     element: *Element,
     frame: *Frame,
 ) !?*Element {
-    const target_node, const prev_node = self.asNode().findAdjacentNodes(position, .node) catch |err| switch (err) {
+    const target_node, const prev_node = self.asNode().findAdjacentNodes(position, .node, frame) catch |err| switch (err) {
         // beforebegin/afterend with no parent is a no-op returning null.
         error.AdjacentNoParent => return null,
         else => return err,
@@ -1012,7 +1155,7 @@ pub fn insertAdjacentText(
     data: []const u8,
     frame: *Frame,
 ) !void {
-    const target_node, const prev_node = self.asNode().findAdjacentNodes(where, .node) catch |err| switch (err) {
+    const target_node, const prev_node = self.asNode().findAdjacentNodes(where, .node, frame) catch |err| switch (err) {
         // beforebegin/afterend with no parent is a no-op.
         error.AdjacentNoParent => return,
         else => return err,
@@ -1183,7 +1326,7 @@ pub fn getRelList(self: *Element, frame: *Frame) !*collections.DOMTokenList {
 
 // The other DOMTokenList-reflected attributes (class and rel have dedicated
 // lookups above).
-pub const TokenListAttribute = enum { sizes, sandbox, @"for" };
+pub const TokenListAttribute = enum { sizes, sandbox, @"for", focusgroup, blocking, controlslist };
 pub const TokenListKey = struct { element: *Element, attribute: TokenListAttribute };
 pub const TokenListLookup = std.AutoHashMapUnmanaged(TokenListKey, *collections.DOMTokenList);
 
@@ -1197,6 +1340,121 @@ pub fn getTokenList(self: *Element, comptime attribute: TokenListAttribute, fram
         });
     }
     return gop.value_ptr.*;
+}
+
+// tabIndex, autofocus and nonce for SVG and MathML elements (HTML elements
+// have their own, with per-element defaults).
+pub fn getForeignTabIndex(self: *Element) i32 {
+    if (self.getAttributeInterned("tabindex")) |attr| {
+        if (Html.parseInteger(attr)) |tab_index| {
+            return tab_index;
+        }
+    }
+    // an SVG link is focusable
+    if (self._namespace == .svg and std.mem.eql(u8, self.getLocalName(), "a")) {
+        return 0;
+    }
+    return -1;
+}
+
+pub fn setForeignTabIndex(self: *Element, value: i32, frame: *Frame) !void {
+    var buf: [12]u8 = undefined;
+    const str = std.mem.print(&buf, "{d}", .{value}) catch unreachable;
+    try self.setAttributeSafe(comptime .wrap("tabindex"), .wrap(str), frame);
+}
+
+pub fn getForeignAutofocus(self: *Element) bool {
+    return self.getAttributeInterned("autofocus") != null;
+}
+
+pub fn setForeignAutofocus(self: *Element, autofocus: bool, frame: *Frame) !void {
+    if (autofocus) {
+        try self.setAttributeSafe(comptime .wrap("autofocus"), .wrap(""), frame);
+    } else {
+        try self.removeAttribute(comptime .wrap("autofocus"), frame);
+    }
+}
+
+pub fn getForeignNonce(self: *Element) []const u8 {
+    return self.getAttributeSafe(comptime .wrap("nonce")) orelse "";
+}
+
+pub fn setForeignNonce(self: *Element, value: []const u8, frame: *Frame) !void {
+    try self.setAttributeSafe(comptime .wrap("nonce"), .wrap(value), frame);
+}
+
+// Element's members that HTMLElement, SVGElement and MathMLElement expose,
+// for binding on those interfaces (a binding's receiver is its own type).
+pub fn Forward(comptime T: type) type {
+    return struct {
+        pub fn getOrCreateStyle(self: *T, frame: *Frame) !*CSSStyleDeclaration {
+            return (try self.asElement().getOrCreateStyle(frame)).asCSSStyleDeclaration();
+        }
+        pub fn setStyle(self: *T, value: []const u8, frame: *Frame) !void {
+            return self.asElement().setStyle(value, frame);
+        }
+        pub fn attributeStyleMap(self: *T, frame: *Frame) !*StylePropertyMap.StylePropertyMap {
+            return StylePropertyMap.attributeStyleMap(self.asElement(), frame);
+        }
+        pub fn getDataset(self: *T, frame: *Frame) !*DOMStringMap {
+            return self.asElement().getDataset(frame);
+        }
+        pub fn getFocusGroup(self: *T, frame: *Frame) !*collections.DOMTokenList {
+            return self.asElement().getFocusGroup(frame);
+        }
+        pub fn setFocusGroup(self: *T, value: String, frame: *Frame) !void {
+            return self.asElement().setFocusGroup(value, frame);
+        }
+        pub fn focus(self: *T, frame: *Frame) !void {
+            return self.asElement().focus(frame);
+        }
+        pub fn blur(self: *T, frame: *Frame) !void {
+            return self.asElement().blur(frame);
+        }
+        pub fn getOffsetParent(self: *T, frame: *Frame) ?*Element {
+            return self.asElement().getOffsetParent(frame);
+        }
+        pub fn getOffsetTop(self: *T, frame: *Frame) f64 {
+            return self.asElement().getOffsetTop(frame);
+        }
+        pub fn getOffsetLeft(self: *T, frame: *Frame) f64 {
+            return self.asElement().getOffsetLeft(frame);
+        }
+        pub fn getOffsetWidth(self: *T, frame: *Frame) f64 {
+            return self.asElement().getOffsetWidth(frame);
+        }
+        pub fn getOffsetHeight(self: *T, frame: *Frame) f64 {
+            return self.asElement().getOffsetHeight(frame);
+        }
+        pub fn getTabIndex(self: *T) i32 {
+            return self.asElement().getForeignTabIndex();
+        }
+        pub fn setTabIndex(self: *T, value: i32, frame: *Frame) !void {
+            return self.asElement().setForeignTabIndex(value, frame);
+        }
+        pub fn getAutofocus(self: *T) bool {
+            return self.asElement().getForeignAutofocus();
+        }
+        pub fn setAutofocus(self: *T, value: bool, frame: *Frame) !void {
+            return self.asElement().setForeignAutofocus(value, frame);
+        }
+        pub fn getNonce(self: *T) []const u8 {
+            return self.asElement().getForeignNonce();
+        }
+        pub fn setNonce(self: *T, value: []const u8, frame: *Frame) !void {
+            return self.asElement().setForeignNonce(value, frame);
+        }
+    };
+}
+
+// focusGroup, on HTML, SVG and MathML elements.
+pub fn getFocusGroup(self: *Element, frame: *Frame) !*collections.DOMTokenList {
+    return self.getTokenList(.focusgroup, frame);
+}
+
+pub fn setFocusGroup(self: *Element, value: String, frame: *Frame) !void {
+    const list = try self.getFocusGroup(frame);
+    try list.setValue(value, frame);
 }
 
 pub fn getDataset(self: *Element, frame: *Frame) !*DOMStringMap {
@@ -1516,15 +1774,15 @@ pub fn getChildElementCount(self: *Element) usize {
 }
 
 pub fn matches(self: *Element, selector: []const u8, frame: *Frame) !bool {
-    return Selector.matches(self, selector, frame) catch |err| Selector.mapErrorToDOM(err);
+    return Selector.matches(self, selector, frame) catch |err| Selector.mapErrorToDOM(err, selector, frame);
 }
 
 pub fn querySelector(self: *Element, selector: []const u8, frame: *Frame) !?*Element {
-    return Selector.querySelector(self.asNode(), selector, frame) catch |err| Selector.mapErrorToDOM(err);
+    return Selector.querySelector(self.asNode(), selector, frame) catch |err| Selector.mapErrorToDOM(err, selector, frame);
 }
 
 pub fn querySelectorAll(self: *Element, input: []const u8, frame: *Frame) !*Selector.List {
-    return Selector.querySelectorAll(self.asNode(), input, frame) catch |err| Selector.mapErrorToDOM(err);
+    return Selector.querySelectorAll(self.asNode(), input, frame) catch |err| Selector.mapErrorToDOM(err, input, frame);
 }
 
 pub fn getAnimations(_: *const Element) []*Animation {
@@ -1539,10 +1797,10 @@ pub fn animate(_: *Element, _: ?js.Object, _: ?js.Object, frame: *Frame) !*Anima
 
 pub fn closest(self: *Element, input: []const u8, frame: *Frame) !?*Element {
     if (input.len == 0) {
-        return error.SyntaxError;
+        return Selector.mapErrorToDOM(error.SyntaxError, input, frame);
     }
 
-    const selector = try Selector.cachedParse(frame._session.browser, input);
+    const selector = Selector.cachedParse(frame._session.browser, input) catch |err| return Selector.mapErrorToDOM(err, input, frame);
 
     var current: ?*Element = self;
     while (current) |el| {
@@ -1610,38 +1868,27 @@ pub const Axis = enum {
     };
 };
 
+/// The element's content box size, what ResizeObserver reports, and
+/// whether a width or height property sets it.
 pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.State {
-    const tag = self.getTag();
-    const root = self.isRootContainer();
+    const lo = self.laidOut(frame) orelse return .{ .value = 0 };
+    const b = lo.box;
+    if (b.kind == .inline_box or b.kind == .text or b.kind == .br) return .{ .value = 0 };
+    return switch (axis) {
+        .width => .{ .value = b.contentWidth(), .explicit = b.style.width != .auto },
+        .height => .{ .value = b.contentHeight(), .explicit = b.style.height != .auto },
+    };
+}
 
-    if (self.ownerFrame(frame)) |owner| {
-        const style_manager = &owner._style_manager;
-        // Roots take only an inline size: a sheet's `height: 100vh` on body
-        // would shrink the box every synthetic position must fit in.
-        const size = if (root) style_manager.inlineSize(self, axis) else style_manager.declaredSize(self, axis);
-        if (size) |v| {
-            return .{ .value = v, .explicit = true };
-        }
-    }
+pub const LaidOut = struct { layout: *Layout, box: *LayoutBox, frame: *Frame };
 
-    // Root containers span the document, see Document.extent.
-    if (root) {
-        return .{ .value = switch (axis) {
-            .width => 1920.0,
-            .height => if (self.asNode().ownerDocument(frame)) |doc| doc.extent().height else 0.0,
-        } };
-    }
-
-    // Presentational attributes lose to CSS sizes.
-    if (tag == .img or tag == .iframe) {
-        if (self.getAttributeSafe(comptime .wrap(@tagName(axis)))) |attr| {
-            if (std.fmt.parseFloat(f64, attr)) |parsed| {
-                return .{ .value = parsed, .explicit = true };
-            } else |_| {}
-        }
-    }
-
-    return .{ .value = 5.0 };
+/// The element's box in its frame's layout, brought up to date; null when
+/// it has none (display:none, not in a document with a frame).
+pub fn laidOut(self: *Element, frame: *Frame) ?LaidOut {
+    const owner = self.ownerFrame(frame) orelse return null;
+    const l = Layout.of(owner) orelse return null;
+    const b = l.boxOf(self) orelse return null;
+    return .{ .layout = l, .box = b, .frame = owner };
 }
 
 // The document's <html>, or a <body> under it. These span the document and
@@ -1659,10 +1906,6 @@ pub fn isRootContainer(self: *const Element) bool {
     };
 }
 
-// We can't do this correctly without full styles and more rendering. We also
-// can't just ignore the children since some sites append nodes until a certain
-// width / height treshold is reached. If the size isn't explicit, we fallback
-// to the content size.
 pub fn getClientWidth(self: *Element, frame: *Frame) f64 {
     return self.clientAxis(frame, .width);
 }
@@ -1672,97 +1915,72 @@ pub fn getClientHeight(self: *Element, frame: *Frame) f64 {
 }
 
 fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
+    const lo = self.laidOut(frame) orelse return 0.0;
+    if (self.isViewportScroller(frame)) {
+        // The root reports the viewport less its scrollbars.
+        return @round(if (axis == .width) lo.layout.icb_w else lo.layout.icb_h);
     }
-    return self.viewportAxis(frame, axis) orelse self.boxAxis(frame, axis);
+    const b = lo.box;
+    if (b.kind == .inline_box or b.kind == .text or b.kind == .br) return 0.0;
+    const v = switch (axis) {
+        .width => b.w - b.border[1] - b.border[3] - if (b.scrollbar_y) LayoutBox.scrollbar_size else 0,
+        .height => b.h - b.border[0] - b.border[2] - if (b.scrollbar_x) LayoutBox.scrollbar_size else 0,
+    };
+    return @round(@max(0, v));
 }
 
-/// Document.scrollSize, when self is the root scroller (see viewportAxis).
-fn rootScrollSize(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
-    _ = self.viewportAxis(frame, axis) orelse return null;
-    const doc = self.asNode().ownerDocument(frame) orelse return null;
-    return @field(doc.scrollSize(), @tagName(axis));
-}
-
-fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
-    if (!self.isRootContainer()) {
-        return null;
-    }
-    const tag = self.getTag();
+/// The root element in standards mode, body in quirks mode: its client and
+/// scroll sizes are the viewport's.
+fn isViewportScroller(self: *Element, frame: *Frame) bool {
+    if (!self.isRootContainer()) return false;
     const doc = self.asNode().ownerDocument(frame) orelse frame.document;
-    if ((tag == .body) != doc.isQuirksMode()) {
-        return null;
-    }
-    // In quicks mode, the root element (the body) reports the viewport for
-    // clientWidth and clientHeight rather than its own MASSIVE box. This
-    // fixes jstracker's uiContourMap which attempts to tile the clientHeight
-    // of the body. (https://github.com/lightpanda-io/browser/issues/3251)
-    const viewport = frame.page.getViewport();
-    return @floatFromInt(if (axis == .width) viewport.width else viewport.height);
+    return (self.getTag() == .body) == doc.isQuirksMode();
 }
 
-// Caller must have made sure self is visible.
+/// The border box's size (an inline box's fragments' union).
 pub fn boxAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
-    if (axis == .width) {
-        const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, .width).value;
-        return layout.boxWidth(self, owner);
-    }
-
-    const own = self.getElementAxis(frame, axis);
-    if (own.explicit) {
-        // an explicitly set value always wins
-        return own.value;
-    }
-
-    if (self.isRootContainer()) {
-        // html/body return their set value regardless of children.
-        return own.value;
-    }
-    return @max(own.value, self.contentAxis(frame, axis));
+    const lo = self.laidOut(frame) orelse return 0.0;
+    const r = Layout.docRect(lo.box);
+    return if (axis == .width) r.w else r.h;
 }
 
 pub fn getBoundingClientRect(self: *Element, frame: *Frame) !*DOMRect {
-    return DOMRect.create(self.boundingClientRectValues(frame), frame._factory);
+    const rect = self.boundingClientRectValues(frame);
+    if (comptime lp.build_config.api_trace) {
+        // What a script measures, to compare a layout test with Chrome's.
+        std.debug.print("API-BCR {s}#{s} -> {d},{d},{d},{d}\n", .{ self.getTagNameLower(), self.getId() orelse "", rect.x, rect.y, rect.width, rect.height });
+    }
+    return DOMRect.create(rect, frame._factory);
 }
 
 // Plain rect values, no JS-backed allocation: the internal fast path shared by
 // getBoundingClientRect, getClientRects, and IntersectionObserver. A DOMRect is
 // only materialized at the JS boundary.
 pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
-    if (!self.isVisible(frame)) {
-        return .{};
-    }
-    return self.boundingClientRectValuesForVisible(frame);
+    const lo = self.laidOut(frame) orelse return .{};
+    const r = lo.layout.clientRect(lo.frame, lo.box);
+    return .{ .x = r.x, .y = r.y, .width = r.w, .height = r.h };
 }
 
 // Some cases need the bounding rect but have already done the visibility check.
 pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect.Data {
-    const origin = self.clientOrigin(frame);
-    return .{
-        .x = origin.x,
-        .y = origin.y,
-        .width = self.boxAxis(frame, .width),
-        .height = self.boxAxis(frame, .height),
-    };
+    return self.boundingClientRectValues(frame);
 }
 
-// Client rects are viewport-relative: offset the faux-layout document
-// position by the owning window's scroll position.
+// The border box's top left, in viewport coordinates.
 pub fn clientOrigin(self: *Element, frame: *Frame) struct { x: f64, y: f64 } {
-    const window = (self.ownerFrame(frame) orelse frame).window;
-    return .{
-        .x = self.horizontalPosition(frame) - @as(f64, @floatFromInt(window.getScrollX())),
-        .y = calculateDocumentPosition(self.asNode(), frame) - @as(f64, @floatFromInt(window.getScrollY())),
-    };
+    const r = self.boundingClientRectValues(frame);
+    return .{ .x = r.x, .y = r.y };
 }
 
 pub fn getClientRects(self: *Element, frame: *Frame) ![]*DOMRect {
-    if (!self.isVisible(frame)) {
-        return &.{};
+    const lo = self.laidOut(frame) orelse return &.{};
+    var list: std.ArrayList(Layout.Rect) = .empty;
+    try lo.layout.clientRects(lo.frame, lo.box, &list, frame.local_arena);
+    const rects = try frame.local_arena.alloc(*DOMRect, list.items.len);
+    for (list.items, 0..) |r, i| {
+        rects[i] = try DOMRect.create(.{ .x = r.x, .y = r.y, .width = r.w, .height = r.h }, frame._factory);
     }
-    const rects = try frame.local_arena.alloc(*DOMRect, 1);
-    rects[0] = try DOMRect.create(self.boundingClientRectValuesForVisible(frame), frame._factory);
     return rects;
 }
 
@@ -1826,138 +2044,79 @@ pub fn containsOverscroll(self: *Element, axes: ScrollAxes, frame: *Frame) bool 
 }
 
 pub fn getScrollHeight(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-
-    const height = self.getElementAxis(frame, .height).value;
-
-    // The root scroller reports what the viewport scrolls over.
-    if (self.isRootContainer()) {
-        return self.rootScrollSize(frame, .height) orelse height;
-    }
-
-    return @max(height, self.contentAxis(frame, .height));
+    return self.scrollAxis(frame, .height);
 }
 
 pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-
-    // Roots don't sum their children side by side. The root scroller
-    // reports what the viewport scrolls over.
-    if (self.isRootContainer()) {
-        return self.rootScrollSize(frame, .width) orelse self.getElementAxis(frame, .width).value;
-    }
-
-    const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, .width).value;
-    return @max(layout.boxWidth(self, owner), layout.contentWidth(self, .clipped, owner));
+    return self.scrollAxis(frame, .width);
 }
 
-/// Null where we can't prove a limit, which leaves the offset unbounded:
-/// without an explicit size the client and content measurements collapse onto
-/// the same sum. html and body scroll the viewport, clamped by Window.
-fn scrollExtent(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
-    if (self.isRootContainer() or !self.getElementAxis(frame, axis).explicit) {
-        return null;
+/// What the element scrolls over: its padding box and the overflow of what
+/// it holds. The root scroller reports the document's.
+fn scrollAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
+    const lo = self.laidOut(frame) orelse return 0.0;
+    if (self.isViewportScroller(frame)) {
+        return @round(if (axis == .width) lo.layout.doc_w else lo.layout.doc_h);
     }
+    const b = lo.box;
+    if (b.kind == .inline_box or b.kind == .text or b.kind == .br) return 0.0;
     const client = self.clientAxis(frame, axis);
-    const content = switch (axis) {
-        .width => self.getScrollWidth(frame),
-        .height => self.getScrollHeight(frame),
+    const pr = b.paddingRect();
+    const extent = switch (axis) {
+        .width => b.overflow_right - pr.x + if (b.overflow_right > pr.x + pr.w) b.padding[1] else 0,
+        .height => b.overflow_bottom - pr.y + if (b.overflow_bottom > pr.y + pr.h) b.padding[2] else 0,
     };
-    if (content <= client) {
-        return null;
-    }
-    return content - client;
+    return @max(client, @round(extent));
 }
 
-// One axis of the direct child elements' size: laid end to end on a single
-// row for the width, stacked for the height.
-//
-// The dummy layout engine has no line-breaking, and an element only overflows
-// horizontally when its children don't wrap (white-space:nowrap, a flex row, an
-// inline-block strip), so the single-row assumption covers the case that
-// matters. We don't detect the layout mode to do better: the cascade resolves
-// too few properties to lay out lines.
-//
-// Only direct children are measured, never the whole subtree. This runs on
-// every size read, and recursing would make an element's cost O(subtree)
-// rather than O(fan-out). It also keeps an ancestor from growing in lockstep
-// with its descendants, so "append until the track outgrows its shell" still
-// crosses the threshold.
-//
-// Growing with the child count is the point: JS that appends content until
-// `scrollWidth` passes a threshold (the infinite-marquee idiom) never
-// terminates when the metric ignores what it just inserted.
-//
-// Text children add height only under an explicit width to wrap at.
-// Otherwise almost every element with text would report overflow.
-pub fn contentAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
-    var total: f64 = 0;
-    const owner = self.ownerFrame(frame) orelse return 0;
-    const style_manager = &owner._style_manager;
-
-    var wrap: ?text_measure.LineWrap = null;
-    if (axis == .height) {
-        const width = self.getElementAxis(frame, .width);
-        if (width.explicit) {
-            wrap = .{
-                .line_width = width.value,
-                .font_size = style_manager.computedFontSize(self),
-                .white_space = style_manager.whiteSpace(self),
-            };
-        }
-    }
-
-    var children: TreeWalker.FlatChildren = .init(self.asNode(), .{ .frame = frame });
-    while (children.next()) |node| {
-        if (node.is(Element)) |el| {
-            if (!style_manager.hasDisplayNone(el)) {
-                total += el.getElementAxis(frame, axis).value;
-            }
-        } else if (wrap) |*w| {
-            if (node.is(Node.CData.Text)) |text| {
-                w.add(text.ownData());
-            }
-        }
-    }
-
-    if (wrap) |w| {
-        // Whole pixels, like scroll offsets
-        total += @ceil(w.height());
-    }
-    return total;
+/// How far the element's content scrolls on an axis; null for the root
+/// scroller (Window clamps those). Only a scroll container with a box
+/// scrolls at all.
+fn scrollExtent(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
+    if (self.isRootContainer()) return null;
+    const lo = self.laidOut(frame) orelse return 0;
+    if (!Layout.isScroller(lo.box)) return 0;
+    const client = self.clientAxis(frame, axis);
+    const content = self.scrollAxis(frame, axis);
+    return @max(0, content - client);
 }
 
-// Unlike clientHeight, the root's offsetHeight is the document height.
+// Unlike clientHeight, the root's offsetHeight is its own box's.
 pub fn getOffsetHeight(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-    return self.boxAxis(frame, .height);
+    return @round(self.offsetBox(frame, .height));
 }
 
 pub fn getOffsetWidth(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-    return self.boxAxis(frame, .width);
+    return @round(self.offsetBox(frame, .width));
+}
+
+// A <br> isn't a box: it has no offset size or position.
+fn offsetBox(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
+    const lo = self.laidOut(frame) orelse return 0.0;
+    if (lo.box.kind == .br or lo.box.kind == .text) return 0.0;
+    const r = Layout.docRect(lo.box);
+    return if (axis == .width) r.w else r.h;
 }
 
 pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-    return calculateDocumentPosition(self.asNode(), frame);
+    return @round(self.offsetPosition(frame)[1]);
 }
 
 pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-    return self.horizontalPosition(frame);
+    return @round(self.offsetPosition(frame)[0]);
+}
+
+/// The border box's offset from the offset parent's padding edge, or from
+/// the document when that's body or nothing.
+fn offsetPosition(self: *Element, frame: *Frame) [2]f64 {
+    const lo = self.laidOut(frame) orelse return .{ 0, 0 };
+    if (lo.box.kind == .br or lo.box.kind == .text) return .{ 0, 0 };
+    const r = Layout.docRect(lo.box);
+    const parent = self.getOffsetParent(frame) orelse return .{ r.x, r.y };
+    if (parent.getTag() == .body) return .{ r.x, r.y };
+    const plo = parent.laidOut(frame) orelse return .{ r.x, r.y };
+    const pr = Layout.docRect(plo.box);
+    return .{ r.x - pr.x - plo.box.border[3], r.y - pr.y - plo.box.border[0] };
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
@@ -1991,6 +2150,10 @@ pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
         if (ancestor.computedPosition(frame) != .static) {
             return ancestor;
         }
+        // So is one that contains absolutely positioned boxes another way.
+        if (ancestor.ownerFrame(frame)) |owner| if (owner._style_manager.containsAbsolute(ancestor)) {
+            return ancestor;
+        };
         if (self_position == .static and (tag == .td or tag == .th or tag == .table)) {
             return ancestor;
         }
@@ -1999,106 +2162,24 @@ pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
     return null;
 }
 
-pub fn getClientTop(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+/// The top border's width.
+pub fn getClientTop(self: *Element, frame: *Frame) f64 {
+    const lo = self.laidOut(frame) orelse return 0.0;
+    if (lo.box.kind == .inline_box or lo.box.kind == .text) return 0.0;
+    return @round(lo.box.border[0]);
 }
 
-pub fn getClientLeft(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+/// The left border's width.
+pub fn getClientLeft(self: *Element, frame: *Frame) f64 {
+    const lo = self.laidOut(frame) orelse return 0.0;
+    if (lo.box.kind == .inline_box or lo.box.kind == .text) return 0.0;
+    return @round(lo.box.border[3]);
 }
 
-// Calculates document position by counting all nodes that appear before this one
-// in tree order, but only traversing the "left side" of the tree.
-//
-// This walks up from the target node to the root, and at each level counts:
-// 1. All previous siblings and their descendants
-// 2. The parent itself
-//
-// Example:
-//   <body>              → y=0
-//     <h1>Text</h1>     → y=1    (body=1)
-//     <h2>              → y=2    (body=1 + h1=1)
-//       <a>Link1</a>    → y=3    (body=1 + h1=1 + h2=1)
-//     </h2>
-//     <p>Text</p>       → y=5    (body=1 + h1=1 + h2=2)
-//     <h2>              → y=6    (body=1 + h1=1 + h2=2 + p=1)
-//       <a>Link2</a>    → y=7    (body=1 + h1=1 + h2=2 + p=1 + h2=1)
-//     </h2>
-//   </body>
-//
-// Trade-offs:
-// - O(depth × siblings × subtree_height) - only left-side traversal
-// - Linear scaling: 5px per node
-// - Perfect document order, guaranteed unique positions
-// - Compact coordinates (1000 nodes ≈ 5,000px)
-fn calculateDocumentPosition(node: *Node, frame: *const Frame) f64 {
-    var position: f64 = 0.0;
-    var current = node;
-
-    // Walk up to root, counting preceding nodes
-    while (current.flatParent(frame)) |parent| {
-        // Count all previous siblings and their descendants
-        var siblings: TreeWalker.FlatChildren = .init(parent, .{ .frame = frame });
-        while (siblings.next()) |s| {
-            if (s == current) break;
-            position += countSubtreeNodes(s, frame);
-        }
-
-        // Count the parent itself
-        position += 1.0;
-        current = parent;
-    }
-
-    return position * 5.0; // 5px per node
-}
-
-// Counts total nodes in a flat-tree subtree (node + all descendants)
-fn countSubtreeNodes(node: *Node, frame: *const Frame) f64 {
-    var count: f64 = 0;
-    var walker: TreeWalker.Flat = .init(node, .{ .frame = frame });
-    while (walker.next()) |_| {
-        count += 1;
-    }
-    return count;
-}
-
-// The horizontal position follows the same single-row assumption as
-// contentAxis: an element sits to the right of the visible element
-// siblings before it.
-
-// translateX is commonly used to shift elements around, e.g. in a carousel to
-// shift things around. So we honor any transform: translateX inline styles.
+/// The border box's left edge in document coordinates.
 pub fn horizontalPosition(self: *Element, frame: *Frame) f64 {
-    var x: f64 = 0.0;
-    var current = self.asNode();
-    const owner = self.ownerFrame(frame) orelse return 0;
-    const style_manager = &owner._style_manager;
-
-    if (self.inlineStyle(frame)) |style| {
-        x += CSS.parseTranslateX(style.asCSSStyleDeclaration().getPropertyValue("transform", frame));
-    }
-
-    while (current.flatParent(frame)) |parent| {
-        if (parent.is(Element)) |el| {
-            if (el.inlineStyle(frame)) |style| {
-                x += CSS.parseTranslateX(style.asCSSStyleDeclaration().getPropertyValue("transform", frame));
-            }
-        }
-        var siblings: TreeWalker.FlatChildren = .init(parent, .{ .frame = frame });
-        while (siblings.next()) |s| {
-            if (s == current) break;
-            if (s.is(Element)) |el| {
-                if (!style_manager.hasDisplayNone(el)) {
-                    x += el.getElementAxis(frame, .width).value;
-                }
-            }
-        }
-        current = parent;
-    }
-
-    return x;
+    const lo = self.laidOut(frame) orelse return 0.0;
+    return Layout.docRect(lo.box).x;
 }
 
 pub fn getElementsByTagName(self: *Element, tag_name: []const u8, frame: *Frame) !Node.GetElementsByTagNameResult {
@@ -2131,6 +2212,20 @@ pub fn clone(self: *Element, deep: bool, document: *const Node.Document, frame: 
         log.err(.dom, "element.clone.failed", .{ .err = err });
     };
 
+    // The inline style comes along whole, values its attribute rounds included.
+    if (self.existingStyle(frame)) |style| {
+        const source = style.asCSSStyleDeclaration();
+        if (source.hasExactValues()) {
+            const copy = node.as(Element).getOrCreateStyle(frame) catch |err| blk: {
+                log.err(.dom, "element.clone.style", .{ .err = err });
+                break :blk null;
+            };
+            if (copy) |c| c.asCSSStyleDeclaration().copyExactValues(source, frame) catch |err| {
+                log.err(.dom, "element.clone.style", .{ .err = err });
+            };
+        }
+    }
+
     // Per spec, a clonable shadow root is cloned along with its host — its
     // children always deep-cloned, even when the host clone is shallow.
     if (self.hostedShadowRoot(frame)) |shadow| {
@@ -2156,27 +2251,69 @@ pub fn clone(self: *Element, deep: bool, document: *const Node.Document, frame: 
 }
 
 pub fn scrollIntoViewIfNeeded(self: *Element, center_if_needed: ?bool, frame: *Frame) void {
-    _ = center_if_needed;
-    const y = calculateDocumentPosition(self.asNode(), frame);
-    const scroll_y: f64 = @floatFromInt(frame.window.getScrollY());
-    const viewport_height: f64 = @floatFromInt(frame.window.getInnerHeight(frame));
-    if (y >= scroll_y and y < scroll_y + viewport_height) {
-        return;
-    }
-    self.scrollIntoView(null, frame);
+    const center = center_if_needed orelse true;
+    const how: ScrollAlign = if (center) .center else .nearest;
+    self.scrollWindowTo(how, how, true, frame);
 }
 
-const ScrollIntoViewOpts = union {
+const ScrollIntoViewOpts = union(enum) {
     align_to_top: bool,
     obj: js.Object,
 };
+
+const ScrollAlign = enum { start, center, end, nearest };
+
+fn scrollAlignOf(value: js.Value, default: ScrollAlign) ScrollAlign {
+    if (value.isUndefined()) return default;
+    const str = value.toStringSlice() catch return default;
+    return std.meta.stringToEnum(ScrollAlign, str) orelse default;
+}
+
 pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) void {
-    _ = opts;
-    // Scroll the window so the element's top is brought into the viewport.
-    // Positions come from the faux-layout document position (top = preorder
-    // depth-scaled y), the same source getBoundingClientRect uses.
-    const y = calculateDocumentPosition(self.asNode(), frame);
-    frame.window.scrollTo(.{ .x = 0 }, @trunc(@max(0, y)), frame) catch {};
+    var block: ScrollAlign = .start;
+    var inline_: ScrollAlign = .nearest;
+    if (opts) |o| switch (o) {
+        .align_to_top => |top| block = if (top) .start else .end,
+        .obj => |obj| {
+            block = scrollAlignOf(obj.get("block") catch return, .start);
+            inline_ = scrollAlignOf(obj.get("inline") catch return, .nearest);
+        },
+    };
+    self.scrollWindowTo(block, inline_, false, frame);
+}
+
+/// Scrolls the window so the element's border box lines up as asked;
+/// `if_needed` leaves it alone when it's already wholly in view.
+fn scrollWindowTo(self: *Element, block: ScrollAlign, inline_: ScrollAlign, if_needed: bool, frame: *Frame) void {
+    const lo = self.laidOut(frame) orelse return;
+    if (lo.box.fixed) return;
+    const window = lo.frame.window;
+    const r = Layout.docRect(lo.box);
+    const sx: f64 = @floatFromInt(window.getScrollX());
+    const sy: f64 = @floatFromInt(window.getScrollY());
+    const vw = lo.layout.icb_w;
+    const vh = lo.layout.icb_h;
+    if (if_needed and r.x >= sx and r.x + r.w <= sx + vw and r.y >= sy and r.y + r.h <= sy + vh) return;
+    const x = alignScroll(inline_, r.x, r.w, sx, vw);
+    const y = alignScroll(block, r.y, r.h, sy, vh);
+    window.scrollTo(.{ .opts = .{
+        .left = @intFromFloat(@trunc(@max(0, x))),
+        .top = @intFromFloat(@trunc(@max(0, y))),
+    } }, null, lo.frame) catch {};
+}
+
+fn alignScroll(how: ScrollAlign, pos: f64, size: f64, scroll: f64, view: f64) f64 {
+    return switch (how) {
+        .start => pos,
+        .end => pos + size - view,
+        .center => pos + size / 2 - view / 2,
+        .nearest => if (pos < scroll)
+            pos
+        else if (pos + size > scroll + view)
+            (if (size > view) pos else pos + size - view)
+        else
+            scroll,
+    };
 }
 
 // The scrollTo/scrollBy argument shape shared with Window: positional (x, y)
@@ -2202,6 +2339,23 @@ pub const ScrollToOpts = union(enum) {
         };
     }
 };
+
+// Chrome's scroll methods return a promise, settled once the scroll is done;
+// ours are instant.
+fn scrollIntoViewPromise(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) !js.Promise {
+    self.scrollIntoView(opts, frame);
+    return frame.js.local.?.resolvePromise({});
+}
+
+fn scrollToPromise(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !js.Promise {
+    try self.scrollTo(opts, y, frame);
+    return frame.js.local.?.resolvePromise({});
+}
+
+fn scrollByPromise(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !js.Promise {
+    try self.scrollBy(opts, y, frame);
+    return frame.js.local.?.resolvePromise({});
+}
 
 pub fn scrollTo(self: *Element, opts: ?ScrollToOpts, y: ?i32, frame: *Frame) !void {
     const o = (opts orelse return).offsets(y);
@@ -2357,7 +2511,6 @@ const ScrollEventTask = struct {
     }
 
     fn dispatchEvent(self: *ScrollEventTask, comptime event_type: String) void {
-        const Event = @import("Event.zig");
         const event = Event.initTrusted(event_type, .{ .bubbles = self.bubbles() }, self.frame.page) catch |err| {
             log.debug(.dom, "element.scroll.event", .{ .err = err });
             return;
@@ -2485,6 +2638,7 @@ pub fn getTag(self: *const Element) Tag {
             };
         },
         .svg => self.subtype(Svg).getTag(),
+        .mathml => .unknown,
     };
 }
 
@@ -2695,26 +2849,42 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const tagName = bridge.accessor(_tagName, null, .{});
-    fn _tagName(self: *Element, frame: *Frame) []const u8 {
-        return self.getTagNameSpec(frame.local_arena);
-    }
     // the frame-aware variant returns the original URI for namespaces
     // outside the built-in set instead of the placeholder
     pub const namespaceURI = bridge.accessor(Element.getNamespaceUri, null, .{});
 
-    pub const outerHTML = bridge.accessor(_getOuterHTML, _setOuterHTML, .{ .ce_reactions = true });
-    fn _getOuterHTML(self: *Element, frame: *Frame) ![]const u8 {
-        // local_arena: serialization is read-only and the returned string is
-        // converted to v8 before this call returns. No JS runs in between.
-        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-        try self.getOuterHTML(&buf.writer, frame);
-        return buf.written();
+    pub const prefix = bridge.accessor(Element._prefix, null, .{});
+    pub const localName = bridge.accessor(Element.getLocalName, null, .{});
+
+    pub const tagName = bridge.accessor(_tagName, null, .{});
+    fn _tagName(self: *Element, frame: *Frame) []const u8 {
+        return self.getTagNameSpec(frame.local_arena);
     }
-    fn _setOuterHTML(self: *Element, value: js.Value, frame: *Frame) !void {
-        // `[LegacyNullToEmptyString] DOMString`: a JS null becomes "", not "null".
-        return self.setOuterHTML(if (value.isNull()) "" else try value.toZig([]const u8), frame);
-    }
+
+    pub const id = bridge.accessor(struct {
+        fn wrap(self: *const Element) []const u8 {
+            return self.getId() orelse "";
+        }
+    }.wrap, Element.setId, .{ .ce_reactions = true });
+
+    pub const className = bridge.accessor(struct {
+        fn wrap(self: *const Element) []const u8 {
+            return self.getClassName() orelse "";
+        }
+    }.wrap, Element.setClassName, .{ .ce_reactions = true });
+
+    pub const classList = bridge.accessor(Element.getClassList, Element.setClassList, .{ .ce_reactions = true });
+
+    pub const slot = bridge.accessor(struct {
+        fn wrap(self: *const Element) []const u8 {
+            return self.getSlot() orelse "";
+        }
+    }.wrap, Element.setSlot, .{ .ce_reactions = true });
+
+    pub const attributes = bridge.accessor(Element.getAttributeNamedNodeMap, null, .{});
+    pub const shadowRoot = bridge.accessor(Element.getShadowRoot, null, .{});
+    pub const part = bridge.accessor(Element.getPartList, Element.setPartList, .{ .ce_reactions = true });
+    pub const assignedSlot = bridge.accessor(Element.getAssignedSlot, null, .{});
 
     pub const innerHTML = bridge.accessor(_getInnerHTML, _setInnerHTML, .{ .ce_reactions = true });
     fn _getInnerHTML(self: *Element, frame: *Frame) ![]const u8 {
@@ -2729,54 +2899,51 @@ pub const JsApi = struct {
         return self.setInnerHTML(if (value.isNull()) "" else try value.toZig([]const u8), frame);
     }
 
-    pub const getHTML = bridge.function(_getHTML, .{});
-    const GetHTMLOpts = struct {
-        serializableShadowRoots: bool = false,
-        shadowRoots: []const *ShadowRoot = &.{},
-    };
-    fn _getHTML(self: *Element, opts_: ?GetHTMLOpts, frame: *Frame) ![]const u8 {
-        const opts = opts_ orelse GetHTMLOpts{};
+    pub const outerHTML = bridge.accessor(_getOuterHTML, _setOuterHTML, .{ .ce_reactions = true });
+    fn _getOuterHTML(self: *Element, frame: *Frame) ![]const u8 {
+        // local_arena: serialization is read-only and the returned string is
+        // converted to v8 before this call returns. No JS runs in between.
         var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-        try self.getHTML(.{
-            .shadow_roots = opts.shadowRoots,
-            .serializable_shadow_roots = opts.serializableShadowRoots,
-        }, &buf.writer, frame);
+        try self.getOuterHTML(&buf.writer, frame);
         return buf.written();
     }
-
-    pub const prefix = bridge.accessor(Element._prefix, null, .{});
-
-    pub const setAttribute = bridge.function(_setAttribute, .{ .ce_reactions = true });
-    fn _setAttribute(self: *Element, name: String, value: js.Value, frame: *Frame) !void {
-        return self.setAttribute(name, .wrap(try value.toStringSlice()), frame);
+    fn _setOuterHTML(self: *Element, value: js.Value, frame: *Frame) !void {
+        // `[LegacyNullToEmptyString] DOMString`: a JS null becomes "", not "null".
+        return self.setOuterHTML(if (value.isNull()) "" else try value.toZig([]const u8), frame);
     }
 
-    pub const setAttributeNS = bridge.function(_setAttributeNS, .{ .ce_reactions = true });
-    fn _setAttributeNS(self: *Element, maybe_ns: ?[]const u8, qn: []const u8, value: js.Value, frame: *Frame) !void {
-        return self.setAttributeNS(maybe_ns, qn, .wrap(try value.toStringSlice()), frame);
-    }
+    pub const scrollTop = bridge.accessor(Element.getScrollTop, Element.setScrollTop, .{});
+    pub const scrollLeft = bridge.accessor(Element.getScrollLeft, Element.setScrollLeft, .{});
+    pub const scrollWidth = bridge.accessor(Element.getScrollWidth, null, .{});
+    pub const scrollHeight = bridge.accessor(Element.getScrollHeight, null, .{});
+    pub const clientTop = bridge.accessor(Element.getClientTop, null, .{});
+    pub const clientLeft = bridge.accessor(Element.getClientLeft, null, .{});
+    pub const clientWidth = bridge.accessor(Element.getClientWidth, null, .{});
+    pub const clientHeight = bridge.accessor(Element.getClientHeight, null, .{});
 
-    pub const localName = bridge.accessor(Element.getLocalName, null, .{});
-    pub const id = bridge.accessor(struct {
-        fn wrap(self: *const Element) []const u8 {
-            return self.getId() orelse "";
-        }
-    }.wrap, Element.setId, .{ .ce_reactions = true });
-    pub const slot = bridge.accessor(struct {
-        fn wrap(self: *const Element) []const u8 {
-            return self.getSlot() orelse "";
-        }
-    }.wrap, Element.setSlot, .{ .ce_reactions = true });
+    // Element's event handlers in Chrome: the clipboard and search ones, and
+    // fullscreen's (on Element, not HTMLElement, so SVG elements have them).
+    pub const onbeforecopy = EventTarget.handlerAccessor(Element, "beforecopy");
+
+    pub const onbeforecut = EventTarget.handlerAccessor(Element, "beforecut");
+    pub const onbeforepaste = EventTarget.handlerAccessor(Element, "beforepaste");
+    pub const onsearch = EventTarget.handlerAccessor(Element, "search");
+    pub const elementTiming = bridge.accessor(Element.getElementTiming, Element.setElementTiming, .{ .ce_reactions = true });
+    pub const customElementRegistry = bridge.accessor(Element.getCustomElementRegistry, null, .{});
+    pub const onfullscreenchange = EventTarget.handlerAccessor(Element, "fullscreenchange");
+    pub const onfullscreenerror = EventTarget.handlerAccessor(Element, "fullscreenerror");
+    pub const onwebkitfullscreenchange = EventTarget.handlerAccessor(Element, "webkitfullscreenchange");
+    pub const onwebkitfullscreenerror = EventTarget.handlerAccessor(Element, "webkitfullscreenerror");
+    pub const activeViewTransition = bridge.accessor(Element.getActiveViewTransition, null, .{});
     pub const role = ariaAccessor("role");
     pub const ariaAtomic = ariaAccessor("aria-atomic");
     pub const ariaAutoComplete = ariaAccessor("aria-autocomplete");
+    pub const ariaBusy = ariaAccessor("aria-busy");
     pub const ariaBrailleLabel = ariaAccessor("aria-braillelabel");
     pub const ariaBrailleRoleDescription = ariaAccessor("aria-brailleroledescription");
-    pub const ariaBusy = ariaAccessor("aria-busy");
     pub const ariaChecked = ariaAccessor("aria-checked");
     pub const ariaColCount = ariaAccessor("aria-colcount");
     pub const ariaColIndex = ariaAccessor("aria-colindex");
-    pub const ariaColIndexText = ariaAccessor("aria-colindextext");
     pub const ariaColSpan = ariaAccessor("aria-colspan");
     pub const ariaCurrent = ariaAccessor("aria-current");
     pub const ariaDescription = ariaAccessor("aria-description");
@@ -2802,7 +2969,6 @@ pub const JsApi = struct {
     pub const ariaRoleDescription = ariaAccessor("aria-roledescription");
     pub const ariaRowCount = ariaAccessor("aria-rowcount");
     pub const ariaRowIndex = ariaAccessor("aria-rowindex");
-    pub const ariaRowIndexText = ariaAccessor("aria-rowindextext");
     pub const ariaRowSpan = ariaAccessor("aria-rowspan");
     pub const ariaSelected = ariaAccessor("aria-selected");
     pub const ariaSetSize = ariaAccessor("aria-setsize");
@@ -2811,43 +2977,67 @@ pub const JsApi = struct {
     pub const ariaValueMin = ariaAccessor("aria-valuemin");
     pub const ariaValueNow = ariaAccessor("aria-valuenow");
     pub const ariaValueText = ariaAccessor("aria-valuetext");
-    pub const dir = bridge.accessor(struct {
-        fn wrap(self: *const Element) []const u8 {
-            return self.getDir() orelse "";
-        }
-    }.wrap, Element.setDir, .{ .ce_reactions = true });
-    pub const className = bridge.accessor(struct {
-        fn wrap(self: *const Element) []const u8 {
-            return self.getClassName() orelse "";
-        }
-    }.wrap, Element.setClassName, .{ .ce_reactions = true });
-    pub const classList = bridge.accessor(Element.getClassList, Element.setClassList, .{ .ce_reactions = true });
-    pub const part = bridge.accessor(Element.getPartList, Element.setPartList, .{ .ce_reactions = true });
-    pub const dataset = bridge.accessor(Element.getDataset, null, .{});
-    pub const style = bridge.accessor(Element.getOrCreateStyle, Element.setStyle, .{ .ce_reactions = true });
-    pub const attributes = bridge.accessor(Element.getAttributeNamedNodeMap, null, .{});
-    pub const hasAttribute = bridge.function(Element.hasAttribute, .{});
-    pub const hasAttributeNS = bridge.function(Element.hasAttributeNS, .{});
-    pub const hasAttributes = bridge.function(Element.hasAttributes, .{});
-    pub const getAttribute = bridge.function(Element.getAttribute, .{});
-    pub const getAttributeNS = bridge.function(Element.getAttributeNS, .{});
-    pub const getAttributeNode = bridge.function(Element.getAttributeNode, .{});
-    pub const getAttributeNodeNS = bridge.function(Element.getAttributeNodeNS, .{});
-    pub const setAttributeNode = bridge.function(Element.setAttributeNode, .{ .ce_reactions = true });
-    // Attributes don't carry a namespace, so this is setAttributeNode.
-    pub const setAttributeNodeNS = bridge.function(Element.setAttributeNode, .{ .ce_reactions = true });
-    pub const removeAttribute = bridge.function(Element.removeAttribute, .{ .ce_reactions = true });
-    pub const removeAttributeNS = bridge.function(Element.removeAttributeNS, .{ .ce_reactions = true });
-    pub const toggleAttribute = bridge.function(Element.toggleAttribute, .{ .ce_reactions = true });
-    pub const getAttributeNames = bridge.function(Element.getAttributeNames, .{});
-    pub const removeAttributeNode = bridge.function(Element.removeAttributeNode, .{ .ce_reactions = true });
-    pub const shadowRoot = bridge.accessor(Element.getShadowRoot, null, .{});
-    pub const assignedSlot = bridge.accessor(Element.getAssignedSlot, null, .{});
+    pub const children = bridge.accessor(Element.getChildren, null, .{ .cache = .{ .private = "children" } });
+    pub const firstElementChild = bridge.accessor(Element.firstElementChild, null, .{});
+    pub const lastElementChild = bridge.accessor(Element.lastElementChild, null, .{});
+    pub const childElementCount = bridge.accessor(Element.getChildElementCount, null, .{});
+    pub const previousElementSibling = bridge.accessor(Element.previousElementSibling, null, .{});
+    pub const nextElementSibling = bridge.accessor(Element.nextElementSibling, null, .{});
+    pub const after = bridge.function(Element.after, .{ .ce_reactions = true });
+    pub const animate = bridge.function(Element.animate, .{ .length = 1 });
+    pub const append = bridge.function(Element.append, .{ .ce_reactions = true });
     pub const attachShadow = bridge.function(_attachShadow, .{});
-    pub const insertAdjacentHTML = bridge.function(Element.insertAdjacentHTML, .{ .ce_reactions = true });
-    pub const setHTML = bridge.function(Element.setHTML, .{ .ce_reactions = true });
-    pub const setHTMLUnsafe = bridge.function(Element.setHTMLUnsafe, .{ .ce_reactions = true });
+    pub const before = bridge.function(Element.before, .{ .ce_reactions = true });
+    pub const checkVisibility = bridge.function(Element.checkVisibility, .{});
+    pub const closest = bridge.function(Element.closest, .{});
+    pub const computedStyleMap = bridge.function(StylePropertyMap.computedStyleMap, .{});
+    pub const getAnimations = bridge.function(Element.getAnimations, .{});
+    pub const getAttribute = bridge.function(Element.getAttribute, .{});
+    pub const getAttributeNS = bridge.function(Element.getAttributeNS, .{ .length = 2 });
+    pub const getAttributeNames = bridge.function(Element.getAttributeNames, .{});
+    pub const getAttributeNode = bridge.function(Element.getAttributeNode, .{});
+    pub const getAttributeNodeNS = bridge.function(Element.getAttributeNodeNS, .{ .length = 2 });
+    pub const getBoundingClientRect = bridge.function(Element.getBoundingClientRect, .{});
+    pub const getClientRects = bridge.function(Element.getClientRects, .{});
+    fn _getElementsByClassName(self: *Element, class_name: []const u8, frame: *Frame) !js.Value {
+        return self.asNode().cachedCollection("class", class_name, Element.getElementsByClassName, .{ self, class_name, frame }, frame);
+    }
+
+    fn _getElementsByTagName(self: *Element, tag_name: []const u8, frame: *Frame) !js.Value {
+        return self.asNode().cachedCollection("tag", tag_name, Element.getElementsByTagName, .{ self, tag_name, frame }, frame);
+    }
+
+    fn _getElementsByTagNameNS(self: *Element, namespace: ?[]const u8, local_name: []const u8, frame: *Frame) !js.Value {
+        const name = try Node.collectionNsName(namespace, local_name, frame);
+        return self.asNode().cachedCollection("tagns", name, Element.getElementsByTagNameNS, .{ self, namespace, local_name, frame }, frame);
+    }
+
+    pub const getElementsByClassName = bridge.function(_getElementsByClassName, .{});
+    pub const getElementsByTagName = bridge.function(_getElementsByTagName, .{});
+    pub const getElementsByTagNameNS = bridge.function(_getElementsByTagNameNS, .{ .length = 2 });
+
+    pub const getHTML = bridge.function(_getHTML, .{});
+    const GetHTMLOpts = struct {
+        serializableShadowRoots: bool = false,
+        shadowRoots: []const *ShadowRoot = &.{},
+    };
+    fn _getHTML(self: *Element, opts_: ?GetHTMLOpts, frame: *Frame) ![]const u8 {
+        const opts = opts_ orelse GetHTMLOpts{};
+        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+        try self.getHTML(.{
+            .shadow_roots = opts.shadowRoots,
+            .serializable_shadow_roots = opts.serializableShadowRoots,
+        }, &buf.writer, frame);
+        return buf.written();
+    }
+
+    pub const hasAttribute = bridge.function(Element.hasAttribute, .{});
+    pub const hasAttributeNS = bridge.function(Element.hasAttributeNS, .{ .length = 2 });
+    pub const hasAttributes = bridge.function(Element.hasAttributes, .{});
+    pub const hasPointerCapture = bridge.function(Element.hasPointerCapture, .{});
     pub const insertAdjacentElement = bridge.function(Element.insertAdjacentElement, .{ .ce_reactions = true });
+    pub const insertAdjacentHTML = bridge.function(Element.insertAdjacentHTML, .{ .ce_reactions = true });
+
     pub const insertAdjacentText = bridge.function(Element.insertAdjacentText, .{ .ce_reactions = true });
 
     const ShadowRootInit = struct {
@@ -2877,54 +3067,24 @@ pub const JsApi = struct {
             .serializable = init.serializable,
         }, frame);
     }
-    pub const replaceChildren = bridge.function(Element.replaceChildren, .{ .ce_reactions = true });
-    pub const replaceWith = bridge.function(Element.replaceWith, .{ .ce_reactions = true });
-    pub const remove = bridge.function(Element.remove, .{ .ce_reactions = true });
-    pub const append = bridge.function(Element.append, .{ .ce_reactions = true });
-    pub const prepend = bridge.function(Element.prepend, .{ .ce_reactions = true });
-    pub const moveBefore = bridge.function(Element.moveBefore, .{ .ce_reactions = true });
-    pub const before = bridge.function(Element.before, .{ .ce_reactions = true });
-    pub const after = bridge.function(Element.after, .{ .ce_reactions = true });
-    pub const firstElementChild = bridge.accessor(Element.firstElementChild, null, .{});
-    pub const lastElementChild = bridge.accessor(Element.lastElementChild, null, .{});
-    pub const nextElementSibling = bridge.accessor(Element.nextElementSibling, null, .{});
-    pub const previousElementSibling = bridge.accessor(Element.previousElementSibling, null, .{});
-    pub const childElementCount = bridge.accessor(Element.getChildElementCount, null, .{});
+
     pub const matches = bridge.function(Element.matches, .{});
-    pub const webkitMatchesSelector = bridge.function(Element.matches, .{});
+    pub const moveBefore = bridge.function(Element.moveBefore, .{ .ce_reactions = true });
+    pub const prepend = bridge.function(Element.prepend, .{ .ce_reactions = true });
     pub const querySelector = bridge.function(Element.querySelector, .{});
     pub const querySelectorAll = bridge.function(Element.querySelectorAll, .{});
-    pub const closest = bridge.function(Element.closest, .{});
-    pub const getAnimations = bridge.function(Element.getAnimations, .{});
-    pub const animate = bridge.function(Element.animate, .{});
-    pub const checkVisibility = bridge.function(Element.checkVisibility, .{});
+    pub const releasePointerCapture = bridge.function(Element.releasePointerCapture, .{});
+    pub const remove = bridge.function(Element.remove, .{ .ce_reactions = true });
+    pub const removeAttribute = bridge.function(Element.removeAttribute, .{ .ce_reactions = true });
+    pub const removeAttributeNS = bridge.function(Element.removeAttributeNS, .{ .ce_reactions = true, .length = 2 });
+    pub const removeAttributeNode = bridge.function(Element.removeAttributeNode, .{ .ce_reactions = true });
+    pub const replaceChildren = bridge.function(Element.replaceChildren, .{ .ce_reactions = true });
+    pub const replaceWith = bridge.function(Element.replaceWith, .{ .ce_reactions = true });
     pub const requestFullscreen = bridge.function(Element.requestFullscreen, .{});
-    pub const clientWidth = bridge.accessor(Element.getClientWidth, null, .{});
-    pub const clientHeight = bridge.accessor(Element.getClientHeight, null, .{});
-    pub const clientTop = bridge.accessor(Element.getClientTop, null, .{});
-    pub const clientLeft = bridge.accessor(Element.getClientLeft, null, .{});
-    pub const scrollTop = bridge.accessor(Element.getScrollTop, Element.setScrollTop, .{});
-    pub const scrollLeft = bridge.accessor(Element.getScrollLeft, Element.setScrollLeft, .{});
-    pub const scrollHeight = bridge.accessor(Element.getScrollHeight, null, .{});
-    pub const scrollWidth = bridge.accessor(Element.getScrollWidth, null, .{});
-    pub const offsetTop = bridge.accessor(Element.getOffsetTop, null, .{});
-    pub const offsetLeft = bridge.accessor(Element.getOffsetLeft, null, .{});
-    pub const offsetWidth = bridge.accessor(Element.getOffsetWidth, null, .{});
-    pub const offsetHeight = bridge.accessor(Element.getOffsetHeight, null, .{});
-    pub const offsetParent = bridge.accessor(Element.getOffsetParent, null, .{});
-    pub const getClientRects = bridge.function(Element.getClientRects, .{});
-    pub const getBoundingClientRect = bridge.function(Element.getBoundingClientRect, .{});
-    pub const getElementsByTagName = bridge.function(Element.getElementsByTagName, .{});
-    pub const getElementsByTagNameNS = bridge.function(Element.getElementsByTagNameNS, .{});
-    pub const getElementsByClassName = bridge.function(Element.getElementsByClassName, .{});
-    pub const children = bridge.accessor(Element.getChildren, null, .{});
-    pub const focus = bridge.function(Element.focus, .{});
-    pub const blur = bridge.function(Element.blur, .{});
-    pub const scrollIntoView = bridge.function(Element.scrollIntoView, .{});
-    pub const scrollIntoViewIfNeeded = bridge.function(Element.scrollIntoViewIfNeeded, .{});
-    pub const scroll = bridge.function(Element.scrollTo, .{});
-    pub const scrollTo = bridge.function(Element.scrollTo, .{});
-    pub const scrollBy = bridge.function(Element.scrollBy, .{});
+    pub const requestPointerLock = bridge.function(Element.requestPointerLock, .{});
+    pub const scroll = bridge.function(Element.scrollToPromise, .{});
+
+    pub const scrollBy = bridge.function(Element.scrollByPromise, .{});
 
     fn ariaAccessor(comptime attr: []const u8) js.bridge.Accessor {
         const R = struct {
@@ -2942,6 +3102,47 @@ pub const JsApi = struct {
         };
         return bridge.accessor(R.get, R.set, .{ .ce_reactions = true });
     }
+
+    pub const scrollIntoView = bridge.function(Element.scrollIntoViewPromise, .{});
+    pub const scrollIntoViewIfNeeded = bridge.function(Element.scrollIntoViewIfNeeded, .{});
+    pub const scrollTo = bridge.function(Element.scrollToPromise, .{});
+
+    pub const setAttribute = bridge.function(_setAttribute, .{ .ce_reactions = true });
+    fn _setAttribute(self: *Element, name: String, value: js.Value, frame: *Frame) !void {
+        return self.setAttribute(name, .wrap(try value.toDomString()), frame);
+    }
+
+    pub const setAttributeNS = bridge.function(_setAttributeNS, .{ .ce_reactions = true, .length = 3 });
+    fn _setAttributeNS(self: *Element, maybe_ns: ?[]const u8, qn: []const u8, value: js.Value, frame: *Frame) !void {
+        return self.setAttributeNS(maybe_ns, qn, .wrap(try value.toDomString()), frame);
+    }
+
+    pub const setAttributeNode = bridge.function(Element.setAttributeNode, .{ .ce_reactions = true });
+
+    // Attributes don't carry a namespace, so this is setAttributeNode.
+    pub const setAttributeNodeNS = bridge.function(Element.setAttributeNode, .{ .ce_reactions = true });
+
+    pub const setHTMLUnsafe = bridge.function(Element.setHTMLUnsafe, .{ .ce_reactions = true });
+    pub const setPointerCapture = bridge.function(Element.setPointerCapture, .{});
+    pub const startViewTransition = bridge.function(Element.startViewTransition, .{});
+    pub const toggleAttribute = bridge.function(Element.toggleAttribute, .{ .ce_reactions = true });
+    pub const webkitMatchesSelector = bridge.function(Element.matches, .{});
+    pub const webkitRequestFullScreen = bridge.function(Element.webkitRequestFullscreen, .{});
+    pub const webkitRequestFullscreen = bridge.function(Element.webkitRequestFullscreen, .{});
+    pub const currentCSSZoom = bridge.accessor(Element.getCurrentCSSZoom, null, .{});
+    pub const ariaColIndexText = ariaAccessor("aria-colindextext");
+    pub const ariaRowIndexText = ariaAccessor("aria-rowindextext");
+    pub const ariaActionsElements = aria_elements.listAccessor(.actions);
+    pub const ariaActiveDescendantElement = aria_elements.singleAccessor(.activedescendant);
+    pub const ariaControlsElements = aria_elements.listAccessor(.controls);
+    pub const ariaDescribedByElements = aria_elements.listAccessor(.describedby);
+    pub const ariaDetailsElements = aria_elements.listAccessor(.details);
+    pub const ariaErrorMessageElements = aria_elements.listAccessor(.errormessage);
+    pub const ariaFlowToElements = aria_elements.listAccessor(.flowto);
+    pub const ariaLabelledByElements = aria_elements.listAccessor(.labelledby);
+    pub const ariaNotify = bridge.function(Element.ariaNotify, .{});
+    pub const pseudo = bridge.function(Element.getPseudo, .{});
+    pub const setHTML = bridge.function(Element.setHTML, .{ .ce_reactions = true });
 };
 
 pub const Build = struct {
@@ -2991,6 +3192,14 @@ test "Element: scroll extent" {
         \\<div style="height: 100px; overflow: auto"><div style="height: 500px"></div></div>
         \\<div style="height: 100px; overflow: auto">text, and no element child to measure</div>
     );
+    // A frame an earlier test emptied has no root: give it one to lay out.
+    const doc = frame.window._document;
+    const html = doc.getDocumentElement() orelse blk: {
+        const el = try doc.createElement("html", null, frame);
+        _ = try doc.asNode().appendChild(el.asNode(), frame);
+        break :blk el;
+    };
+    _ = try html.asNode().appendChild(root.asNode(), frame);
     const box = root.asNode().firstChild().?.as(Element);
     const text = box.nextElementSibling().?;
 
@@ -2999,11 +3208,9 @@ test "Element: scroll extent" {
     try box.setScrollTop(-1, frame);
     try testing.expectEqual(0, box.getScrollTop(frame));
 
-    // A real browser clamps this one too, to the height of its text. contentAxis
-    // sums element children only, so we have no extent to clamp against and the
-    // offset stays unbounded.
+    // Its one line of text fits: nothing to scroll.
     try text.setScrollTop(9999, frame);
-    try testing.expectEqual(9999, text.getScrollTop(frame));
+    try testing.expectEqual(0, text.getScrollTop(frame));
 }
 
 test "Element: div chain slot size" {

@@ -865,6 +865,260 @@ pub fn digest(_: *const SubtleCrypto, algo: DigestInput, data: js.BufferSource, 
     return local.resolvePromise(js.ArrayBuffer{ .values = out[0..out_size] });
 }
 
+// === getPublicKey ===
+
+/// The public half of a private key, as a new extractable key with `usages`.
+pub fn getPublicKey(_: *const SubtleCrypto, key: *CryptoKey, usages: []const []const u8, exec: *const Execution) !js.Promise {
+    for (usages) |usage| {
+        if (common.usageBit(usage) == null) {
+            return exec.js.fail(error.TypeError, "Invalid keyUsages argument", .{});
+        }
+    }
+    switch (key._kind) {
+        .secret => return exec.js.fail(error.NotSupportedError, "getPublicKey can only be called with keys from an asymmetric algorithm", .{}),
+        .public => return exec.js.fail(error.InvalidAccessError, "getPublicKey can only be called with a private key", .{}),
+        .private => {},
+    }
+    const allowed = asymmetricAllowedUsages(key._algorithm.name, false) orelse return error.NotSupported;
+    const mask = common.usageMaskInner(allowed, usages, false) catch {
+        return exec.js.failBare(error.SyntaxError, "Cannot create a key using the specified key usages.", .{});
+    };
+    // A public-only copy, by way of its SubjectPublicKeyInfo.
+    const der = try common.pkeyDer(key.getKeyObject(), true, exec.local_arena);
+    const pkey = common.parseDer("spki", der) catch return error.OperationError;
+    errdefer crypto.EVP_PKEY_free(pkey);
+    const public = try CryptoKey.init(exec, .{
+        ._type = key._type,
+        ._kind = .public,
+        ._extractable = true,
+        ._usages = mask,
+        ._key = &.{},
+        ._algorithm = key._algorithm,
+        ._vary = .{ .pkey = pkey },
+    });
+    return exec.js.local.?.resolvePromise(public);
+}
+
+// === Key encapsulation ===
+
+// Chrome's ML-KEM. No key here is an ML-KEM key (none can be generated or
+// imported), so every key given mismatches the operation.
+fn kemOperation(alg: js.Value, exec: *const Execution) !js.Promise {
+    const name = (try algorithmName(alg)) orelse "";
+    if (!std.ascii.eqlIgnoreCase(name, "ML-KEM-768") and !std.ascii.eqlIgnoreCase(name, "ML-KEM-1024")) {
+        return exec.js.fail(error.NotSupportedError, "Algorithm: Unrecognized name", .{});
+    }
+    return exec.js.failBare(error.InvalidAccessError, "key.algorithm does not match that of operation", .{});
+}
+
+pub fn encapsulateBits(_: *const SubtleCrypto, alg: js.Value, _: *CryptoKey, exec: *const Execution) !js.Promise {
+    return kemOperation(alg, exec);
+}
+
+pub fn encapsulateKey(_: *const SubtleCrypto, alg: js.Value, _: *CryptoKey, _: js.Value, _: bool, _: []const []const u8, exec: *const Execution) !js.Promise {
+    return kemOperation(alg, exec);
+}
+
+pub fn decapsulateBits(_: *const SubtleCrypto, alg: js.Value, _: *CryptoKey, _: js.BufferSource, exec: *const Execution) !js.Promise {
+    return kemOperation(alg, exec);
+}
+
+pub fn decapsulateKey(_: *const SubtleCrypto, alg: js.Value, _: *CryptoKey, _: js.BufferSource, _: js.Value, _: bool, _: []const []const u8, exec: *const Execution) !js.Promise {
+    return kemOperation(alg, exec);
+}
+
+// === supports ===
+
+const Operation = enum {
+    encrypt,
+    decrypt,
+    sign,
+    verify,
+    digest,
+    generateKey,
+    deriveKey,
+    deriveBits,
+    importKey,
+    exportKey,
+    wrapKey,
+    unwrapKey,
+    encapsulateKey,
+    encapsulateBits,
+    decapsulateKey,
+    decapsulateBits,
+    getPublicKey,
+};
+
+/// The algorithms Chrome 155 knows, by canonical name.
+const known_algorithms = [_][]const u8{
+    "AES-CTR",     "AES-CBC",           "AES-GCM",   "AES-KW",    "ChaCha20-Poly1305",
+    "HMAC",        "RSASSA-PKCS1-v1_5", "RSA-PSS",   "RSA-OAEP",  "ECDSA",
+    "ECDH",        "Ed25519",           "X25519",    "HKDF",      "PBKDF2",
+    "SHA-1",       "SHA-256",           "SHA-384",   "SHA-512",   "ML-KEM-768",
+    "ML-KEM-1024", "ML-DSA-44",         "ML-DSA-65", "ML-DSA-87",
+};
+
+fn algorithmName(alg: js.Value) !?[]const u8 {
+    if (alg.isObject()) {
+        const name = try alg.toObject().get("name");
+        if (name.isString() == null) return null;
+        return try name.toStringSlice();
+    }
+    if (alg.isString() == null) return null;
+    return try alg.toStringSlice();
+}
+
+fn canonicalAlgorithm(name: []const u8) ?[]const u8 {
+    for (known_algorithms) |known| {
+        if (std.ascii.eqlIgnoreCase(known, name)) return known;
+    }
+    return null;
+}
+
+fn oneOf(name: []const u8, comptime names: []const []const u8) bool {
+    inline for (names) |n| {
+        if (std.mem.eql(u8, name, n)) return true;
+    }
+    return false;
+}
+
+/// What Chrome's supports() checks of an algorithm's members: that the
+/// required ones are given, and a few of their values.
+const Members = struct {
+    params: ?js.Object,
+    local: *const js.Local,
+
+    fn get(self: Members, name: []const u8) ?js.Value {
+        const params = self.params orelse return null;
+        const value = params.get(name) catch return null;
+        return if (value.isUndefined()) null else value;
+    }
+
+    fn has(self: Members, name: []const u8) bool {
+        return self.get(name) != null;
+    }
+
+    fn number(self: Members, name: []const u8) ?f64 {
+        const value = self.get(name) orelse return null;
+        return value.toF64() catch null;
+    }
+
+    fn bytes(self: Members, name: []const u8) ?usize {
+        const value = self.get(name) orelse return null;
+        const b = bufferBytes(value, self.local) catch return null;
+        return b.len;
+    }
+
+    fn hash(self: Members) bool {
+        const value = self.get("hash") orelse return false;
+        const name = (algorithmName(value) catch null) orelse return false;
+        return common.canonicalHash(name) != null;
+    }
+
+    fn curve(self: Members) bool {
+        const value = self.get("namedCurve") orelse return false;
+        if (value.isString() == null) return false;
+        const name = value.toStringSlice() catch return false;
+        return oneOf(name, &.{ "P-256", "P-384", "P-521" });
+    }
+
+    fn aesLength(self: Members) bool {
+        const length = self.number("length") orelse return false;
+        return length == 128 or length == 192 or length == 256;
+    }
+
+    fn publicKey(self: Members) bool {
+        const value = self.get("public") orelse return false;
+        _ = value.toZig(*CryptoKey) catch return false;
+        return true;
+    }
+};
+
+/// The key a derived key would be: one whose length is known.
+fn derivableKey(value: ?js.Value, local: *const js.Local) bool {
+    const alg = value orelse return false;
+    const name = canonicalAlgorithm((algorithmName(alg) catch null) orelse return false) orelse return false;
+    const members = Members{ .params = if (alg.isObject()) alg.toObject() else null, .local = local };
+    if (oneOf(name, &.{ "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW" })) return members.aesLength();
+    if (std.mem.eql(u8, name, "HMAC")) return members.hash();
+    return false;
+}
+
+fn bitLength(value: ?js.Value) bool {
+    const length = (value orelse return false).toF64() catch return false;
+    return length >= 0 and @mod(length, 8) == 0;
+}
+
+/// Whether Chrome 155 would perform `operation` with `alg`.
+pub fn supports(operation: []const u8, alg: js.Value, length_or_algorithm: ?js.Value, exec: *const Execution) !bool {
+    const op = std.meta.stringToEnum(Operation, operation) orelse return false;
+    const name = canonicalAlgorithm((try algorithmName(alg)) orelse return false) orelse return false;
+    const m = Members{ .params = if (alg.isObject()) alg.toObject() else null, .local = exec.js.local.? };
+    const extra = if (length_or_algorithm) |v| (if (v.isNullOrUndefined()) null else v) else null;
+
+    const aes = &[_][]const u8{ "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW" };
+    const rsa = &[_][]const u8{ "RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP" };
+    const ml_dsa = &[_][]const u8{ "ML-DSA-44", "ML-DSA-65", "ML-DSA-87" };
+    const ml_kem = &[_][]const u8{ "ML-KEM-768", "ML-KEM-1024" };
+
+    return switch (op) {
+        .encrypt, .decrypt => if (std.mem.eql(u8, name, "AES-CTR"))
+            m.bytes("counter") == 16 and if (m.number("length")) |l| l >= 1 and l <= 128 else false
+        else if (std.mem.eql(u8, name, "AES-CBC"))
+            m.bytes("iv") == 16
+        else if (std.mem.eql(u8, name, "AES-GCM"))
+            m.bytes("iv") != null
+        else if (std.mem.eql(u8, name, "ChaCha20-Poly1305"))
+            m.bytes("iv") == 12
+        else
+            std.mem.eql(u8, name, "RSA-OAEP"),
+        .sign, .verify => if (std.mem.eql(u8, name, "RSA-PSS"))
+            m.number("saltLength") != null
+        else if (std.mem.eql(u8, name, "ECDSA"))
+            m.hash()
+        else
+            oneOf(name, &.{ "HMAC", "RSASSA-PKCS1-v1_5", "Ed25519" }) or oneOf(name, ml_dsa),
+        .digest => oneOf(name, &.{ "SHA-1", "SHA-256", "SHA-384", "SHA-512" }),
+        .generateKey => if (oneOf(name, aes))
+            m.aesLength()
+        else if (std.mem.eql(u8, name, "HMAC"))
+            m.hash()
+        else if (oneOf(name, rsa))
+            m.hash() and m.number("modulusLength") != null and m.bytes("publicExponent") != null
+        else if (oneOf(name, &.{ "ECDSA", "ECDH" }))
+            m.curve()
+        else
+            oneOf(name, &.{ "ChaCha20-Poly1305", "Ed25519", "X25519" }) or oneOf(name, ml_kem) or oneOf(name, ml_dsa),
+        .deriveBits, .deriveKey => if (oneOf(name, &.{ "ECDH", "X25519" }))
+            m.publicKey()
+        else if (std.mem.eql(u8, name, "HKDF"))
+            m.hash() and m.bytes("salt") != null and m.bytes("info") != null and
+                if (op == .deriveBits) bitLength(extra) else derivableKey(extra, m.local)
+        else if (std.mem.eql(u8, name, "PBKDF2"))
+            m.hash() and m.bytes("salt") != null and m.number("iterations") != null and
+                if (op == .deriveBits) bitLength(extra) else derivableKey(extra, m.local)
+        else
+            false,
+        .importKey => if (std.mem.eql(u8, name, "HMAC") or oneOf(name, rsa))
+            m.hash()
+        else if (oneOf(name, &.{ "ECDSA", "ECDH" }))
+            m.curve()
+        else
+            oneOf(name, aes) or oneOf(name, ml_kem) or oneOf(name, ml_dsa) or
+                oneOf(name, &.{ "ChaCha20-Poly1305", "Ed25519", "X25519", "HKDF", "PBKDF2" }),
+        .exportKey => false,
+        .wrapKey, .unwrapKey => if (std.mem.eql(u8, name, "AES-CTR"))
+            m.has("counter") and m.has("length")
+        else if (oneOf(name, &.{ "AES-CBC", "AES-GCM", "ChaCha20-Poly1305" }))
+            m.has("iv")
+        else
+            oneOf(name, &.{ "AES-KW", "RSA-OAEP" }),
+        .encapsulateKey, .encapsulateBits, .decapsulateKey, .decapsulateBits => oneOf(name, ml_kem),
+        .getPublicKey => oneOf(name, rsa) or oneOf(name, ml_kem) or oneOf(name, ml_dsa) or
+            oneOf(name, &.{ "ECDSA", "ECDH", "Ed25519", "X25519" }),
+    };
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(SubtleCrypto);
 
@@ -874,16 +1128,22 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const generateKey = bridge.function(SubtleCrypto.generateKey, .{});
-    pub const importKey = bridge.function(SubtleCrypto.importKey, .{});
-    pub const exportKey = bridge.function(SubtleCrypto.exportKey, .{});
-    pub const encrypt = bridge.function(SubtleCrypto.encrypt, .{});
     pub const decrypt = bridge.function(SubtleCrypto.decrypt, .{});
-    pub const wrapKey = bridge.function(SubtleCrypto.wrapKey, .{});
-    pub const unwrapKey = bridge.function(SubtleCrypto.unwrapKey, .{});
-    pub const sign = bridge.function(SubtleCrypto.sign, .{});
-    pub const verify = bridge.function(SubtleCrypto.verify, .{});
     pub const deriveBits = bridge.function(SubtleCrypto.deriveBits, .{});
     pub const deriveKey = bridge.function(SubtleCrypto.deriveKey, .{});
     pub const digest = bridge.function(SubtleCrypto.digest, .{});
+    pub const encrypt = bridge.function(SubtleCrypto.encrypt, .{});
+    pub const exportKey = bridge.function(SubtleCrypto.exportKey, .{});
+    pub const generateKey = bridge.function(SubtleCrypto.generateKey, .{});
+    pub const importKey = bridge.function(SubtleCrypto.importKey, .{});
+    pub const sign = bridge.function(SubtleCrypto.sign, .{});
+    pub const unwrapKey = bridge.function(SubtleCrypto.unwrapKey, .{});
+    pub const verify = bridge.function(SubtleCrypto.verify, .{});
+    pub const wrapKey = bridge.function(SubtleCrypto.wrapKey, .{});
+    pub const decapsulateBits = bridge.function(SubtleCrypto.decapsulateBits, .{});
+    pub const decapsulateKey = bridge.function(SubtleCrypto.decapsulateKey, .{});
+    pub const encapsulateBits = bridge.function(SubtleCrypto.encapsulateBits, .{});
+    pub const encapsulateKey = bridge.function(SubtleCrypto.encapsulateKey, .{});
+    pub const getPublicKey = bridge.function(SubtleCrypto.getPublicKey, .{});
+    pub const supports = bridge.function(SubtleCrypto.supports, .{ .static = true });
 };

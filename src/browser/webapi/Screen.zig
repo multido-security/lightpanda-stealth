@@ -59,21 +59,40 @@ fn getAvailHeight(_: *const Screen, frame: *Frame) u32 {
     return frame.page.getViewport().availHeight();
 }
 
+// The work area starts at the top left corner, see Viewport.availHeight.
+fn getAvailOrigin(_: *const Screen) i32 {
+    return 0;
+}
+
+fn getColorDepth(_: *const Screen) u32 {
+    return 24;
+}
+
+// A single monitor.
+fn getIsExtended(_: *const Screen) bool {
+    return false;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Screen);
 
     pub const Meta = struct {
         pub const name = "Screen";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "orientation";
     };
 
-    pub const width = bridge.accessor(Screen.getWidth, null, .{});
-    pub const height = bridge.accessor(Screen.getHeight, null, .{});
     pub const availWidth = bridge.accessor(Screen.getWidth, null, .{});
     pub const availHeight = bridge.accessor(Screen.getAvailHeight, null, .{});
-    pub const colorDepth = bridge.property(24, .{ .template = false });
-    pub const pixelDepth = bridge.property(24, .{ .template = false });
+    pub const width = bridge.accessor(Screen.getWidth, null, .{});
+    pub const height = bridge.accessor(Screen.getHeight, null, .{});
+    pub const colorDepth = bridge.accessor(Screen.getColorDepth, null, .{});
+    pub const pixelDepth = bridge.accessor(Screen.getColorDepth, null, .{});
+    pub const availLeft = bridge.accessor(Screen.getAvailOrigin, null, .{});
+    pub const availTop = bridge.accessor(Screen.getAvailOrigin, null, .{});
     pub const orientation = bridge.accessor(Screen.getOrientation, null, .{});
+    pub const onchange = EventTarget.handlerAccessor(Screen, "change");
+    pub const isExtended = bridge.accessor(Screen.getIsExtended, null, .{});
 };
 
 pub const Orientation = struct {
@@ -136,8 +155,8 @@ pub const Orientation = struct {
 
         pub const angle = bridge.accessor(Orientation.getAngle, null, .{});
         pub const @"type" = bridge.accessor(Orientation.getType, null, .{});
+        pub const onchange = EventTarget.handlerAccessor(Orientation, "change");
         pub const lock = bridge.function(Orientation.lock, .{});
         pub const unlock = bridge.function(Orientation.unlock, .{});
-        pub const onchange = EventTarget.handlerAccessor(Orientation, "change");
     };
 };

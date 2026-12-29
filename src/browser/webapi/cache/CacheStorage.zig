@@ -83,11 +83,11 @@ pub const JsApi = struct {
         pub const empty_with_no_proto = true;
     };
 
-    pub const open = bridge.function(CacheStorage.open, .{});
-    pub const has = bridge.function(CacheStorage.has, .{});
     pub const delete = bridge.function(CacheStorage.delete, .{});
+    pub const has = bridge.function(CacheStorage.has, .{});
     pub const keys = bridge.function(CacheStorage.keys, .{});
     pub const match = bridge.function(CacheStorage.match, .{});
+    pub const open = bridge.function(CacheStorage.open, .{});
 };
 
 const testing = @import("../../../testing.zig");
@@ -100,6 +100,6 @@ test "WebApi: CacheStorage addAll torn down in flight" {
     try testing.htmlRunner("cache/teardown.html", .{ .experimental_features = .{ .serviceworker = true } });
 }
 
-test "WebApi: CacheStorage disabled" {
+test "WebApi: CacheStorage without the serviceworker flag" {
     try testing.htmlRunner("cache/disabled.html", .{});
 }

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<head><meta charset="UTF-8"></head>
+<body style="margin:0">
+<div style="width:400px">
+  <svg id="ratio_height" viewBox="0 0 73 25" style="height:25px"></svg>
+  <div style="display:inline-flex;flex-direction:column"><svg id="in_flex" viewBox="0 0 73 25" style="height:25px"></svg></div>
+  <svg id="ratio_only" viewBox="0 0 73 25"></svg>
+  <div style="display:inline-block"><svg id="shrunk" viewBox="0 0 73 25"></svg></div>
+  <svg id="attr_width" width="50" viewBox="0 0 73 25"></svg>
+  <svg id="em_width" width="10em" viewBox="0 0 73 25"></svg>
+  <svg id="attr_height" height="30" viewBox="0 0 73 25"></svg>
+  <svg id="no_ratio"></svg>
+  <svg id="bad_ratio" viewBox="0 0 0 25" style="height:25px"></svg>
+  <svg id="both" width="50" height="40" viewBox="0 0 73 25"></svg>
+</div>
+</body>
+<script src="../testing.js"></script>
+<script id="svg_size">
+  // Sizes as Chrome 155 lays them out.
+  function size(id) {
+    const r = document.getElementById(id).getBoundingClientRect();
+    return [r.width, r.height].map(v => Math.round(v * 1000) / 1000).join('x');
+  }
+  testing.expectEqual('73x25', size('ratio_height'));
+  testing.expectEqual('73x25', size('in_flex'));
+  testing.expectEqual('399.984x136.984', size('ratio_only'));
+  testing.expectEqual('0x0', size('shrunk'));
+  testing.expectEqual('50x17.109', size('attr_width'));
+  testing.expectEqual('160x54.781', size('em_width'));
+  testing.expectEqual('87.594x30', size('attr_height'));
+  testing.expectEqual('300x150', size('no_ratio'));
+  testing.expectEqual('300x25', size('bad_ratio'));
+  testing.expectEqual('50x40', size('both'));
+</script>

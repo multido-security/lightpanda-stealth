@@ -39,6 +39,7 @@ pub const Local = @import("Local.zig");
 pub const TaggedOpaque = @import("TaggedOpaque.zig");
 pub const Inspector = @import("Inspector.zig");
 pub const Snapshot = @import("Snapshot.zig");
+pub const codeLikeSupported = Snapshot.codeLikeSupported;
 pub const Platform = @import("Platform.zig");
 pub const Isolate = @import("Isolate.zig");
 pub const HandleScope = @import("HandleScope.zig");

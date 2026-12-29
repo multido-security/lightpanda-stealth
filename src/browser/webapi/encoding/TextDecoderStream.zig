@@ -41,7 +41,7 @@ const InitOpts = struct {
 };
 
 pub fn init(label: ?[]const u8, opts_: ?InitOpts, exec: *const Execution) !TextDecoderStream {
-    const info = try TextDecoder.encodingForLabel(label);
+    const info = try TextDecoder.encodingForLabel(label, exec);
     const opts = opts_ orelse InitOpts{};
 
     const decoder = try Decoder.init(info, opts.fatal, opts.ignoreBOM, exec);
@@ -149,11 +149,12 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(TextDecoderStream.init, .{});
+
     pub const encoding = bridge.accessor(TextDecoderStream.getEncoding, null, .{});
-    pub const readable = bridge.accessor(TextDecoderStream.getReadable, null, .{});
-    pub const writable = bridge.accessor(TextDecoderStream.getWritable, null, .{});
     pub const fatal = bridge.accessor(TextDecoderStream.getFatal, null, .{});
     pub const ignoreBOM = bridge.accessor(TextDecoderStream.getIgnoreBOM, null, .{});
+    pub const readable = bridge.accessor(TextDecoderStream.getReadable, null, .{});
+    pub const writable = bridge.accessor(TextDecoderStream.getWritable, null, .{});
 };
 
 const testing = @import("../../../testing.zig");

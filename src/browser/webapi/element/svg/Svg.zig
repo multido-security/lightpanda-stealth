@@ -134,20 +134,18 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const getElementById = bridge.function(Svg.getElementById, .{});
-
     pub const x = bridge.accessor(Svg.getX, null, .{});
     pub const y = bridge.accessor(Svg.getY, null, .{});
     pub const width = bridge.accessor(Svg.getWidth, null, .{});
     pub const height = bridge.accessor(Svg.getHeight, null, .{});
     pub const preserveAspectRatio = bridge.accessor(Svg.getPreserveAspectRatio, null, .{});
-
-    pub const createSVGPoint = bridge.function(Svg.createSVGPoint, .{});
-    pub const createSVGMatrix = bridge.function(Svg.createSVGMatrix, .{});
-    pub const createSVGRect = bridge.function(Svg.createSVGRect, .{});
-    pub const createSVGNumber = bridge.function(Svg.createSVGNumber, .{});
-    pub const createSVGLength = bridge.function(Svg.createSVGLength, .{});
     pub const createSVGAngle = bridge.function(Svg.createSVGAngle, .{});
+    pub const createSVGLength = bridge.function(Svg.createSVGLength, .{});
+    pub const createSVGMatrix = bridge.function(Svg.createSVGMatrix, .{});
+    pub const createSVGNumber = bridge.function(Svg.createSVGNumber, .{});
+    pub const createSVGPoint = bridge.function(Svg.createSVGPoint, .{});
+    pub const createSVGRect = bridge.function(Svg.createSVGRect, .{});
     pub const createSVGTransform = bridge.function(Svg.createSVGTransform, .{});
-    pub const createSVGTransformFromMatrix = bridge.function(Svg.createSVGTransformFromMatrix, .{});
+    pub const createSVGTransformFromMatrix = bridge.function(Svg.createSVGTransformFromMatrix, .{ .length = 1 });
+    pub const getElementById = bridge.function(Svg.getElementById, .{});
 };

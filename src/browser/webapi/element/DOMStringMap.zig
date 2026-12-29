@@ -38,10 +38,16 @@ fn getProperty(self: *DOMStringMap, name: String, frame: *Frame) !?String {
 }
 
 fn setProperty(self: *DOMStringMap, name: String, value: String, frame: *Frame) !void {
-    if (!isPropertyName(name.str())) return error.SyntaxError;
+    const prefix = "Failed to set a named property '{s}' on 'DOMStringMap': ";
+    if (!isPropertyName(name.str())) {
+        return frame.js.fail(error.SyntaxError, prefix ++ "'{s}' is not a valid property name.", .{ name.str(), name.str() });
+    }
     const attr_name = try camelToKebab(frame.local_arena, name);
     // setAttribute rejects a name that isn't a valid attribute name (dataset["a b"])
-    return self._element.setAttribute(attr_name, value, frame);
+    return self._element.setAttribute(attr_name, value, frame) catch |err| switch (err) {
+        error.InvalidCharacterError => frame.js.fail(err, prefix ++ "'{s}' is not a valid attribute name.", .{ name.str(), attr_name.str() }),
+        else => err,
+    };
 }
 
 fn hasProperty(self: *DOMStringMap, name: String, frame: *Frame) !bool {

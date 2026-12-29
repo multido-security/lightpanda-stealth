@@ -1,0 +1,19 @@
+/*
+ * The exports of the prebuilt libc_v8.so (zig-v8-fork's build-tools/
+ * v8_exports.map: the C binding only, never Chromium's allocator shim), plus
+ * the C++ V8 API the binding doesn't wrap and Lightpanda calls by name.
+ */
+{
+  global:
+    v8__*;
+    v8_inspector__*;
+    std__*;
+    allocString;
+    /* See Snapshot.cppApi. v8::ObjectTemplate::SetCodeLike() */
+    _ZN2v814ObjectTemplate11SetCodeLikeEv;
+    /* v8::Isolate::SetModifyCodeGenerationFromStringsCallback() */
+    _ZN2v87Isolate42SetModifyCodeGenerationFromStringsCallbackEPFNS_37ModifyCodeGenerationFromStringsResultENS_5LocalINS_7ContextEEENS2_INS_5ValueEEEbE;
+    /* v8::FunctionTemplate::HasInstance(), for an operation's receiver */
+    _ZN2v816FunctionTemplate11HasInstanceENS_5LocalINS_5ValueEEE;
+  local: *;
+};

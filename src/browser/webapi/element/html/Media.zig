@@ -25,10 +25,16 @@ const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const DOMTokenList = @import("../../collections.zig").DOMTokenList;
+const EventTarget = @import("../../EventTarget.zig");
 const Event = @import("../../Event.zig");
+const DOMException = @import("../../DOMException.zig");
 
 const HtmlElement = @import("../Html.zig");
 const MediaError = @import("../../media/MediaError.zig");
+const TimeRanges = @import("../../media/TimeRanges.zig");
+const RemotePlayback = @import("../../media/RemotePlayback.zig");
+const MediaStream = @import("../../MediaStream.zig");
 const TextTrack = @import("../../media/TextTrack.zig");
 const TextTrackList = @import("../../media/TextTrackList.zig");
 
@@ -84,6 +90,9 @@ pub fn subtype(self: *const Media, comptime T: type) *T {
 
 _type: Type,
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
+_default_playback_rate: f64 = 1.0,
+_preserves_pitch: bool = true,
+_src_object: ?js.Object.Global = null,
 _paused: bool = true,
 _current_time: f64 = 0,
 _volume: f64 = 1.0,
@@ -92,6 +101,7 @@ _playback_rate: f64 = 1.0,
 _ready_state: ReadyState = .HAVE_NOTHING,
 _network_state: NetworkState = .NETWORK_EMPTY,
 _error: ?*MediaError = null,
+_remote: ?*RemotePlayback = null,
 _text_track_list: ?*TextTrackList = null,
 // added via addTextTrack. <track> children are found by a normal tree walk
 _added_text_tracks: std.ArrayList(*TextTrack) = .empty,
@@ -226,6 +236,25 @@ fn getError(self: *const Media) ?*MediaError {
     return self._error;
 }
 
+// A new, empty TimeRanges on each read, as in Chrome: nothing is ever
+// buffered, played or seekable.
+fn getTimeRanges(_: *const Media, frame: *Frame) !*TimeRanges {
+    return frame._factory.create(TimeRanges{});
+}
+
+// The same object for the element's life.
+fn getRemote(self: *Media, frame: *Frame) !*RemotePlayback {
+    if (self._remote) |remote| return remote;
+    const remote = try frame._factory.eventTarget(RemotePlayback{ ._proto = undefined, ._media = self });
+    self._remote = remote;
+    return remote;
+}
+
+// A new stream on each call; no track can be captured from it.
+fn captureStream(_: *Media, frame: *Frame) !*MediaStream {
+    return MediaStream.create(&frame.js.execution);
+}
+
 fn getVolume(self: *const Media) f64 {
     return self._volume;
 }
@@ -345,54 +374,130 @@ fn setSrc(self: *Media, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("src"), .wrap(value), frame);
 }
 
+pub fn asEventTarget(self: *Media) *EventTarget {
+    return self.asElement().asEventTarget();
+}
+
+fn getDefaultPlaybackRate(self: *const Media) f64 {
+    return self._default_playback_rate;
+}
+
+fn setDefaultPlaybackRate(self: *Media, value: f64) void {
+    self._default_playback_rate = value;
+}
+
+fn getPreservesPitch(self: *const Media) bool {
+    return self._preserves_pitch;
+}
+
+fn setPreservesPitch(self: *Media, value: bool) void {
+    self._preserves_pitch = value;
+}
+
+fn getControlsList(self: *Media, frame: *Frame) !*DOMTokenList {
+    return self.asElement().getTokenList(.controlslist, frame);
+}
+
+fn setControlsList(self: *Media, value: lp.String, frame: *Frame) !void {
+    try (try self.getControlsList(frame)).setValue(value, frame);
+}
+
+// A MediaStream, MediaSource or Blob given to play; nothing plays it here.
+fn getSrcObject(self: *const Media) ?js.Object.Global {
+    return self._src_object;
+}
+
+fn setSrcObject(self: *Media, value: ?js.Object.Global) void {
+    self._src_object = value;
+}
+
+// The default output device.
+fn getSinkId(_: *const Media) []const u8 {
+    return "";
+}
+
+// Only the default device ("") may be chosen without a permission.
+fn setSinkId(_: *Media, sink_id: []const u8, frame: *Frame) !js.Promise {
+    const local = frame.js.local.?;
+    if (sink_id.len == 0) return local.resolvePromise({});
+    const resolver = local.createPromiseResolver();
+    resolver.reject("HTMLMediaElement.setSinkId", DOMException.init("No permission to use requested device", "SecurityError"));
+    return resolver.promise();
+}
+
+// No Encrypted Media Extensions keys are ever attached.
+fn getMediaKeys(_: *const Media) ?*Element {
+    return null;
+}
+
+fn setMediaKeys(_: *Media, _: ?js.Value, frame: *Frame) !js.Promise {
+    return frame.js.local.?.resolvePromise({});
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Media);
 
     pub const Meta = struct {
         pub const name = "HTMLMediaElement";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "setSinkId";
     };
 
     const reflect = Element.Reflect(Media);
-    pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
-    pub const defaultMuted = reflect.boolean("muted");
 
+    pub const @"error" = bridge.accessor(Media.getError, null, .{});
+    pub const src = bridge.accessor(Media.getSrc, Media.setSrc, .{ .ce_reactions = true });
+    pub const currentSrc = bridge.accessor(Media.getSrc, null, .{});
+    pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
+    pub const networkState = bridge.accessor(Media.getNetworkState, null, .{});
+    pub const preload = reflect.enumerated("preload", &.{ "none", "metadata", "auto" }, .{ .missing = "auto" });
+    pub const readyState = bridge.accessor(Media.getReadyState, null, .{});
+    pub const seeking = bridge.accessor(Media.getSeeking, null, .{});
+    pub const currentTime = bridge.accessor(Media.getCurrentTime, Media.setCurrentTime, .{});
+    pub const duration = bridge.accessor(Media.getDuration, null, .{});
+    pub const paused = bridge.accessor(Media.getPaused, null, .{});
+    pub const defaultPlaybackRate = bridge.accessor(Media.getDefaultPlaybackRate, Media.setDefaultPlaybackRate, .{});
+    pub const playbackRate = bridge.accessor(Media.getPlaybackRate, Media.setPlaybackRate, .{});
+    pub const ended = bridge.accessor(Media.getEnded, null, .{});
+    pub const autoplay = reflect.boolean("autoplay");
+    pub const loop = reflect.boolean("loop");
+    pub const preservesPitch = bridge.accessor(Media.getPreservesPitch, Media.setPreservesPitch, .{});
+    pub const controls = reflect.boolean("controls");
+    pub const controlsList = bridge.accessor(Media.getControlsList, Media.setControlsList, .{ .ce_reactions = true });
+    pub const volume = bridge.accessor(Media.getVolume, Media.setVolume, .{});
+    pub const muted = bridge.accessor(Media.getMuted, Media.setMuted, .{});
+    pub const defaultMuted = reflect.boolean("muted");
+    pub const textTracks = bridge.accessor(Media.getTextTracks, null, .{});
+    pub const webkitAudioDecodedByteCount = bridge.fixed(0, .{});
+    pub const webkitVideoDecodedByteCount = bridge.fixed(0, .{});
+    pub const onencrypted = EventTarget.handlerAccessor(Media, "encrypted");
+    pub const onwaitingforkey = EventTarget.handlerAccessor(Media, "waitingforkey");
+    pub const srcObject = bridge.accessor(Media.getSrcObject, Media.setSrcObject, .{});
     pub const NETWORK_EMPTY = bridge.property(@backingInt(NetworkState.NETWORK_EMPTY), .{ .template = true });
     pub const NETWORK_IDLE = bridge.property(@backingInt(NetworkState.NETWORK_IDLE), .{ .template = true });
     pub const NETWORK_LOADING = bridge.property(@backingInt(NetworkState.NETWORK_LOADING), .{ .template = true });
     pub const NETWORK_NO_SOURCE = bridge.property(@backingInt(NetworkState.NETWORK_NO_SOURCE), .{ .template = true });
-
     pub const HAVE_NOTHING = bridge.property(@backingInt(ReadyState.HAVE_NOTHING), .{ .template = true });
     pub const HAVE_METADATA = bridge.property(@backingInt(ReadyState.HAVE_METADATA), .{ .template = true });
     pub const HAVE_CURRENT_DATA = bridge.property(@backingInt(ReadyState.HAVE_CURRENT_DATA), .{ .template = true });
     pub const HAVE_FUTURE_DATA = bridge.property(@backingInt(ReadyState.HAVE_FUTURE_DATA), .{ .template = true });
     pub const HAVE_ENOUGH_DATA = bridge.property(@backingInt(ReadyState.HAVE_ENOUGH_DATA), .{ .template = true });
-
-    pub const src = bridge.accessor(Media.getSrc, Media.setSrc, .{ .ce_reactions = true });
-    pub const currentSrc = bridge.accessor(Media.getSrc, null, .{});
-    pub const autoplay = reflect.boolean("autoplay");
-    pub const controls = reflect.boolean("controls");
-    pub const loop = reflect.boolean("loop");
-    pub const muted = bridge.accessor(Media.getMuted, Media.setMuted, .{});
-    pub const preload = reflect.enumerated("preload", &.{ "none", "metadata", "auto" }, .{ .missing = "auto" });
-    pub const volume = bridge.accessor(Media.getVolume, Media.setVolume, .{});
-    pub const playbackRate = bridge.accessor(Media.getPlaybackRate, Media.setPlaybackRate, .{});
-    pub const currentTime = bridge.accessor(Media.getCurrentTime, Media.setCurrentTime, .{});
-    pub const duration = bridge.accessor(Media.getDuration, null, .{});
-    pub const paused = bridge.accessor(Media.getPaused, null, .{});
-    pub const ended = bridge.accessor(Media.getEnded, null, .{});
-    pub const seeking = bridge.accessor(Media.getSeeking, null, .{});
-    pub const readyState = bridge.accessor(Media.getReadyState, null, .{});
-    pub const networkState = bridge.accessor(Media.getNetworkState, null, .{});
-    pub const @"error" = bridge.accessor(Media.getError, null, .{});
-
-    pub const textTracks = bridge.accessor(Media.getTextTracks, null, .{});
     pub const addTextTrack = bridge.function(Media.addTextTrack, .{});
-
     pub const canPlayType = bridge.function(Media.canPlayType, .{});
-    pub const play = bridge.function(Media.play, .{});
-    pub const pause = bridge.function(Media.pause, .{});
     pub const load = bridge.function(Media.load, .{});
+    pub const pause = bridge.function(Media.pause, .{});
+    pub const play = bridge.function(Media.play, .{});
+    pub const loading = reflect.enumerated("loading", &.{ "lazy", "eager" }, .{ .missing = "eager" });
+    pub const sinkId = bridge.accessor(Media.getSinkId, null, .{});
+    pub const disableRemotePlayback = reflect.boolean("disableremoteplayback");
+    pub const setSinkId = bridge.function(Media.setSinkId, .{});
+    pub const mediaKeys = bridge.accessor(Media.getMediaKeys, null, .{});
+    pub const setMediaKeys = bridge.function(Media.setMediaKeys, .{ .length = 1 });
+    pub const buffered = bridge.accessor(Media.getTimeRanges, null, .{});
+    pub const played = bridge.accessor(Media.getTimeRanges, null, .{});
+    pub const seekable = bridge.accessor(Media.getTimeRanges, null, .{});
+    pub const remote = bridge.accessor(Media.getRemote, null, .{});
+    pub const captureStream = bridge.function(Media.captureStream, .{});
 };
 
 const testing = @import("../../../../testing.zig");

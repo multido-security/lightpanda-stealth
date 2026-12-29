@@ -65,13 +65,13 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Embed);
-    pub const @"align" = reflect.string("align");
-    pub const name = reflect.string("name");
 
-    pub const height = reflect.string("height");
     pub const src = bridge.accessor(Embed.getSrc, Embed.setSrc, .{ .ce_reactions = true });
     pub const @"type" = reflect.string("type");
     pub const width = reflect.string("width");
+    pub const height = reflect.string("height");
+    pub const @"align" = reflect.string("align");
+    pub const name = reflect.string("name");
 };
 
 const testing = @import("../../../../testing.zig");

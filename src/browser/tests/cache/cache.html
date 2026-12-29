@@ -72,6 +72,13 @@
   await cache.put('/a?x=1', new Response('replaced'));
   const replaced = await (await cache.match('/a?x=1')).text();
   const keys = await cache.keys();
+  await cache.put('/a?x=2', new Response('second'));
+  const all = await cache.matchAll();
+  const all_texts = await Promise.all(all.map((r) => r.text()));
+  const all_a = await cache.matchAll('/a', { ignoreSearch: true });
+  const exact = await cache.matchAll('/a?x=2');
+  const none = await cache.matchAll('/nope');
+  await cache.delete('/a?x=2');
 
   hit.headers.set('x-custom', 'nope');
 
@@ -95,6 +102,10 @@
     testing.expectEqual(undefined, post);
 
     testing.expectEqual('replaced', replaced);
+    testing.expectEqual(['replaced', 'second'], all_texts);
+    testing.expectEqual(2, all_a.length);
+    testing.expectEqual(1, exact.length);
+    testing.expectEqual(0, none.length);
     testing.expectEqual(1, keys.length);
     testing.expectTrue(keys[0] instanceof Request);
     testing.expectEqual('GET', keys[0].method);

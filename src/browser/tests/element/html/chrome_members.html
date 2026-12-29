@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../../testing.js"></script>
+<style id=st>p { color: red }</style>
+<div id=host></div>
+<div id=text>hello</div>
+
+<script id=barredControls>
+{
+  for (const tag of ['object', 'fieldset', 'output']) {
+    const el = document.createElement(tag);
+    testing.expectEqual(false, el.willValidate);
+    testing.expectEqual('', el.validationMessage);
+    testing.expectEqual(true, el.checkValidity());
+    testing.expectEqual(true, el.reportValidity());
+    el.setCustomValidity('nope');
+    testing.expectEqual(true, el.validity.customError);
+    testing.expectEqual(null, el.form);
+  }
+  const object = document.createElement('object');
+  testing.expectEqual(null, object.contentDocument);
+  testing.expectEqual(null, object.contentWindow);
+  testing.expectEqual(null, object.getSVGDocument());
+}
+</script>
+
+<script id=fieldsetElements>
+{
+  const fs = document.createElement('fieldset');
+  fs.innerHTML = '<input name=a><div><select></select></div><span></span><output></output><button></button>';
+  testing.expectEqual(4, fs.elements.length);
+  testing.expectEqual('INPUT', fs.elements[0].tagName);
+  testing.expectEqual(fs.elements, fs.elements);
+  fs.appendChild(document.createElement('textarea'));
+  testing.expectEqual(5, fs.elements.length);
+}
+</script>
+
+<script id=sameObjectCollections>
+{
+  const fs = document.createElement('fieldset');
+  testing.expectEqual(fs.elements, fs.elements);
+  testing.expectEqual(document.forms, document.forms);
+  testing.expectEqual(document.embeds, document.plugins);
+  testing.expectEqual(document.body.children, document.body.children);
+  testing.expectEqual(document.getElementsByTagName('div'), document.getElementsByTagName('div'));
+  testing.expectEqual(false, document.getElementsByTagName('div') === document.getElementsByTagName('span'));
+  testing.expectEqual(document.body.getElementsByClassName('a b'), document.body.getElementsByClassName('a b'));
+  testing.expectEqual(document.getElementsByTagNameNS(null, 'x'), document.getElementsByTagNameNS(null, 'x'));
+  testing.expectEqual(false, document.getElementsByTagNameNS(null, 'x') === document.getElementsByTagNameNS('', 'x'));
+  testing.expectEqual(document.getElementsByName('a'), document.getElementsByName('a'));
+}
+</script>
+
+<script id=liveLabels>
+{
+  const input = document.createElement('input');
+  input.id = 'labelled';
+  document.body.appendChild(input);
+  const labels = input.labels;
+  testing.expectEqual(true, labels instanceof NodeList);
+  testing.expectEqual(0, labels.length);
+  const label = document.createElement('label');
+  label.htmlFor = 'labelled';
+  document.body.appendChild(label);
+  testing.expectEqual(1, labels.length);
+  testing.expectEqual(label, labels.item(0));
+  testing.expectEqual(labels, input.labels);
+  input.type = 'hidden';
+  testing.expectEqual(null, input.labels);
+  input.type = 'text';
+  testing.expectEqual(labels, input.labels);
+  input.remove();
+  label.remove();
+}
+</script>
+
+<script id=tokenLists>
+{
+  const link = document.createElement('link');
+  testing.expectEqual(true, link.blocking.supports('render'));
+  testing.expectEqual(false, link.blocking.supports('bogus'));
+  link.blocking.add('render');
+  testing.expectEqual('render', link.getAttribute('blocking'));
+  testing.expectEqual(null, link.sheet);
+  testing.expectEqual('auto', link.fetchPriority);
+  link.fetchPriority = 'HIGH';
+  testing.expectEqual('high', link.fetchPriority);
+  link.fetchPriority = 'bogus';
+  testing.expectEqual('auto', link.fetchPriority);
+
+  const video = document.createElement('video');
+  testing.expectEqual(true, video.controlsList.supports('nodownload'));
+  video.controlsList = 'nofullscreen';
+  testing.expectEqual('nofullscreen', video.getAttribute('controlslist'));
+}
+</script>
+
+<script id=marquee>
+{
+  const m = document.createElement('marquee');
+  testing.expectEqual(-1, m.loop);
+  m.loop = 3;
+  testing.expectEqual(3, m.loop);
+  testing.expectError('IndexSizeError', () => { m.loop = -5; });
+  testing.expectEqual(undefined, m.start());
+  testing.expectEqual(undefined, m.stop());
+}
+</script>
+
+<script id=templateAndButtons>
+{
+  const t = document.createElement('template');
+  testing.expectEqual('named', t.shadowRootSlotAssignment);
+  t.shadowRootSlotAssignment = 'MANUAL';
+  testing.expectEqual('manual', t.shadowRootSlotAssignment);
+  testing.expectEqual(null, t.shadowRootReferenceTarget);
+
+  const b = document.createElement('button');
+  testing.expectEqual('', b.command);
+  b.command = 'show-modal';
+  testing.expectEqual('show-modal', b.command);
+  b.command = '--custom';
+  testing.expectEqual('--custom', b.command);
+  b.command = 'bogus';
+  testing.expectEqual('', b.command);
+  testing.expectEqual(null, b.commandForElement);
+}
+</script>
+
+<script id=scriptText>
+{
+  const s = document.createElement('script');
+  s.type = 'text/plain';
+  s.textContent = 'a<b';
+  testing.expectEqual('a<b', s.textContent);
+  testing.expectEqual('a<b', s.text);
+}
+</script>
+
+<script id=formControls>
+{
+  const sel = document.createElement('select');
+  sel.innerHTML = '<option name=x>a</option><option id=y>b</option>';
+  testing.expectEqual('a', sel.item(0).text);
+  testing.expectEqual(null, sel.item(5));
+  testing.expectEqual('b', sel.namedItem('y').text);
+  testing.expectEqual(null, sel.namedItem('zz'));
+  sel.setAttribute('autocomplete', 'EMAIL');
+  testing.expectEqual('email', sel.autocomplete);
+  sel.setAttribute('autocomplete', 'bogus');
+  testing.expectEqual('', sel.autocomplete);
+  testing.expectError('NotAllowedError', () => sel.showPicker());
+
+  const ta = document.createElement('textarea');
+  ta.autocomplete = 'off';
+  testing.expectEqual('off', ta.autocomplete);
+
+  const input = document.createElement('input');
+  input.setAttribute('height', '20');
+  testing.expectEqual(0, input.height);
+  input.type = 'image';
+  testing.expectEqual(20, input.height);
+  input.width = 7;
+  testing.expectEqual('7', input.getAttribute('width'));
+  testing.expectEqual(false, input.webkitdirectory);
+  testing.expectEqual(0, input.webkitEntries.length);
+  testing.expectError("HTMLInputElement::showPicker() requires a user gesture.", () => input.showPicker());
+}
+</script>
+
+<script id=dialog>
+{
+  const d = document.createElement('dialog');
+  document.body.appendChild(d);
+  testing.expectEqual('none', d.closedBy);
+  d.setAttribute('closedby', 'ANY');
+  testing.expectEqual('any', d.closedBy);
+  testing.expectEqual(undefined, d.requestClose());
+  d.removeAttribute('closedby');
+  d.show();
+  let cancels = 0;
+  d.addEventListener('cancel', () => { cancels++; });
+  d.requestClose('rv');
+  testing.expectEqual(1, cancels);
+  testing.expectEqual(false, d.open);
+  testing.expectEqual('rv', d.returnValue);
+  d.remove();
+}
+</script>
+
+<script id=media>
+{
+  const v = document.createElement('video');
+  testing.expectEqual(1, v.defaultPlaybackRate);
+  testing.expectEqual(true, v.preservesPitch);
+  testing.expectEqual(null, v.srcObject);
+  testing.expectEqual('', v.sinkId);
+  testing.expectEqual('eager', v.loading);
+  testing.expectEqual(0, v.webkitDecodedFrameCount);
+  testing.expectEqual(null, v.mediaKeys);
+  testing.expectEqual(false, v.disableRemotePlayback);
+  const id1 = v.requestVideoFrameCallback(() => {});
+  testing.expectEqual(id1 + 1, v.requestVideoFrameCallback(() => {}));
+  testing.expectEqual(undefined, v.cancelVideoFrameCallback(id1));
+}
+</script>
+
+<script id=mediaHelpers>
+{
+  const v = document.createElement('video');
+  testing.expectEqual(0, v.buffered.length);
+  testing.expectEqual(false, v.buffered === v.buffered);
+  testing.expectError('The index provided (0) is greater than or equal to the maximum bound (0).', () => v.played.start(0));
+  testing.expectError('The index provided (1) is greater than the maximum bound (0).', () => v.seekable.end(1));
+  const q = v.getVideoPlaybackQuality();
+  testing.expectEqual(true, q instanceof VideoPlaybackQuality);
+  testing.expectEqual(0, q.droppedVideoFrames);
+  testing.expectEqual(false, q === v.getVideoPlaybackQuality());
+  const stream = v.captureStream();
+  testing.expectEqual(true, stream instanceof MediaStream);
+  testing.expectEqual(0, stream.getTracks().length);
+  testing.expectEqual(v.remote, v.remote);
+  testing.expectEqual('disconnected', v.remote.state);
+  testing.expectEqual(true, v.remote instanceof EventTarget);
+}
+</script>
+
+<script id=remotePlayback>
+{
+  (async () => {
+    const state = await testing.async();
+    const v = document.createElement('video');
+    const outcome = (p) => p.then((x) => 'ok:' + String(x), (e) => e.name);
+    const r = [await outcome(v.remote.watchAvailability(() => {})), await outcome(v.remote.watchAvailability(() => {})), await outcome(v.remote.cancelWatchAvailability(1)), await outcome(v.remote.cancelWatchAvailability(1)), await outcome(v.remote.cancelWatchAvailability()), await outcome(v.remote.prompt())];
+    v.disableRemotePlayback = true;
+    r.push(await outcome(v.remote.watchAvailability(() => {})));
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('ok:1,ok:2,ok:undefined,NotFoundError,ok:undefined,InvalidAccessError,InvalidStateError', r.join(','));
+    });
+  })();
+}
+</script>
+
+<script id=valueRange>
+{
+  const input = document.createElement('input');
+  input.value = 'hello world';
+  const r = input.createValueRange(1, 4);
+  testing.expectEqual(true, r instanceof OpaqueRange);
+  testing.expectEqual(true, r instanceof AbstractRange);
+  testing.expectEqual(undefined, r.startContainer);
+  testing.expectEqual(1, r.startOffset);
+  testing.expectEqual(4, r.endOffset);
+  testing.expectEqual(false, r.collapsed);
+  testing.expectEqual(1, r.getClientRects().length);
+  input.value = 'xy';
+  testing.expectEqual(0, r.endOffset);
+  testing.expectError('Start or end offset exceeds value length.', () => input.createValueRange(0, 9));
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  testing.expectError('NotSupportedError', () => checkbox.createValueRange(0, 0));
+  const ta = document.createElement('textarea');
+  ta.value = 'abc';
+  testing.expectEqual(3, ta.createValueRange(0, 3).endOffset);
+}
+</script>
+
+<script id=mediaPromises>
+{
+  (async () => {
+    const state = await testing.async();
+    const v = document.createElement('video');
+    const outcome = (p) => p.then((x) => 'ok:' + String(x), (e) => e.name);
+    const r = [await outcome(v.setSinkId('')), await outcome(v.setSinkId('x')), await outcome(v.setMediaKeys(null)), await outcome(v.requestPictureInPicture())];
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('ok:undefined,SecurityError,ok:undefined,InvalidStateError', r.join(','));
+    });
+  })();
+}
+</script>
+
+<script id=request>
+{
+  const r = new Request('/x', { integrity: 'sha256-abc', keepalive: true });
+  testing.expectEqual('sha256-abc', r.integrity);
+  testing.expectEqual(true, r.keepalive);
+  testing.expectEqual('sha256-abc', r.clone().integrity);
+  testing.expectEqual(true, new Request(r).keepalive);
+  const plain = new Request('/x');
+  testing.expectEqual('', plain.integrity);
+  testing.expectEqual(false, plain.keepalive);
+  testing.expectEqual('', plain.destination);
+  testing.expectEqual('half', plain.duplex);
+  testing.expectEqual('unknown', plain.targetAddressSpace);
+  testing.expectEqual(false, plain.isHistoryNavigation);
+}
+</script>
+
+<script id=selection>
+{
+  const sel = getSelection();
+  sel.removeAllRanges();
+  testing.expectEqual(null, sel.baseNode);
+  testing.expectEqual(0, sel.getComposedRanges().length);
+  const text = document.getElementById('text').firstChild;
+  sel.setBaseAndExtent(text, 1, text, 3);
+  testing.expectEqual(text, sel.baseNode);
+  testing.expectEqual(1, sel.baseOffset);
+  testing.expectEqual(3, sel.extentOffset);
+  const ranges = sel.getComposedRanges();
+  testing.expectEqual(1, ranges.length);
+  testing.expectEqual(true, ranges[0] instanceof StaticRange);
+  testing.expectEqual(3, ranges[0].endOffset);
+  sel.removeAllRanges();
+}
+</script>
+
+<script id=styleSheetLegacy>
+{
+  const ss = document.getElementById('st').sheet;
+  testing.expectEqual(ss.cssRules, ss.rules);
+  testing.expectEqual(-1, ss.addRule('div', 'color: blue'));
+  testing.expectEqual(2, ss.cssRules.length);
+  testing.expectEqual('div { color: blue; }', ss.cssRules[1].cssText);
+  ss.addRule('a');
+  testing.expectEqual('a { }', ss.cssRules[2].cssText);
+  ss.removeRule();
+  testing.expectEqual('div { color: blue; }', ss.cssRules[0].cssText);
+  testing.expectError('The index provided (9) is larger than the maximum index (1).', () => ss.removeRule(9));
+}
+</script>
+
+<script id=doctypeChildNode>
+{
+  const dt = document.doctype;
+  const c = document.createComment('after');
+  dt.after(c);
+  testing.expectEqual(c, dt.nextSibling);
+  c.remove();
+}
+</script>
+
+<script id=shadowRootMembers>
+{
+  const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+  sr.innerHTML = '<b>x</b><style>b {}</style>';
+  testing.expectEqual('<b>x</b><style>b {}</style>', sr.innerHTML);
+  testing.expectEqual(1, sr.styleSheets.length);
+  testing.expectEqual(null, sr.fullscreenElement);
+  testing.expectEqual(customElements, sr.customElementRegistry);
+  testing.expectEqual(0, sr.getAnimations().length);
+  testing.expectEqual(null, sr.referenceTarget);
+  sr.referenceTarget = 'q';
+  testing.expectEqual('q', sr.referenceTarget);
+}
+</script>
+
+<script id=internalsElementReferences>
+{
+  class XInternals extends HTMLElement {
+    constructor() { super(); this.i = this.attachInternals(); }
+  }
+  customElements.define('x-internals', XInternals);
+  const x = new XInternals();
+  const d = document.createElement('div');
+  testing.expectEqual(null, x.i.ariaActiveDescendantElement);
+  testing.expectEqual(null, x.i.ariaLabelledByElements);
+  x.i.ariaActiveDescendantElement = d;
+  testing.expectEqual(d, x.i.ariaActiveDescendantElement);
+  x.i.ariaLabelledByElements = [d];
+  const list = x.i.ariaLabelledByElements;
+  testing.expectEqual(1, list.length);
+  testing.expectEqual(true, Object.isFrozen(list));
+  testing.expectEqual(list, x.i.ariaLabelledByElements);
+  testing.expectEqual(null, x.getAttribute('aria-labelledby'));
+  x.i.ariaLabelledByElements = null;
+  testing.expectEqual(null, x.i.ariaLabelledByElements);
+}
+</script>
+
+<script id=handlers>
+{
+  testing.expectEqual(null, visualViewport.onresize);
+  testing.expectEqual(null, visualViewport.onscrollend);
+}
+</script>
+
+<script id=parseSeenBefore>
+  window.parsedParagraphs = document.getElementsByTagName('p');
+  window.parsedBodyNodes = document.body.childNodes;
+  window.parsedBefore = [parsedParagraphs.length, parsedBodyNodes.length];
+  testing.expectEqual(0, parsedParagraphs.length);
+</script>
+<p>parsed after the collections were read</p>
+<p>and another</p>
+<script id=parseSeenAfter>
+{
+  testing.expectEqual(parsedBefore[0] + 2, parsedParagraphs.length);
+  testing.expectEqual(true, parsedBodyNodes.length > parsedBefore[1]);
+  testing.expectEqual(parsedParagraphs, document.getElementsByTagName('p'));
+}
+</script>

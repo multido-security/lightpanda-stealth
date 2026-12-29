@@ -226,6 +226,7 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(NavigateEvent.init, .{});
+
     pub const navigationType = bridge.accessor(NavigateEvent.getNavigationType, null, .{});
     pub const destination = bridge.accessor(NavigateEvent.getDestination, null, .{});
     pub const canIntercept = bridge.accessor(NavigateEvent.getCanIntercept, null, .{});
@@ -235,8 +236,8 @@ pub const JsApi = struct {
     pub const formData = bridge.accessor(NavigateEvent.getFormData, null, .{});
     pub const downloadRequest = bridge.accessor(NavigateEvent.getDownloadRequest, null, .{});
     pub const info = bridge.accessor(NavigateEvent.getInfo, null, .{});
-    pub const hasUAVisualTransition = bridge.accessor(NavigateEvent.getHasUAVisualTransition, null, .{});
     pub const sourceElement = bridge.accessor(NavigateEvent.getSourceElement, null, .{});
     pub const intercept = bridge.function(NavigateEvent.intercept, .{});
     pub const scroll = bridge.function(NavigateEvent.scroll, .{});
+    pub const hasUAVisualTransition = bridge.accessor(NavigateEvent.getHasUAVisualTransition, null, .{});
 };

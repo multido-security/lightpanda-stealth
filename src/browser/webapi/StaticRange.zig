@@ -21,15 +21,16 @@ const Frame = @import("../Frame.zig");
 
 const Node = @import("Node.zig");
 const AbstractRange = @import("AbstractRange.zig");
+const NodeRange = @import("NodeRange.zig");
 
 const StaticRange = @This();
 
-pub const Proto = AbstractRange;
+pub const Proto = NodeRange;
 
 // The boundary points and `collapsed` accessor live on the shared AbstractRange
 // prototype. Unlike Range, a StaticRange is *static*: the factory keeps it out
 // of the frame's live-range list, so DOM mutations never move its boundaries.
-_proto: *AbstractRange,
+_proto: *NodeRange,
 
 // https://dom.spec.whatwg.org/#dictdef-staticrangeinit
 // All members are required. The fields are non-optional with no default, so the
@@ -53,7 +54,7 @@ pub fn init(opts: StaticRangeInit, frame: *Frame) !*StaticRange {
     errdefer arena.release();
 
     const static_range = try frame._factory.abstractRange(arena, StaticRange{ ._proto = undefined }, frame);
-    const proto = static_range._proto;
+    const proto = static_range._proto._proto;
     proto._start_container = opts.startContainer;
     proto._start_offset = opts.startOffset;
     proto._end_container = opts.endContainer;
@@ -66,7 +67,7 @@ fn isInvalidContainer(node: *Node) bool {
 }
 
 pub fn asAbstractRange(self: *StaticRange) *AbstractRange {
-    return self._proto;
+    return self._proto._proto;
 }
 
 pub const JsApi = struct {

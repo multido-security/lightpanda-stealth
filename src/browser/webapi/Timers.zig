@@ -25,6 +25,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
+const Performance = @import("Performance.zig");
 
 const log = lp.log;
 
@@ -57,6 +58,12 @@ _callbacks: CallbackHashMap = .{},
 // because they repeatedly do heavy work in endlessly looping setTimeout with
 // a short timeout (often of 0ms).
 _nesting_level: u8 = 0,
+
+// The animation frame whose callbacks run: the vsync tick they were queued
+// for and the one they report, later when the frame came late.
+_frame_queued: u64 = 0,
+_frame_time: u64 = 0,
+_in_frame: bool = false,
 
 const Key = u32;
 const CallbackHashMap = std.HashMapUnmanaged(
@@ -155,6 +162,55 @@ pub fn schedule(
     return timer_id;
 }
 
+/// Chrome runs animation frame callbacks once a vsync of the display, a
+/// 60 Hz one here: each gets the time the frame began, the same for all of
+/// a frame's callbacks, and one queued by a callback runs in the next frame.
+pub fn scheduleAnimationFrame(self: *Timers, exec: *js.Execution, cb: js.Function.Global, name: []const u8) !u32 {
+    const now = Performance.highResTimestamp();
+    const after = if (self._in_frame) @max(now, self._frame_time) else now;
+    const tick = nextVsyncAfter(after);
+    // The scheduler counts whole ms: a ms more keeps it from running early.
+    const delay: u32 = @intCast(@min((tick - now + 999) / 1000 + 1, std.math.maxInt(u32)));
+    const id = try self.schedule(exec, cb, delay, .{
+        .repeat = false,
+        .params = &.{},
+        .mode = .animation_frame,
+        .name = name,
+    });
+    if (self._callbacks.get(id)) |callback| {
+        callback.frame_tick = tick;
+    }
+    return id;
+}
+
+fn frameTime(self: *Timers, queued: u64) u64 {
+    if (queued != 0 and self._frame_queued == queued) {
+        return self._frame_time;
+    }
+    self._frame_queued = queued;
+    self._frame_time = @max(queued, lastVsyncAtOrBefore(Performance.highResTimestamp()));
+    return self._frame_time;
+}
+
+const refresh_rate = 60;
+
+fn vsync(k: u64) u64 {
+    return k * std.time.us_per_s / refresh_rate;
+}
+
+fn nextVsyncAfter(t: u64) u64 {
+    var k = t * refresh_rate / std.time.us_per_s;
+    while (vsync(k) <= t) k += 1;
+    return vsync(k);
+}
+
+fn lastVsyncAtOrBefore(t: u64) u64 {
+    var k = t * refresh_rate / std.time.us_per_s;
+    while (vsync(k + 1) <= t) k += 1;
+    while (k > 0 and vsync(k) > t) k -= 1;
+    return vsync(k);
+}
+
 // The scheduler was reset, which finalized every pending callback.
 pub fn reset(self: *Timers) void {
     self._callbacks.clearRetainingCapacity();
@@ -216,6 +272,8 @@ const ScheduleCallback = struct {
     arena: *lp.Arena,
     removed: bool = false,
     params: []const js.Value.Global,
+    /// An animation frame callback's vsync tick.
+    frame_tick: u64 = 0,
 
     fn cancelled(ptr: *anyopaque) void {
         var self: *ScheduleCallback = @ptrCast(@alignCast(ptr));
@@ -276,11 +334,15 @@ const ScheduleCallback = struct {
                 self.invoke(&ls.local, .{IdleDeadline{}}, "idleCallback");
             },
             .animation_frame => {
-                const now = switch (self.exec.js.global) {
-                    .frame => |frame| frame.window._performance.now(),
-                    .worker => |worker| worker._performance.now(),
+                const begun = timers.frameTime(self.frame_tick);
+                const time = switch (self.exec.js.global) {
+                    .frame => |frame| frame.window._performance.fromMonotonic(begun),
+                    .worker => |worker| worker._performance.fromMonotonic(begun),
                 };
-                self.invoke(&ls.local, .{now}, "RAF");
+                const was_in_frame = timers._in_frame;
+                timers._in_frame = true;
+                defer timers._in_frame = was_in_frame;
+                self.invoke(&ls.local, .{time}, "RAF");
             },
             .normal => self.invoke(&ls.local, self.params, "timer"),
         }

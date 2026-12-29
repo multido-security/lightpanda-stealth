@@ -2,6 +2,8 @@
 
 const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
+const objects = @import("webgl/objects.zig");
+const extensions = @import("webgl/extensions.zig");
 
 pub fn registerTypes() []const type {
     return &.{
@@ -58,6 +60,7 @@ pub fn registerTypes() []const type {
         WEBGL_blend_func_extended,
         WEBGL_clip_cull_distance,
         WEBGL_color_buffer_float,
+        WEBGL_compressed_texture_astc,
         WEBGL_compressed_texture_etc,
         WEBGL_compressed_texture_etc1,
         WEBGL_compressed_texture_s3tc,
@@ -101,6 +104,7 @@ pub const webgl1_extensions = [_][]const u8{
     "OES_vertex_array_object",
     "WEBGL_blend_func_extended",
     "WEBGL_color_buffer_float",
+    "WEBGL_compressed_texture_astc",
     "WEBGL_compressed_texture_etc",
     "WEBGL_compressed_texture_etc1",
     "WEBGL_compressed_texture_s3tc",
@@ -138,6 +142,7 @@ pub const webgl2_extensions = [_][]const u8{
     "OVR_multiview2",
     "WEBGL_blend_func_extended",
     "WEBGL_clip_cull_distance",
+    "WEBGL_compressed_texture_astc",
     "WEBGL_compressed_texture_etc",
     "WEBGL_compressed_texture_etc1",
     "WEBGL_compressed_texture_s3tc",
@@ -178,6 +183,7 @@ pub const Extension1 = union(enum) {
     OES_vertex_array_object: *OES_vertex_array_object,
     WEBGL_blend_func_extended: *WEBGL_blend_func_extended,
     WEBGL_color_buffer_float: *WEBGL_color_buffer_float,
+    WEBGL_compressed_texture_astc: *WEBGL_compressed_texture_astc,
     WEBGL_compressed_texture_etc: *WEBGL_compressed_texture_etc,
     WEBGL_compressed_texture_etc1: *WEBGL_compressed_texture_etc1,
     WEBGL_compressed_texture_s3tc: *WEBGL_compressed_texture_s3tc,
@@ -215,6 +221,7 @@ pub const Extension2 = union(enum) {
     OVR_multiview2: *OVR_multiview2,
     WEBGL_blend_func_extended: *WEBGL_blend_func_extended,
     WEBGL_clip_cull_distance: *WEBGL_clip_cull_distance,
+    WEBGL_compressed_texture_astc: *WEBGL_compressed_texture_astc,
     WEBGL_compressed_texture_etc: *WEBGL_compressed_texture_etc,
     WEBGL_compressed_texture_etc1: *WEBGL_compressed_texture_etc1,
     WEBGL_compressed_texture_s3tc: *WEBGL_compressed_texture_s3tc,
@@ -228,71 +235,19 @@ pub const Extension2 = union(enum) {
     WEBGL_stencil_texturing: *WEBGL_stencil_texturing,
 };
 
-pub const WebGLBuffer = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLBuffer);
-        pub const Meta = struct {
-            pub const name = "WebGLBuffer";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLBuffer = objects.WebGLBuffer;
 
-pub const WebGLFramebuffer = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLFramebuffer);
-        pub const Meta = struct {
-            pub const name = "WebGLFramebuffer";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLFramebuffer = objects.WebGLFramebuffer;
 
-pub const WebGLProgram = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLProgram);
-        pub const Meta = struct {
-            pub const name = "WebGLProgram";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLProgram = objects.WebGLProgram;
 
-pub const WebGLRenderbuffer = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLRenderbuffer);
-        pub const Meta = struct {
-            pub const name = "WebGLRenderbuffer";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLRenderbuffer = objects.WebGLRenderbuffer;
 
-pub const WebGLTexture = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLTexture);
-        pub const Meta = struct {
-            pub const name = "WebGLTexture";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLShader = objects.WebGLShader;
 
-pub const WebGLUniformLocation = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLUniformLocation);
-        pub const Meta = struct {
-            pub const name = "WebGLUniformLocation";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLTexture = objects.WebGLTexture;
+
+pub const WebGLUniformLocation = objects.WebGLUniformLocation;
 
 pub const WebGLQuery = struct {
     _: u8 = 0,
@@ -300,6 +255,7 @@ pub const WebGLQuery = struct {
         pub const bridge = js.Bridge(WebGLQuery);
         pub const Meta = struct {
             pub const name = "WebGLQuery";
+            pub const js_proto = WebGLObject.JsApi;
             pub var class_id: bridge.ClassId = undefined;
         };
     };
@@ -311,6 +267,7 @@ pub const WebGLSampler = struct {
         pub const bridge = js.Bridge(WebGLSampler);
         pub const Meta = struct {
             pub const name = "WebGLSampler";
+            pub const js_proto = WebGLObject.JsApi;
             pub var class_id: bridge.ClassId = undefined;
         };
     };
@@ -322,6 +279,7 @@ pub const WebGLSync = struct {
         pub const bridge = js.Bridge(WebGLSync);
         pub const Meta = struct {
             pub const name = "WebGLSync";
+            pub const js_proto = WebGLObject.JsApi;
             pub var class_id: bridge.ClassId = undefined;
         };
     };
@@ -333,32 +291,15 @@ pub const WebGLTransformFeedback = struct {
         pub const bridge = js.Bridge(WebGLTransformFeedback);
         pub const Meta = struct {
             pub const name = "WebGLTransformFeedback";
+            pub const js_proto = WebGLObject.JsApi;
             pub var class_id: bridge.ClassId = undefined;
         };
     };
 };
 
-pub const WebGLVertexArrayObject = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLVertexArrayObject);
-        pub const Meta = struct {
-            pub const name = "WebGLVertexArrayObject";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLVertexArrayObject = objects.WebGLVertexArrayObject;
 
-pub const WebGLActiveInfo = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLActiveInfo);
-        pub const Meta = struct {
-            pub const name = "WebGLActiveInfo";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLActiveInfo = objects.WebGLActiveInfo;
 
 pub const WebGLObject = struct {
     _: u8 = 0,
@@ -378,62 +319,48 @@ pub const WebGLTimerQueryEXT = struct {
         pub const Meta = struct {
             pub const name = "WebGLTimerQueryEXT";
             pub const no_interface_object = true;
+            pub const js_proto = WebGLObject.JsApi;
             pub var class_id: bridge.ClassId = undefined;
         };
     };
 };
 
-pub const WebGLVertexArrayObjectOES = struct {
-    _: u8 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLVertexArrayObjectOES);
-        pub const Meta = struct {
-            pub const name = "WebGLVertexArrayObjectOES";
-            pub const no_interface_object = true;
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
-
-pub const WebGLShader = struct {
-    _type: u32 = 0,
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(WebGLShader);
-        pub const Meta = struct {
-            pub const name = "WebGLShader";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-    };
-};
+pub const WebGLVertexArrayObjectOES = objects.WebGLVertexArrayObjectOES;
 
 pub const ANGLE_instanced_arrays = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "ANGLE_instanced_arrays")) extensions.ANGLE_instanced_arrays else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(ANGLE_instanced_arrays);
         pub const Meta = struct {
             pub const name = "ANGLE_instanced_arrays";
+            pub const class_string = "ANGLEInstancedArrays";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
         pub const VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE = bridge.property(0x88FE, .{ .template = false });
-        pub const drawArraysInstancedANGLE = bridge.function(struct {
+        pub const drawArraysInstancedANGLE = bridge.function(if (@hasDecl(Impl, "drawArraysInstancedANGLE")) Impl.drawArraysInstancedANGLE else struct {
             fn f(_: *ANGLE_instanced_arrays, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawElementsInstancedANGLE = bridge.function(struct {
+        }.f, .{ .length = 4 });
+        pub const drawElementsInstancedANGLE = bridge.function(if (@hasDecl(Impl, "drawElementsInstancedANGLE")) Impl.drawElementsInstancedANGLE else struct {
             fn f(_: *ANGLE_instanced_arrays, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribDivisorANGLE = bridge.function(struct {
+        }.f, .{ .length = 5 });
+        pub const vertexAttribDivisorANGLE = bridge.function(if (@hasDecl(Impl, "vertexAttribDivisorANGLE")) Impl.vertexAttribDivisorANGLE else struct {
             fn f(_: *ANGLE_instanced_arrays, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 2 });
     };
 };
 
 pub const EXT_blend_minmax = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_blend_minmax")) extensions.EXT_blend_minmax else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_blend_minmax);
         pub const Meta = struct {
             pub const name = "EXT_blend_minmax";
+            pub const class_string = "EXTBlendMinMax";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -443,11 +370,14 @@ pub const EXT_blend_minmax = struct {
 };
 
 pub const EXT_clip_control = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_clip_control")) extensions.EXT_clip_control else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_clip_control);
         pub const Meta = struct {
             pub const name = "EXT_clip_control";
+            pub const class_string = "EXTClipControl";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -457,18 +387,21 @@ pub const EXT_clip_control = struct {
         pub const ZERO_TO_ONE_EXT = bridge.property(0x935F, .{ .template = false });
         pub const CLIP_ORIGIN_EXT = bridge.property(0x935C, .{ .template = false });
         pub const CLIP_DEPTH_MODE_EXT = bridge.property(0x935D, .{ .template = false });
-        pub const clipControlEXT = bridge.function(struct {
+        pub const clipControlEXT = bridge.function(if (@hasDecl(Impl, "clipControlEXT")) Impl.clipControlEXT else struct {
             fn f(_: *EXT_clip_control, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 2 });
     };
 };
 
 pub const EXT_color_buffer_float = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_color_buffer_float")) extensions.EXT_color_buffer_float else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_color_buffer_float);
         pub const Meta = struct {
             pub const name = "EXT_color_buffer_float";
+            pub const class_string = "EXTColorBufferFloat";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -476,11 +409,14 @@ pub const EXT_color_buffer_float = struct {
 };
 
 pub const EXT_color_buffer_half_float = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_color_buffer_half_float")) extensions.EXT_color_buffer_half_float else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_color_buffer_half_float);
         pub const Meta = struct {
             pub const name = "EXT_color_buffer_half_float";
+            pub const class_string = "EXTColorBufferHalfFloat";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -492,11 +428,14 @@ pub const EXT_color_buffer_half_float = struct {
 };
 
 pub const EXT_conservative_depth = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_conservative_depth")) extensions.EXT_conservative_depth else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_conservative_depth);
         pub const Meta = struct {
             pub const name = "EXT_conservative_depth";
+            pub const class_string = "EXTConservativeDepth";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -504,11 +443,14 @@ pub const EXT_conservative_depth = struct {
 };
 
 pub const EXT_depth_clamp = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_depth_clamp")) extensions.EXT_depth_clamp else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_depth_clamp);
         pub const Meta = struct {
             pub const name = "EXT_depth_clamp";
+            pub const class_string = "EXTDepthClamp";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -517,11 +459,14 @@ pub const EXT_depth_clamp = struct {
 };
 
 pub const EXT_disjoint_timer_query = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_disjoint_timer_query")) extensions.EXT_disjoint_timer_query else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_disjoint_timer_query);
         pub const Meta = struct {
             pub const name = "EXT_disjoint_timer_query";
+            pub const class_string = "EXTDisjointTimerQuery";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -532,47 +477,50 @@ pub const EXT_disjoint_timer_query = struct {
         pub const TIME_ELAPSED_EXT = bridge.property(0x88BF, .{ .template = false });
         pub const TIMESTAMP_EXT = bridge.property(0x8E28, .{ .template = false });
         pub const GPU_DISJOINT_EXT = bridge.property(0x8FBB, .{ .template = false });
-        pub const beginQueryEXT = bridge.function(struct {
+        pub const beginQueryEXT = bridge.function(if (@hasDecl(Impl, "beginQueryEXT")) Impl.beginQueryEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const createQueryEXT = bridge.function(struct {
+        }.f, .{ .length = 2 });
+        pub const createQueryEXT = bridge.function(if (@hasDecl(Impl, "createQueryEXT")) Impl.createQueryEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, frame: *Frame) !*WebGLTimerQueryEXT {
                 return frame._factory.create(WebGLTimerQueryEXT{});
             }
-        }.f, .{});
-        pub const deleteQueryEXT = bridge.function(struct {
+        }.f, .{ .length = 0 });
+        pub const deleteQueryEXT = bridge.function(if (@hasDecl(Impl, "deleteQueryEXT")) Impl.deleteQueryEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, _: js.Value) void {}
-        }.f, .{});
-        pub const endQueryEXT = bridge.function(struct {
+        }.f, .{ .length = 1 });
+        pub const endQueryEXT = bridge.function(if (@hasDecl(Impl, "endQueryEXT")) Impl.endQueryEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, _: js.Value) void {}
-        }.f, .{});
-        pub const getQueryEXT = bridge.function(struct {
+        }.f, .{ .length = 1 });
+        pub const getQueryEXT = bridge.function(if (@hasDecl(Impl, "getQueryEXT")) Impl.getQueryEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getQueryObjectEXT = bridge.function(struct {
+        }.f, .{ .length = 2 });
+        pub const getQueryObjectEXT = bridge.function(if (@hasDecl(Impl, "getQueryObjectEXT")) Impl.getQueryObjectEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const isQueryEXT = bridge.function(struct {
+        }.f, .{ .length = 2 });
+        pub const isQueryEXT = bridge.function(if (@hasDecl(Impl, "isQueryEXT")) Impl.isQueryEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const queryCounterEXT = bridge.function(struct {
+        }.f, .{ .length = 1 });
+        pub const queryCounterEXT = bridge.function(if (@hasDecl(Impl, "queryCounterEXT")) Impl.queryCounterEXT else struct {
             fn f(_: *EXT_disjoint_timer_query, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 2 });
     };
 };
 
 pub const EXT_disjoint_timer_query_webgl2 = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_disjoint_timer_query_webgl2")) extensions.EXT_disjoint_timer_query_webgl2 else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_disjoint_timer_query_webgl2);
         pub const Meta = struct {
             pub const name = "EXT_disjoint_timer_query_webgl2";
+            pub const class_string = "EXTDisjointTimerQueryWebGL2";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -580,18 +528,21 @@ pub const EXT_disjoint_timer_query_webgl2 = struct {
         pub const TIME_ELAPSED_EXT = bridge.property(0x88BF, .{ .template = false });
         pub const TIMESTAMP_EXT = bridge.property(0x8E28, .{ .template = false });
         pub const GPU_DISJOINT_EXT = bridge.property(0x8FBB, .{ .template = false });
-        pub const queryCounterEXT = bridge.function(struct {
+        pub const queryCounterEXT = bridge.function(if (@hasDecl(Impl, "queryCounterEXT")) Impl.queryCounterEXT else struct {
             fn f(_: *EXT_disjoint_timer_query_webgl2, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 2 });
     };
 };
 
 pub const EXT_float_blend = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_float_blend")) extensions.EXT_float_blend else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_float_blend);
         pub const Meta = struct {
             pub const name = "EXT_float_blend";
+            pub const class_string = "EXTFloatBlend";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -599,11 +550,14 @@ pub const EXT_float_blend = struct {
 };
 
 pub const EXT_frag_depth = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_frag_depth")) extensions.EXT_frag_depth else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_frag_depth);
         pub const Meta = struct {
             pub const name = "EXT_frag_depth";
+            pub const class_string = "EXTFragDepth";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -611,27 +565,33 @@ pub const EXT_frag_depth = struct {
 };
 
 pub const EXT_polygon_offset_clamp = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_polygon_offset_clamp")) extensions.EXT_polygon_offset_clamp else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_polygon_offset_clamp);
         pub const Meta = struct {
             pub const name = "EXT_polygon_offset_clamp";
+            pub const class_string = "EXTPolygonOffsetClamp";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
         pub const POLYGON_OFFSET_CLAMP_EXT = bridge.property(0x8E1B, .{ .template = false });
-        pub const polygonOffsetClampEXT = bridge.function(struct {
+        pub const polygonOffsetClampEXT = bridge.function(if (@hasDecl(Impl, "polygonOffsetClampEXT")) Impl.polygonOffsetClampEXT else struct {
             fn f(_: *EXT_polygon_offset_clamp, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 3 });
     };
 };
 
 pub const EXT_render_snorm = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_render_snorm")) extensions.EXT_render_snorm else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_render_snorm);
         pub const Meta = struct {
             pub const name = "EXT_render_snorm";
+            pub const class_string = "EXTRenderSnorm";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -639,11 +599,14 @@ pub const EXT_render_snorm = struct {
 };
 
 pub const EXT_sRGB = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_sRGB")) extensions.EXT_sRGB else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_sRGB);
         pub const Meta = struct {
             pub const name = "EXT_sRGB";
+            pub const class_string = "EXTsRGB";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -655,11 +618,14 @@ pub const EXT_sRGB = struct {
 };
 
 pub const EXT_shader_texture_lod = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_shader_texture_lod")) extensions.EXT_shader_texture_lod else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_shader_texture_lod);
         pub const Meta = struct {
             pub const name = "EXT_shader_texture_lod";
+            pub const class_string = "EXTShaderTextureLOD";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -667,11 +633,14 @@ pub const EXT_shader_texture_lod = struct {
 };
 
 pub const EXT_texture_compression_bptc = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_texture_compression_bptc")) extensions.EXT_texture_compression_bptc else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_texture_compression_bptc);
         pub const Meta = struct {
             pub const name = "EXT_texture_compression_bptc";
+            pub const class_string = "EXTTextureCompressionBPTC";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -683,11 +652,14 @@ pub const EXT_texture_compression_bptc = struct {
 };
 
 pub const EXT_texture_compression_rgtc = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_texture_compression_rgtc")) extensions.EXT_texture_compression_rgtc else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_texture_compression_rgtc);
         pub const Meta = struct {
             pub const name = "EXT_texture_compression_rgtc";
+            pub const class_string = "EXTTextureCompressionRGTC";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -699,11 +671,14 @@ pub const EXT_texture_compression_rgtc = struct {
 };
 
 pub const EXT_texture_filter_anisotropic = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_texture_filter_anisotropic")) extensions.EXT_texture_filter_anisotropic else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_texture_filter_anisotropic);
         pub const Meta = struct {
             pub const name = "EXT_texture_filter_anisotropic";
+            pub const class_string = "EXTTextureFilterAnisotropic";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -713,11 +688,14 @@ pub const EXT_texture_filter_anisotropic = struct {
 };
 
 pub const EXT_texture_mirror_clamp_to_edge = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_texture_mirror_clamp_to_edge")) extensions.EXT_texture_mirror_clamp_to_edge else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_texture_mirror_clamp_to_edge);
         pub const Meta = struct {
             pub const name = "EXT_texture_mirror_clamp_to_edge";
+            pub const class_string = "EXTTextureMirrorClampToEdge";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -726,11 +704,14 @@ pub const EXT_texture_mirror_clamp_to_edge = struct {
 };
 
 pub const EXT_texture_norm16 = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "EXT_texture_norm16")) extensions.EXT_texture_norm16 else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(EXT_texture_norm16);
         pub const Meta = struct {
             pub const name = "EXT_texture_norm16";
+            pub const class_string = "EXTTextureNorm16";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -746,11 +727,14 @@ pub const EXT_texture_norm16 = struct {
 };
 
 pub const KHR_parallel_shader_compile = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "KHR_parallel_shader_compile")) extensions.KHR_parallel_shader_compile else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(KHR_parallel_shader_compile);
         pub const Meta = struct {
             pub const name = "KHR_parallel_shader_compile";
+            pub const class_string = "KHRParallelShaderCompile";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -759,11 +743,14 @@ pub const KHR_parallel_shader_compile = struct {
 };
 
 pub const NV_shader_noperspective_interpolation = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "NV_shader_noperspective_interpolation")) extensions.NV_shader_noperspective_interpolation else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(NV_shader_noperspective_interpolation);
         pub const Meta = struct {
             pub const name = "NV_shader_noperspective_interpolation";
+            pub const class_string = "NVShaderNoperspectiveInterpolation";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -771,44 +758,50 @@ pub const NV_shader_noperspective_interpolation = struct {
 };
 
 pub const OES_draw_buffers_indexed = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_draw_buffers_indexed")) extensions.OES_draw_buffers_indexed else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_draw_buffers_indexed);
         pub const Meta = struct {
             pub const name = "OES_draw_buffers_indexed";
+            pub const class_string = "OESDrawBuffersIndexed";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
-        pub const blendEquationSeparateiOES = bridge.function(struct {
+        pub const blendEquationSeparateiOES = bridge.function(if (@hasDecl(Impl, "blendEquationSeparateiOES")) Impl.blendEquationSeparateiOES else struct {
             fn f(_: *OES_draw_buffers_indexed, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendEquationiOES = bridge.function(struct {
+        }.f, .{ .length = 3 });
+        pub const blendEquationiOES = bridge.function(if (@hasDecl(Impl, "blendEquationiOES")) Impl.blendEquationiOES else struct {
             fn f(_: *OES_draw_buffers_indexed, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendFuncSeparateiOES = bridge.function(struct {
+        }.f, .{ .length = 2 });
+        pub const blendFuncSeparateiOES = bridge.function(if (@hasDecl(Impl, "blendFuncSeparateiOES")) Impl.blendFuncSeparateiOES else struct {
             fn f(_: *OES_draw_buffers_indexed, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendFunciOES = bridge.function(struct {
+        }.f, .{ .length = 5 });
+        pub const blendFunciOES = bridge.function(if (@hasDecl(Impl, "blendFunciOES")) Impl.blendFunciOES else struct {
             fn f(_: *OES_draw_buffers_indexed, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const colorMaskiOES = bridge.function(struct {
+        }.f, .{ .length = 3 });
+        pub const colorMaskiOES = bridge.function(if (@hasDecl(Impl, "colorMaskiOES")) Impl.colorMaskiOES else struct {
             fn f(_: *OES_draw_buffers_indexed, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const disableiOES = bridge.function(struct {
+        }.f, .{ .length = 5 });
+        pub const disableiOES = bridge.function(if (@hasDecl(Impl, "disableiOES")) Impl.disableiOES else struct {
             fn f(_: *OES_draw_buffers_indexed, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const enableiOES = bridge.function(struct {
+        }.f, .{ .length = 2 });
+        pub const enableiOES = bridge.function(if (@hasDecl(Impl, "enableiOES")) Impl.enableiOES else struct {
             fn f(_: *OES_draw_buffers_indexed, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 2 });
     };
 };
 
 pub const OES_element_index_uint = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_element_index_uint")) extensions.OES_element_index_uint else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_element_index_uint);
         pub const Meta = struct {
             pub const name = "OES_element_index_uint";
+            pub const class_string = "OESElementIndexUint";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -816,11 +809,14 @@ pub const OES_element_index_uint = struct {
 };
 
 pub const OES_fbo_render_mipmap = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_fbo_render_mipmap")) extensions.OES_fbo_render_mipmap else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_fbo_render_mipmap);
         pub const Meta = struct {
             pub const name = "OES_fbo_render_mipmap";
+            pub const class_string = "OESFboRenderMipmap";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -828,11 +824,14 @@ pub const OES_fbo_render_mipmap = struct {
 };
 
 pub const OES_sample_variables = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_sample_variables")) extensions.OES_sample_variables else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_sample_variables);
         pub const Meta = struct {
             pub const name = "OES_sample_variables";
+            pub const class_string = "OESSampleVariables";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -840,11 +839,14 @@ pub const OES_sample_variables = struct {
 };
 
 pub const OES_shader_multisample_interpolation = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_shader_multisample_interpolation")) extensions.OES_shader_multisample_interpolation else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_shader_multisample_interpolation);
         pub const Meta = struct {
             pub const name = "OES_shader_multisample_interpolation";
+            pub const class_string = "OESShaderMultisampleInterpolation";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -855,11 +857,14 @@ pub const OES_shader_multisample_interpolation = struct {
 };
 
 pub const OES_standard_derivatives = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_standard_derivatives")) extensions.OES_standard_derivatives else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_standard_derivatives);
         pub const Meta = struct {
             pub const name = "OES_standard_derivatives";
+            pub const class_string = "OESStandardDerivatives";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -868,11 +873,14 @@ pub const OES_standard_derivatives = struct {
 };
 
 pub const OES_texture_float = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_texture_float")) extensions.OES_texture_float else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_texture_float);
         pub const Meta = struct {
             pub const name = "OES_texture_float";
+            pub const class_string = "OESTextureFloat";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -880,11 +888,14 @@ pub const OES_texture_float = struct {
 };
 
 pub const OES_texture_float_linear = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_texture_float_linear")) extensions.OES_texture_float_linear else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_texture_float_linear);
         pub const Meta = struct {
             pub const name = "OES_texture_float_linear";
+            pub const class_string = "OESTextureFloatLinear";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -892,11 +903,14 @@ pub const OES_texture_float_linear = struct {
 };
 
 pub const OES_texture_half_float = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_texture_half_float")) extensions.OES_texture_half_float else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_texture_half_float);
         pub const Meta = struct {
             pub const name = "OES_texture_half_float";
+            pub const class_string = "OESTextureHalfFloat";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -905,11 +919,14 @@ pub const OES_texture_half_float = struct {
 };
 
 pub const OES_texture_half_float_linear = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_texture_half_float_linear")) extensions.OES_texture_half_float_linear else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_texture_half_float_linear);
         pub const Meta = struct {
             pub const name = "OES_texture_half_float_linear";
+            pub const class_string = "OESTextureHalfFloatLinear";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -917,40 +934,46 @@ pub const OES_texture_half_float_linear = struct {
 };
 
 pub const OES_vertex_array_object = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OES_vertex_array_object")) extensions.OES_vertex_array_object else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OES_vertex_array_object);
         pub const Meta = struct {
             pub const name = "OES_vertex_array_object";
+            pub const class_string = "OESVertexArrayObject";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
         pub const VERTEX_ARRAY_BINDING_OES = bridge.property(0x85B5, .{ .template = false });
-        pub const bindVertexArrayOES = bridge.function(struct {
+        pub const bindVertexArrayOES = bridge.function(if (@hasDecl(Impl, "bindVertexArrayOES")) Impl.bindVertexArrayOES else struct {
             fn f(_: *OES_vertex_array_object, _: js.Value) void {}
-        }.f, .{});
-        pub const createVertexArrayOES = bridge.function(struct {
+        }.f, .{ .length = 1 });
+        pub const createVertexArrayOES = bridge.function(if (@hasDecl(Impl, "createVertexArrayOES")) Impl.createVertexArrayOES else struct {
             fn f(_: *OES_vertex_array_object, frame: *Frame) !*WebGLVertexArrayObjectOES {
                 return frame._factory.create(WebGLVertexArrayObjectOES{});
             }
-        }.f, .{});
-        pub const deleteVertexArrayOES = bridge.function(struct {
+        }.f, .{ .length = 0 });
+        pub const deleteVertexArrayOES = bridge.function(if (@hasDecl(Impl, "deleteVertexArrayOES")) Impl.deleteVertexArrayOES else struct {
             fn f(_: *OES_vertex_array_object, _: js.Value) void {}
-        }.f, .{});
-        pub const isVertexArrayOES = bridge.function(struct {
+        }.f, .{ .length = 1 });
+        pub const isVertexArrayOES = bridge.function(if (@hasDecl(Impl, "isVertexArrayOES")) Impl.isVertexArrayOES else struct {
             fn f(_: *OES_vertex_array_object, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
+        }.f, .{ .length = 1 });
     };
 };
 
 pub const OVR_multiview2 = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "OVR_multiview2")) extensions.OVR_multiview2 else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(OVR_multiview2);
         pub const Meta = struct {
             pub const name = "OVR_multiview2";
+            pub const class_string = "OVRMultiview2";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -958,18 +981,21 @@ pub const OVR_multiview2 = struct {
         pub const FRAMEBUFFER_ATTACHMENT_TEXTURE_BASE_VIEW_INDEX_OVR = bridge.property(0x9632, .{ .template = false });
         pub const MAX_VIEWS_OVR = bridge.property(0x9631, .{ .template = false });
         pub const FRAMEBUFFER_INCOMPLETE_VIEW_TARGETS_OVR = bridge.property(0x9633, .{ .template = false });
-        pub const framebufferTextureMultiviewOVR = bridge.function(struct {
+        pub const framebufferTextureMultiviewOVR = bridge.function(if (@hasDecl(Impl, "framebufferTextureMultiviewOVR")) Impl.framebufferTextureMultiviewOVR else struct {
             fn f(_: *OVR_multiview2, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 6 });
     };
 };
 
 pub const WEBGL_blend_func_extended = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_blend_func_extended")) extensions.WEBGL_blend_func_extended else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_blend_func_extended);
         pub const Meta = struct {
             pub const name = "WEBGL_blend_func_extended";
+            pub const class_string = "WebGLBlendFuncExtended";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -982,11 +1008,14 @@ pub const WEBGL_blend_func_extended = struct {
 };
 
 pub const WEBGL_clip_cull_distance = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_clip_cull_distance")) extensions.WEBGL_clip_cull_distance else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_clip_cull_distance);
         pub const Meta = struct {
             pub const name = "WEBGL_clip_cull_distance";
+            pub const class_string = "WebGLClipCullDistance";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1005,11 +1034,14 @@ pub const WEBGL_clip_cull_distance = struct {
 };
 
 pub const WEBGL_color_buffer_float = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_color_buffer_float")) extensions.WEBGL_color_buffer_float else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_color_buffer_float);
         pub const Meta = struct {
             pub const name = "WEBGL_color_buffer_float";
+            pub const class_string = "WebGLColorBufferFloat";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1019,12 +1051,63 @@ pub const WEBGL_color_buffer_float = struct {
     };
 };
 
+pub const WEBGL_compressed_texture_astc = struct {
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_compressed_texture_astc")) extensions.WEBGL_compressed_texture_astc else struct {};
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(WEBGL_compressed_texture_astc);
+        pub const Meta = struct {
+            pub const name = "WEBGL_compressed_texture_astc";
+            pub const class_string = "WebGLCompressedTextureASTC";
+            pub const no_interface_object = true;
+            pub var class_id: bridge.ClassId = undefined;
+        };
+        pub const COMPRESSED_RGBA_ASTC_4x4_KHR = bridge.property(0x93B0, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_5x4_KHR = bridge.property(0x93B1, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_5x5_KHR = bridge.property(0x93B2, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_6x5_KHR = bridge.property(0x93B3, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_6x6_KHR = bridge.property(0x93B4, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_8x5_KHR = bridge.property(0x93B5, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_8x6_KHR = bridge.property(0x93B6, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_8x8_KHR = bridge.property(0x93B7, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_10x5_KHR = bridge.property(0x93B8, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_10x6_KHR = bridge.property(0x93B9, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_10x8_KHR = bridge.property(0x93BA, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_10x10_KHR = bridge.property(0x93BB, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_12x10_KHR = bridge.property(0x93BC, .{ .template = false });
+        pub const COMPRESSED_RGBA_ASTC_12x12_KHR = bridge.property(0x93BD, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_4x4_KHR = bridge.property(0x93D0, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_5x4_KHR = bridge.property(0x93D1, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_5x5_KHR = bridge.property(0x93D2, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_6x5_KHR = bridge.property(0x93D3, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_6x6_KHR = bridge.property(0x93D4, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_8x5_KHR = bridge.property(0x93D5, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_8x6_KHR = bridge.property(0x93D6, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_8x8_KHR = bridge.property(0x93D7, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_10x5_KHR = bridge.property(0x93D8, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_10x6_KHR = bridge.property(0x93D9, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_10x8_KHR = bridge.property(0x93DA, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_10x10_KHR = bridge.property(0x93DB, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_12x10_KHR = bridge.property(0x93DC, .{ .template = false });
+        pub const COMPRESSED_SRGB8_ALPHA8_ASTC_12x12_KHR = bridge.property(0x93DD, .{ .template = false });
+        pub const getSupportedProfiles = bridge.function(if (@hasDecl(Impl, "getSupportedProfiles")) Impl.getSupportedProfiles else struct {
+            fn f(_: *WEBGL_compressed_texture_astc) []const i32 {
+                return &.{};
+            }
+        }.f, .{ .length = 0 });
+    };
+};
+
 pub const WEBGL_compressed_texture_etc = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_compressed_texture_etc")) extensions.WEBGL_compressed_texture_etc else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_compressed_texture_etc);
         pub const Meta = struct {
             pub const name = "WEBGL_compressed_texture_etc";
+            pub const class_string = "WebGLCompressedTextureETC";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1042,11 +1125,14 @@ pub const WEBGL_compressed_texture_etc = struct {
 };
 
 pub const WEBGL_compressed_texture_etc1 = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_compressed_texture_etc1")) extensions.WEBGL_compressed_texture_etc1 else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_compressed_texture_etc1);
         pub const Meta = struct {
             pub const name = "WEBGL_compressed_texture_etc1";
+            pub const class_string = "WebGLCompressedTextureETC1";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1055,11 +1141,14 @@ pub const WEBGL_compressed_texture_etc1 = struct {
 };
 
 pub const WEBGL_compressed_texture_s3tc = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_compressed_texture_s3tc")) extensions.WEBGL_compressed_texture_s3tc else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_compressed_texture_s3tc);
         pub const Meta = struct {
             pub const name = "WEBGL_compressed_texture_s3tc";
+            pub const class_string = "WebGLCompressedTextureS3TC";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1071,11 +1160,14 @@ pub const WEBGL_compressed_texture_s3tc = struct {
 };
 
 pub const WEBGL_compressed_texture_s3tc_srgb = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_compressed_texture_s3tc_srgb")) extensions.WEBGL_compressed_texture_s3tc_srgb else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_compressed_texture_s3tc_srgb);
         pub const Meta = struct {
             pub const name = "WEBGL_compressed_texture_s3tc_srgb";
+            pub const class_string = "WebGLCompressedTextureS3TCsRGB";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1087,11 +1179,14 @@ pub const WEBGL_compressed_texture_s3tc_srgb = struct {
 };
 
 pub const WEBGL_debug_renderer_info = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_debug_renderer_info")) extensions.WEBGL_debug_renderer_info else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_debug_renderer_info);
         pub const Meta = struct {
             pub const name = "WEBGL_debug_renderer_info";
+            pub const class_string = "WebGLDebugRendererInfo";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1101,28 +1196,34 @@ pub const WEBGL_debug_renderer_info = struct {
 };
 
 pub const WEBGL_debug_shaders = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_debug_shaders")) extensions.WEBGL_debug_shaders else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_debug_shaders);
         pub const Meta = struct {
             pub const name = "WEBGL_debug_shaders";
+            pub const class_string = "WebGLDebugShaders";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
-        pub const getTranslatedShaderSource = bridge.function(struct {
+        pub const getTranslatedShaderSource = bridge.function(if (@hasDecl(Impl, "getTranslatedShaderSource")) Impl.getTranslatedShaderSource else struct {
             fn f(_: *WEBGL_debug_shaders, _: js.Value) []const u8 {
                 return "";
             }
-        }.f, .{});
+        }.f, .{ .length = 1 });
     };
 };
 
 pub const WEBGL_depth_texture = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_depth_texture")) extensions.WEBGL_depth_texture else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_depth_texture);
         pub const Meta = struct {
             pub const name = "WEBGL_depth_texture";
+            pub const class_string = "WebGLDepthTexture";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1131,11 +1232,14 @@ pub const WEBGL_depth_texture = struct {
 };
 
 pub const WEBGL_draw_buffers = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_draw_buffers")) extensions.WEBGL_draw_buffers else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_draw_buffers);
         pub const Meta = struct {
             pub const name = "WEBGL_draw_buffers";
+            pub const class_string = "WebGLDrawBuffers";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1173,60 +1277,69 @@ pub const WEBGL_draw_buffers = struct {
         pub const DRAW_BUFFER15_WEBGL = bridge.property(0x8834, .{ .template = false });
         pub const MAX_COLOR_ATTACHMENTS_WEBGL = bridge.property(0x8CDF, .{ .template = false });
         pub const MAX_DRAW_BUFFERS_WEBGL = bridge.property(0x8824, .{ .template = false });
-        pub const drawBuffersWEBGL = bridge.function(struct {
+        pub const drawBuffersWEBGL = bridge.function(if (@hasDecl(Impl, "drawBuffersWEBGL")) Impl.drawBuffersWEBGL else struct {
             fn f(_: *WEBGL_draw_buffers, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 1 });
     };
 };
 
 pub const WEBGL_lose_context = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_lose_context")) extensions.WEBGL_lose_context else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_lose_context);
         pub const Meta = struct {
             pub const name = "WEBGL_lose_context";
+            pub const class_string = "WebGLLoseContext";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
-        pub const loseContext = bridge.function(struct {
+        pub const loseContext = bridge.function(if (@hasDecl(Impl, "loseContext")) Impl.loseContext else struct {
             fn f(_: *WEBGL_lose_context) void {}
-        }.f, .{});
-        pub const restoreContext = bridge.function(struct {
+        }.f, .{ .length = 0 });
+        pub const restoreContext = bridge.function(if (@hasDecl(Impl, "restoreContext")) Impl.restoreContext else struct {
             fn f(_: *WEBGL_lose_context) void {}
-        }.f, .{});
+        }.f, .{ .length = 0 });
     };
 };
 
 pub const WEBGL_multi_draw = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_multi_draw")) extensions.WEBGL_multi_draw else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_multi_draw);
         pub const Meta = struct {
             pub const name = "WEBGL_multi_draw";
+            pub const class_string = "WebGLMultiDraw";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
-        pub const multiDrawArraysInstancedWEBGL = bridge.function(struct {
+        pub const multiDrawArraysInstancedWEBGL = bridge.function(if (@hasDecl(Impl, "multiDrawArraysInstancedWEBGL")) Impl.multiDrawArraysInstancedWEBGL else struct {
             fn f(_: *WEBGL_multi_draw, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const multiDrawArraysWEBGL = bridge.function(struct {
+        }.f, .{ .length = 8 });
+        pub const multiDrawArraysWEBGL = bridge.function(if (@hasDecl(Impl, "multiDrawArraysWEBGL")) Impl.multiDrawArraysWEBGL else struct {
             fn f(_: *WEBGL_multi_draw, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const multiDrawElementsInstancedWEBGL = bridge.function(struct {
+        }.f, .{ .length = 6 });
+        pub const multiDrawElementsInstancedWEBGL = bridge.function(if (@hasDecl(Impl, "multiDrawElementsInstancedWEBGL")) Impl.multiDrawElementsInstancedWEBGL else struct {
             fn f(_: *WEBGL_multi_draw, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const multiDrawElementsWEBGL = bridge.function(struct {
+        }.f, .{ .length = 9 });
+        pub const multiDrawElementsWEBGL = bridge.function(if (@hasDecl(Impl, "multiDrawElementsWEBGL")) Impl.multiDrawElementsWEBGL else struct {
             fn f(_: *WEBGL_multi_draw, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 7 });
     };
 };
 
 pub const WEBGL_polygon_mode = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_polygon_mode")) extensions.WEBGL_polygon_mode else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_polygon_mode);
         pub const Meta = struct {
             pub const name = "WEBGL_polygon_mode";
+            pub const class_string = "WebGLPolygonMode";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1234,36 +1347,42 @@ pub const WEBGL_polygon_mode = struct {
         pub const POLYGON_OFFSET_LINE_WEBGL = bridge.property(0x2A02, .{ .template = false });
         pub const LINE_WEBGL = bridge.property(0x1B01, .{ .template = false });
         pub const FILL_WEBGL = bridge.property(0x1B02, .{ .template = false });
-        pub const polygonModeWEBGL = bridge.function(struct {
+        pub const polygonModeWEBGL = bridge.function(if (@hasDecl(Impl, "polygonModeWEBGL")) Impl.polygonModeWEBGL else struct {
             fn f(_: *WEBGL_polygon_mode, _: js.Value, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 2 });
     };
 };
 
 pub const WEBGL_provoking_vertex = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_provoking_vertex")) extensions.WEBGL_provoking_vertex else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_provoking_vertex);
         pub const Meta = struct {
             pub const name = "WEBGL_provoking_vertex";
+            pub const class_string = "WebGLProvokingVertex";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
         pub const FIRST_VERTEX_CONVENTION_WEBGL = bridge.property(0x8E4D, .{ .template = false });
         pub const LAST_VERTEX_CONVENTION_WEBGL = bridge.property(0x8E4E, .{ .template = false });
         pub const PROVOKING_VERTEX_WEBGL = bridge.property(0x8E4F, .{ .template = false });
-        pub const provokingVertexWEBGL = bridge.function(struct {
+        pub const provokingVertexWEBGL = bridge.function(if (@hasDecl(Impl, "provokingVertexWEBGL")) Impl.provokingVertexWEBGL else struct {
             fn f(_: *WEBGL_provoking_vertex, _: js.Value) void {}
-        }.f, .{});
+        }.f, .{ .length = 1 });
     };
 };
 
 pub const WEBGL_stencil_texturing = struct {
-    _: u8 = 0,
+    // The context's state, for the methods webgl/extensions.zig implements.
+    _ctx: ?*anyopaque = null,
+    const Impl = if (@hasDecl(extensions, "WEBGL_stencil_texturing")) extensions.WEBGL_stencil_texturing else struct {};
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WEBGL_stencil_texturing);
         pub const Meta = struct {
             pub const name = "WEBGL_stencil_texturing";
+            pub const class_string = "WebGLStencilTexturing";
             pub const no_interface_object = true;
             pub var class_id: bridge.ClassId = undefined;
         };
@@ -1272,7 +1391,7 @@ pub const WEBGL_stencil_texturing = struct {
     };
 };
 
-pub fn WebGLRenderingContextApi(comptime WebGLRenderingContext: type) type {
+pub fn WebGLRenderingContextApi(comptime WebGLRenderingContext: type, comptime Impl: type) type {
     return struct {
         pub const bridge = js.Bridge(WebGLRenderingContext);
         pub const Meta = struct {
@@ -1280,6 +1399,11 @@ pub fn WebGLRenderingContextApi(comptime WebGLRenderingContext: type) type {
             pub var class_id: bridge.ClassId = undefined;
         };
 
+        pub const canvas = bridge.accessor(Impl.get_canvas, null, .{});
+        pub const drawingBufferWidth = bridge.accessor(Impl.get_drawingBufferWidth, null, .{});
+        pub const drawingBufferHeight = bridge.accessor(Impl.get_drawingBufferHeight, null, .{});
+        pub const drawingBufferColorSpace = bridge.accessor(Impl.get_drawingBufferColorSpace, Impl.set_drawingBufferColorSpace, .{});
+        pub const unpackColorSpace = bridge.accessor(Impl.get_unpackColorSpace, Impl.set_unpackColorSpace, .{});
         pub const DEPTH_BUFFER_BIT = bridge.property(0x00000100, .{ .template = true });
         pub const STENCIL_BUFFER_BIT = bridge.property(0x00000400, .{ .template = true });
         pub const COLOR_BUFFER_BIT = bridge.property(0x00004000, .{ .template = true });
@@ -1329,6 +1453,7 @@ pub fn WebGLRenderingContextApi(comptime WebGLRenderingContext: type) type {
         pub const FRONT = bridge.property(0x0404, .{ .template = true });
         pub const BACK = bridge.property(0x0405, .{ .template = true });
         pub const FRONT_AND_BACK = bridge.property(0x0408, .{ .template = true });
+        pub const TEXTURE_2D = bridge.property(0x0DE1, .{ .template = true });
         pub const CULL_FACE = bridge.property(0x0B44, .{ .template = true });
         pub const BLEND = bridge.property(0x0BE2, .{ .template = true });
         pub const DITHER = bridge.property(0x0BD0, .{ .template = true });
@@ -1458,7 +1583,6 @@ pub fn WebGLRenderingContextApi(comptime WebGLRenderingContext: type) type {
         pub const TEXTURE_MIN_FILTER = bridge.property(0x2801, .{ .template = true });
         pub const TEXTURE_WRAP_S = bridge.property(0x2802, .{ .template = true });
         pub const TEXTURE_WRAP_T = bridge.property(0x2803, .{ .template = true });
-        pub const TEXTURE_2D = bridge.property(0x0DE1, .{ .template = true });
         pub const TEXTURE = bridge.property(0x1702, .{ .template = true });
         pub const TEXTURE_CUBE_MAP = bridge.property(0x8513, .{ .template = true });
         pub const TEXTURE_BINDING_CUBE_MAP = bridge.property(0x8514, .{ .template = true });
@@ -1540,7 +1664,6 @@ pub fn WebGLRenderingContextApi(comptime WebGLRenderingContext: type) type {
         pub const RENDERBUFFER = bridge.property(0x8D41, .{ .template = true });
         pub const RGBA4 = bridge.property(0x8056, .{ .template = true });
         pub const RGB5_A1 = bridge.property(0x8057, .{ .template = true });
-        pub const RGBA8 = bridge.property(0x8058, .{ .template = true });
         pub const RGB565 = bridge.property(0x8D62, .{ .template = true });
         pub const DEPTH_COMPONENT16 = bridge.property(0x81A5, .{ .template = true });
         pub const STENCIL_INDEX8 = bridge.property(0x8D48, .{ .template = true });
@@ -1577,461 +1700,505 @@ pub fn WebGLRenderingContextApi(comptime WebGLRenderingContext: type) type {
         pub const CONTEXT_LOST_WEBGL = bridge.property(0x9242, .{ .template = true });
         pub const UNPACK_COLORSPACE_CONVERSION_WEBGL = bridge.property(0x9243, .{ .template = true });
         pub const BROWSER_DEFAULT_WEBGL = bridge.property(0x9244, .{ .template = true });
-
-        pub const canvas = bridge.accessor(WebGLRenderingContext.get_canvas, null, .{});
-        pub const drawingBufferWidth = bridge.accessor(WebGLRenderingContext.get_drawingBufferWidth, null, .{});
-        pub const drawingBufferHeight = bridge.accessor(WebGLRenderingContext.get_drawingBufferHeight, null, .{});
-        pub const drawingBufferFormat = bridge.accessor(WebGLRenderingContext.get_drawingBufferFormat, null, .{});
-        pub const drawingBufferColorSpace = bridge.accessor(WebGLRenderingContext.get_drawingBufferColorSpace, WebGLRenderingContext.set_drawingBufferColorSpace, .{});
-        pub const unpackColorSpace = bridge.accessor(WebGLRenderingContext.get_unpackColorSpace, WebGLRenderingContext.set_unpackColorSpace, .{});
-
-        pub const activeTexture = bridge.function(struct {
+        pub const activeTexture = bridge.function(Impl.lostGuard("activeTexture", if (@hasDecl(Impl, "activeTexture")) Impl.activeTexture else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const attachShader = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const attachShader = bridge.function(Impl.lostGuard("attachShader", if (@hasDecl(Impl, "attachShader")) Impl.attachShader else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindAttribLocation = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const bindAttribLocation = bridge.function(Impl.lostGuard("bindAttribLocation", if (@hasDecl(Impl, "bindAttribLocation")) Impl.bindAttribLocation else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindBuffer = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const bindRenderbuffer = bridge.function(Impl.lostGuard("bindRenderbuffer", if (@hasDecl(Impl, "bindRenderbuffer")) Impl.bindRenderbuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindFramebuffer = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindRenderbuffer = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindTexture = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendColor = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const blendColor = bridge.function(Impl.lostGuard("blendColor", if (@hasDecl(Impl, "blendColor")) Impl.blendColor else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendEquation = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const blendEquation = bridge.function(Impl.lostGuard("blendEquation", if (@hasDecl(Impl, "blendEquation")) Impl.blendEquation else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const blendEquationSeparate = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const blendEquationSeparate = bridge.function(Impl.lostGuard("blendEquationSeparate", if (@hasDecl(Impl, "blendEquationSeparate")) Impl.blendEquationSeparate else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendFunc = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const blendFunc = bridge.function(Impl.lostGuard("blendFunc", if (@hasDecl(Impl, "blendFunc")) Impl.blendFunc else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendFuncSeparate = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const blendFuncSeparate = bridge.function(Impl.lostGuard("blendFuncSeparate", if (@hasDecl(Impl, "blendFuncSeparate")) Impl.blendFuncSeparate else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bufferData = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const bufferData = bridge.function(Impl.lostGuard("bufferData", if (@hasDecl(Impl, "bufferData")) Impl.bufferData else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bufferSubData = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const bufferSubData = bridge.function(Impl.lostGuard("bufferSubData", if (@hasDecl(Impl, "bufferSubData")) Impl.bufferSubData else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const checkFramebufferStatus = bridge.function(WebGLRenderingContext.checkFramebufferStatus, .{});
-        pub const clear = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const checkFramebufferStatus = bridge.function(Impl.lostGuard("checkFramebufferStatus", if (@hasDecl(Impl, "checkFramebufferStatus")) Impl.checkFramebufferStatus else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 1 });
+        pub const compileShader = bridge.function(Impl.lostGuard("compileShader", if (@hasDecl(Impl, "compileShader")) Impl.compileShader else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const clearColor = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const clearDepth = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const clearStencil = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const colorMask = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const compileShader = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const compressedTexImage2D = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const compressedTexImage2D = bridge.function(Impl.lostGuard("compressedTexImage2D", if (@hasDecl(Impl, "compressedTexImage2D")) Impl.compressedTexImage2D else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const compressedTexSubImage2D = bridge.function(struct {
+        }.f), .{ .length = 7 });
+        pub const compressedTexSubImage2D = bridge.function(Impl.lostGuard("compressedTexSubImage2D", if (@hasDecl(Impl, "compressedTexSubImage2D")) Impl.compressedTexSubImage2D else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const copyTexImage2D = bridge.function(struct {
+        }.f), .{ .length = 8 });
+        pub const copyTexImage2D = bridge.function(Impl.lostGuard("copyTexImage2D", if (@hasDecl(Impl, "copyTexImage2D")) Impl.copyTexImage2D else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const copyTexSubImage2D = bridge.function(struct {
+        }.f), .{ .length = 8 });
+        pub const copyTexSubImage2D = bridge.function(Impl.lostGuard("copyTexSubImage2D", if (@hasDecl(Impl, "copyTexSubImage2D")) Impl.copyTexSubImage2D else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const createBuffer = bridge.function(struct {
+        }.f), .{ .length = 8 });
+        pub const createBuffer = bridge.function(Impl.lostGuard("createBuffer", if (@hasDecl(Impl, "createBuffer")) Impl.createBuffer else struct {
             fn f(_: *WebGLRenderingContext, frame: *Frame) !*WebGLBuffer {
                 return frame._factory.create(WebGLBuffer{});
             }
-        }.f, .{});
-        pub const createFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createFramebuffer = bridge.function(Impl.lostGuard("createFramebuffer", if (@hasDecl(Impl, "createFramebuffer")) Impl.createFramebuffer else struct {
             fn f(_: *WebGLRenderingContext, frame: *Frame) !*WebGLFramebuffer {
                 return frame._factory.create(WebGLFramebuffer{});
             }
-        }.f, .{});
-        pub const createProgram = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createProgram = bridge.function(Impl.lostGuard("createProgram", if (@hasDecl(Impl, "createProgram")) Impl.createProgram else struct {
             fn f(_: *WebGLRenderingContext, frame: *Frame) !*WebGLProgram {
                 return frame._factory.create(WebGLProgram{});
             }
-        }.f, .{});
-        pub const createRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createRenderbuffer = bridge.function(Impl.lostGuard("createRenderbuffer", if (@hasDecl(Impl, "createRenderbuffer")) Impl.createRenderbuffer else struct {
             fn f(_: *WebGLRenderingContext, frame: *Frame) !*WebGLRenderbuffer {
                 return frame._factory.create(WebGLRenderbuffer{});
             }
-        }.f, .{});
-        pub const createShader = bridge.function(WebGLRenderingContext.createShader, .{});
-        pub const createTexture = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createShader = bridge.function(Impl.lostGuard("createShader", if (@hasDecl(Impl, "createShader")) Impl.createShader else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, frame: *Frame) !*WebGLShader {
+                return frame._factory.create(WebGLShader{});
+            }
+        }.f), .{ .length = 1 });
+        pub const createTexture = bridge.function(Impl.lostGuard("createTexture", if (@hasDecl(Impl, "createTexture")) Impl.createTexture else struct {
             fn f(_: *WebGLRenderingContext, frame: *Frame) !*WebGLTexture {
                 return frame._factory.create(WebGLTexture{});
             }
-        }.f, .{});
-        pub const cullFace = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const cullFace = bridge.function(Impl.lostGuard("cullFace", if (@hasDecl(Impl, "cullFace")) Impl.cullFace else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteBuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteBuffer = bridge.function(Impl.lostGuard("deleteBuffer", if (@hasDecl(Impl, "deleteBuffer")) Impl.deleteBuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteFramebuffer = bridge.function(Impl.lostGuard("deleteFramebuffer", if (@hasDecl(Impl, "deleteFramebuffer")) Impl.deleteFramebuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteProgram = bridge.function(Impl.lostGuard("deleteProgram", if (@hasDecl(Impl, "deleteProgram")) Impl.deleteProgram else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteRenderbuffer = bridge.function(Impl.lostGuard("deleteRenderbuffer", if (@hasDecl(Impl, "deleteRenderbuffer")) Impl.deleteRenderbuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteShader = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteShader = bridge.function(Impl.lostGuard("deleteShader", if (@hasDecl(Impl, "deleteShader")) Impl.deleteShader else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteTexture = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteTexture = bridge.function(Impl.lostGuard("deleteTexture", if (@hasDecl(Impl, "deleteTexture")) Impl.deleteTexture else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const depthFunc = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const depthFunc = bridge.function(Impl.lostGuard("depthFunc", if (@hasDecl(Impl, "depthFunc")) Impl.depthFunc else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const depthMask = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const depthMask = bridge.function(Impl.lostGuard("depthMask", if (@hasDecl(Impl, "depthMask")) Impl.depthMask else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const depthRange = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const depthRange = bridge.function(Impl.lostGuard("depthRange", if (@hasDecl(Impl, "depthRange")) Impl.depthRange else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const detachShader = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const detachShader = bridge.function(Impl.lostGuard("detachShader", if (@hasDecl(Impl, "detachShader")) Impl.detachShader else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const disable = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const disable = bridge.function(Impl.lostGuard("disable", if (@hasDecl(Impl, "disable")) Impl.disable else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const disableVertexAttribArray = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const enable = bridge.function(Impl.lostGuard("enable", if (@hasDecl(Impl, "enable")) Impl.enable else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const drawArrays = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawElements = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawingBufferStorage = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const enable = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const enableVertexAttribArray = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const finish = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const finish = bridge.function(Impl.lostGuard("finish", if (@hasDecl(Impl, "finish")) Impl.finish else struct {
             fn f(_: *WebGLRenderingContext) void {}
-        }.f, .{});
-        pub const flush = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const flush = bridge.function(Impl.lostGuard("flush", if (@hasDecl(Impl, "flush")) Impl.flush else struct {
             fn f(_: *WebGLRenderingContext) void {}
-        }.f, .{});
-        pub const framebufferRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const framebufferRenderbuffer = bridge.function(Impl.lostGuard("framebufferRenderbuffer", if (@hasDecl(Impl, "framebufferRenderbuffer")) Impl.framebufferRenderbuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const framebufferTexture2D = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const framebufferTexture2D = bridge.function(Impl.lostGuard("framebufferTexture2D", if (@hasDecl(Impl, "framebufferTexture2D")) Impl.framebufferTexture2D else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const frontFace = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const frontFace = bridge.function(Impl.lostGuard("frontFace", if (@hasDecl(Impl, "frontFace")) Impl.frontFace else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const generateMipmap = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const generateMipmap = bridge.function(Impl.lostGuard("generateMipmap", if (@hasDecl(Impl, "generateMipmap")) Impl.generateMipmap else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const getActiveAttrib = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const getActiveAttrib = bridge.function(Impl.lostGuard("getActiveAttrib", if (@hasDecl(Impl, "getActiveAttrib")) Impl.getActiveAttrib else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getActiveUniform = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const getActiveUniform = bridge.function(Impl.lostGuard("getActiveUniform", if (@hasDecl(Impl, "getActiveUniform")) Impl.getActiveUniform else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getAttachedShaders = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const getAttachedShaders = bridge.function(Impl.lostGuard("getAttachedShaders", if (@hasDecl(Impl, "getAttachedShaders")) Impl.getAttachedShaders else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) []const i32 {
                 return &.{};
             }
-        }.f, .{});
-        pub const getAttribLocation = bridge.function(WebGLRenderingContext.getAttribLocation, .{});
-        pub const getBufferParameter = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getContextAttributes = bridge.function(WebGLRenderingContext.getContextAttributes, .{});
-        pub const getError = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext) i64 {
-                return 0;
-            }
-        }.f, .{});
-        pub const getExtension = bridge.function(WebGLRenderingContext.getExtension, .{});
-        pub const getFramebufferAttachmentParameter = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getParameter = bridge.function(WebGLRenderingContext.getParameter, .{});
-        pub const getProgramInfoLog = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) []const u8 {
-                return "";
-            }
-        }.f, .{});
-        pub const getProgramParameter = bridge.function(WebGLRenderingContext.getProgramParameter, .{});
-        pub const getRenderbufferParameter = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getShaderInfoLog = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) []const u8 {
-                return "";
-            }
-        }.f, .{});
-        pub const getShaderParameter = bridge.function(WebGLRenderingContext.getShaderParameter, .{});
-        pub const getShaderPrecisionFormat = bridge.function(WebGLRenderingContext.getShaderPrecisionFormat, .{});
-        pub const getShaderSource = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value) []const u8 {
-                return "";
-            }
-        }.f, .{});
-        pub const getSupportedExtensions = bridge.function(WebGLRenderingContext.getSupportedExtensions, .{});
-        pub const getTexParameter = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getUniform = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getUniformLocation = bridge.function(WebGLRenderingContext.getUniformLocation, .{});
-        pub const getVertexAttrib = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getVertexAttribOffset = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const getAttribLocation = bridge.function(Impl.lostGuard("getAttribLocation", if (@hasDecl(Impl, "getAttribLocation")) Impl.getAttribLocation else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) i64 {
                 return 0;
             }
-        }.f, .{});
-        pub const hint = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const getBufferParameter = bridge.function(Impl.lostGuard("getBufferParameter", if (@hasDecl(Impl, "getBufferParameter")) Impl.getBufferParameter else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getContextAttributes = bridge.function(Impl.lostGuard("getContextAttributes", if (@hasDecl(Impl, "getContextAttributes")) Impl.getContextAttributes else struct {
+            fn f(_: *WebGLRenderingContext) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 0 });
+        pub const getError = bridge.function(Impl.lostGuard("getError", if (@hasDecl(Impl, "getError")) Impl.getError else struct {
+            fn f(_: *WebGLRenderingContext) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 0 });
+        pub const getExtension = bridge.function(Impl.lostGuard("getExtension", if (@hasDecl(Impl, "getExtension")) Impl.getExtension else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 1 });
+        pub const getFramebufferAttachmentParameter = bridge.function(Impl.lostGuard("getFramebufferAttachmentParameter", if (@hasDecl(Impl, "getFramebufferAttachmentParameter")) Impl.getFramebufferAttachmentParameter else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 3 });
+        pub const getParameter = bridge.function(Impl.lostGuard("getParameter", if (@hasDecl(Impl, "getParameter")) Impl.getParameter else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 1 });
+        pub const getProgramInfoLog = bridge.function(Impl.lostGuard("getProgramInfoLog", if (@hasDecl(Impl, "getProgramInfoLog")) Impl.getProgramInfoLog else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) []const u8 {
+                return "";
+            }
+        }.f), .{ .length = 1 });
+        pub const getProgramParameter = bridge.function(Impl.lostGuard("getProgramParameter", if (@hasDecl(Impl, "getProgramParameter")) Impl.getProgramParameter else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getRenderbufferParameter = bridge.function(Impl.lostGuard("getRenderbufferParameter", if (@hasDecl(Impl, "getRenderbufferParameter")) Impl.getRenderbufferParameter else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getShaderInfoLog = bridge.function(Impl.lostGuard("getShaderInfoLog", if (@hasDecl(Impl, "getShaderInfoLog")) Impl.getShaderInfoLog else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) []const u8 {
+                return "";
+            }
+        }.f), .{ .length = 1 });
+        pub const getShaderParameter = bridge.function(Impl.lostGuard("getShaderParameter", if (@hasDecl(Impl, "getShaderParameter")) Impl.getShaderParameter else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getShaderPrecisionFormat = bridge.function(Impl.lostGuard("getShaderPrecisionFormat", if (@hasDecl(Impl, "getShaderPrecisionFormat")) Impl.getShaderPrecisionFormat else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getShaderSource = bridge.function(Impl.lostGuard("getShaderSource", if (@hasDecl(Impl, "getShaderSource")) Impl.getShaderSource else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) []const u8 {
+                return "";
+            }
+        }.f), .{ .length = 1 });
+        pub const getSupportedExtensions = bridge.function(Impl.lostGuard("getSupportedExtensions", if (@hasDecl(Impl, "getSupportedExtensions")) Impl.getSupportedExtensions else struct {
+            fn f(_: *WebGLRenderingContext) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 0 });
+        pub const getTexParameter = bridge.function(Impl.lostGuard("getTexParameter", if (@hasDecl(Impl, "getTexParameter")) Impl.getTexParameter else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getUniform = bridge.function(Impl.lostGuard("getUniform", if (@hasDecl(Impl, "getUniform")) Impl.getUniform else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getUniformLocation = bridge.function(Impl.lostGuard("getUniformLocation", if (@hasDecl(Impl, "getUniformLocation")) Impl.getUniformLocation else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getVertexAttrib = bridge.function(Impl.lostGuard("getVertexAttrib", if (@hasDecl(Impl, "getVertexAttrib")) Impl.getVertexAttrib else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getVertexAttribOffset = bridge.function(Impl.lostGuard("getVertexAttribOffset", if (@hasDecl(Impl, "getVertexAttribOffset")) Impl.getVertexAttribOffset else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 2 });
+        pub const hint = bridge.function(Impl.lostGuard("hint", if (@hasDecl(Impl, "hint")) Impl.hint else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const isBuffer = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const isBuffer = bridge.function(Impl.lostGuard("isBuffer", if (@hasDecl(Impl, "isBuffer")) Impl.isBuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isContextLost = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isContextLost = bridge.function(Impl.lostGuard("isContextLost", if (@hasDecl(Impl, "isContextLost")) Impl.isContextLost else struct {
             fn f(_: *WebGLRenderingContext) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isEnabled = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const isEnabled = bridge.function(Impl.lostGuard("isEnabled", if (@hasDecl(Impl, "isEnabled")) Impl.isEnabled else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isFramebuffer = bridge.function(Impl.lostGuard("isFramebuffer", if (@hasDecl(Impl, "isFramebuffer")) Impl.isFramebuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isProgram = bridge.function(Impl.lostGuard("isProgram", if (@hasDecl(Impl, "isProgram")) Impl.isProgram else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isRenderbuffer = bridge.function(Impl.lostGuard("isRenderbuffer", if (@hasDecl(Impl, "isRenderbuffer")) Impl.isRenderbuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isShader = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isShader = bridge.function(Impl.lostGuard("isShader", if (@hasDecl(Impl, "isShader")) Impl.isShader else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isTexture = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isTexture = bridge.function(Impl.lostGuard("isTexture", if (@hasDecl(Impl, "isTexture")) Impl.isTexture else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const lineWidth = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const lineWidth = bridge.function(Impl.lostGuard("lineWidth", if (@hasDecl(Impl, "lineWidth")) Impl.lineWidth else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const linkProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const linkProgram = bridge.function(Impl.lostGuard("linkProgram", if (@hasDecl(Impl, "linkProgram")) Impl.linkProgram else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const pixelStorei = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const pixelStorei = bridge.function(Impl.lostGuard("pixelStorei", if (@hasDecl(Impl, "pixelStorei")) Impl.pixelStorei else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const polygonOffset = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const polygonOffset = bridge.function(Impl.lostGuard("polygonOffset", if (@hasDecl(Impl, "polygonOffset")) Impl.polygonOffset else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const readPixels = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const readPixels = bridge.function(Impl.lostGuard("readPixels", if (@hasDecl(Impl, "readPixels")) Impl.readPixels else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const renderbufferStorage = bridge.function(struct {
+        }.f), .{ .length = 7 });
+        pub const renderbufferStorage = bridge.function(Impl.lostGuard("renderbufferStorage", if (@hasDecl(Impl, "renderbufferStorage")) Impl.renderbufferStorage else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const sampleCoverage = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const sampleCoverage = bridge.function(Impl.lostGuard("sampleCoverage", if (@hasDecl(Impl, "sampleCoverage")) Impl.sampleCoverage else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const scissor = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const shaderSource = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const shaderSource = bridge.function(Impl.lostGuard("shaderSource", if (@hasDecl(Impl, "shaderSource")) Impl.shaderSource else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilFunc = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const stencilFunc = bridge.function(Impl.lostGuard("stencilFunc", if (@hasDecl(Impl, "stencilFunc")) Impl.stencilFunc else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilFuncSeparate = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const stencilFuncSeparate = bridge.function(Impl.lostGuard("stencilFuncSeparate", if (@hasDecl(Impl, "stencilFuncSeparate")) Impl.stencilFuncSeparate else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilMask = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const stencilMask = bridge.function(Impl.lostGuard("stencilMask", if (@hasDecl(Impl, "stencilMask")) Impl.stencilMask else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilMaskSeparate = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const stencilMaskSeparate = bridge.function(Impl.lostGuard("stencilMaskSeparate", if (@hasDecl(Impl, "stencilMaskSeparate")) Impl.stencilMaskSeparate else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilOp = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const stencilOp = bridge.function(Impl.lostGuard("stencilOp", if (@hasDecl(Impl, "stencilOp")) Impl.stencilOp else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilOpSeparate = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const stencilOpSeparate = bridge.function(Impl.lostGuard("stencilOpSeparate", if (@hasDecl(Impl, "stencilOpSeparate")) Impl.stencilOpSeparate else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texImage2D = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const texImage2D = bridge.function(Impl.lostGuard("texImage2D", if (@hasDecl(Impl, "texImage2D")) Impl.texImage2D else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texParameterf = bridge.function(struct {
+        }.f), .{ .length = 6 });
+        pub const texParameterf = bridge.function(Impl.lostGuard("texParameterf", if (@hasDecl(Impl, "texParameterf")) Impl.texParameterf else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texParameteri = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const texParameteri = bridge.function(Impl.lostGuard("texParameteri", if (@hasDecl(Impl, "texParameteri")) Impl.texParameteri else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texSubImage2D = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const texSubImage2D = bridge.function(Impl.lostGuard("texSubImage2D", if (@hasDecl(Impl, "texSubImage2D")) Impl.texSubImage2D else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1f = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1fv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1i = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1iv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2f = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2fv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2i = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2iv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3f = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3fv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3i = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3iv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4f = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4fv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4i = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4iv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix2fv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix3fv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix4fv = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const useProgram = bridge.function(struct {
+        }.f), .{ .length = 7 });
+        pub const useProgram = bridge.function(Impl.lostGuard("useProgram", if (@hasDecl(Impl, "useProgram")) Impl.useProgram else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const validateProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const validateProgram = bridge.function(Impl.lostGuard("validateProgram", if (@hasDecl(Impl, "validateProgram")) Impl.validateProgram else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib1f = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const bindBuffer = bridge.function(Impl.lostGuard("bindBuffer", if (@hasDecl(Impl, "bindBuffer")) Impl.bindBuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib1fv = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const bindFramebuffer = bridge.function(Impl.lostGuard("bindFramebuffer", if (@hasDecl(Impl, "bindFramebuffer")) Impl.bindFramebuffer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib2f = bridge.function(struct {
-            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib2fv = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const bindTexture = bridge.function(Impl.lostGuard("bindTexture", if (@hasDecl(Impl, "bindTexture")) Impl.bindTexture else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib3f = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const clear = bridge.function(Impl.lostGuard("clear", if (@hasDecl(Impl, "clear")) Impl.clear else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const clearColor = bridge.function(Impl.lostGuard("clearColor", if (@hasDecl(Impl, "clearColor")) Impl.clearColor else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib3fv = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const clearDepth = bridge.function(Impl.lostGuard("clearDepth", if (@hasDecl(Impl, "clearDepth")) Impl.clearDepth else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const clearStencil = bridge.function(Impl.lostGuard("clearStencil", if (@hasDecl(Impl, "clearStencil")) Impl.clearStencil else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const colorMask = bridge.function(Impl.lostGuard("colorMask", if (@hasDecl(Impl, "colorMask")) Impl.colorMask else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const disableVertexAttribArray = bridge.function(Impl.lostGuard("disableVertexAttribArray", if (@hasDecl(Impl, "disableVertexAttribArray")) Impl.disableVertexAttribArray else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const drawArrays = bridge.function(Impl.lostGuard("drawArrays", if (@hasDecl(Impl, "drawArrays")) Impl.drawArrays else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const drawElements = bridge.function(Impl.lostGuard("drawElements", if (@hasDecl(Impl, "drawElements")) Impl.drawElements else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const enableVertexAttribArray = bridge.function(Impl.lostGuard("enableVertexAttribArray", if (@hasDecl(Impl, "enableVertexAttribArray")) Impl.enableVertexAttribArray else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const scissor = bridge.function(Impl.lostGuard("scissor", if (@hasDecl(Impl, "scissor")) Impl.scissor else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const uniform1f = bridge.function(Impl.lostGuard("uniform1f", if (@hasDecl(Impl, "uniform1f")) Impl.uniform1f else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib4f = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const uniform1fv = bridge.function(Impl.lostGuard("uniform1fv", if (@hasDecl(Impl, "uniform1fv")) Impl.uniform1fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform1i = bridge.function(Impl.lostGuard("uniform1i", if (@hasDecl(Impl, "uniform1i")) Impl.uniform1i else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform1iv = bridge.function(Impl.lostGuard("uniform1iv", if (@hasDecl(Impl, "uniform1iv")) Impl.uniform1iv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform2f = bridge.function(Impl.lostGuard("uniform2f", if (@hasDecl(Impl, "uniform2f")) Impl.uniform2f else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniform2fv = bridge.function(Impl.lostGuard("uniform2fv", if (@hasDecl(Impl, "uniform2fv")) Impl.uniform2fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform2i = bridge.function(Impl.lostGuard("uniform2i", if (@hasDecl(Impl, "uniform2i")) Impl.uniform2i else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniform2iv = bridge.function(Impl.lostGuard("uniform2iv", if (@hasDecl(Impl, "uniform2iv")) Impl.uniform2iv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform3f = bridge.function(Impl.lostGuard("uniform3f", if (@hasDecl(Impl, "uniform3f")) Impl.uniform3f else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const uniform3fv = bridge.function(Impl.lostGuard("uniform3fv", if (@hasDecl(Impl, "uniform3fv")) Impl.uniform3fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform3i = bridge.function(Impl.lostGuard("uniform3i", if (@hasDecl(Impl, "uniform3i")) Impl.uniform3i else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const uniform3iv = bridge.function(Impl.lostGuard("uniform3iv", if (@hasDecl(Impl, "uniform3iv")) Impl.uniform3iv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform4f = bridge.function(Impl.lostGuard("uniform4f", if (@hasDecl(Impl, "uniform4f")) Impl.uniform4f else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib4fv = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const uniform4fv = bridge.function(Impl.lostGuard("uniform4fv", if (@hasDecl(Impl, "uniform4fv")) Impl.uniform4fv else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribPointer = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const uniform4i = bridge.function(Impl.lostGuard("uniform4i", if (@hasDecl(Impl, "uniform4i")) Impl.uniform4i else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 5 });
+        pub const uniform4iv = bridge.function(Impl.lostGuard("uniform4iv", if (@hasDecl(Impl, "uniform4iv")) Impl.uniform4iv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniformMatrix2fv = bridge.function(Impl.lostGuard("uniformMatrix2fv", if (@hasDecl(Impl, "uniformMatrix2fv")) Impl.uniformMatrix2fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix3fv = bridge.function(Impl.lostGuard("uniformMatrix3fv", if (@hasDecl(Impl, "uniformMatrix3fv")) Impl.uniformMatrix3fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix4fv = bridge.function(Impl.lostGuard("uniformMatrix4fv", if (@hasDecl(Impl, "uniformMatrix4fv")) Impl.uniformMatrix4fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const vertexAttrib1f = bridge.function(Impl.lostGuard("vertexAttrib1f", if (@hasDecl(Impl, "vertexAttrib1f")) Impl.vertexAttrib1f else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib1fv = bridge.function(Impl.lostGuard("vertexAttrib1fv", if (@hasDecl(Impl, "vertexAttrib1fv")) Impl.vertexAttrib1fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib2f = bridge.function(Impl.lostGuard("vertexAttrib2f", if (@hasDecl(Impl, "vertexAttrib2f")) Impl.vertexAttrib2f else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const vertexAttrib2fv = bridge.function(Impl.lostGuard("vertexAttrib2fv", if (@hasDecl(Impl, "vertexAttrib2fv")) Impl.vertexAttrib2fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib3f = bridge.function(Impl.lostGuard("vertexAttrib3f", if (@hasDecl(Impl, "vertexAttrib3f")) Impl.vertexAttrib3f else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const vertexAttrib3fv = bridge.function(Impl.lostGuard("vertexAttrib3fv", if (@hasDecl(Impl, "vertexAttrib3fv")) Impl.vertexAttrib3fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib4f = bridge.function(Impl.lostGuard("vertexAttrib4f", if (@hasDecl(Impl, "vertexAttrib4f")) Impl.vertexAttrib4f else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 5 });
+        pub const vertexAttrib4fv = bridge.function(Impl.lostGuard("vertexAttrib4fv", if (@hasDecl(Impl, "vertexAttrib4fv")) Impl.vertexAttrib4fv else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttribPointer = bridge.function(Impl.lostGuard("vertexAttribPointer", if (@hasDecl(Impl, "vertexAttribPointer")) Impl.vertexAttribPointer else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const viewport = bridge.function(struct {
+        }.f), .{ .length = 6 });
+        pub const viewport = bridge.function(Impl.lostGuard("viewport", if (@hasDecl(Impl, "viewport")) Impl.viewport else struct {
             fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const drawingBufferFormat = bridge.accessor(Impl.get_drawingBufferFormat, null, .{});
+        pub const RGB8 = bridge.property(0x8051, .{ .template = true });
+        pub const RGBA8 = bridge.property(0x8058, .{ .template = true });
+        pub const drawingBufferStorage = bridge.function(Impl.lostGuard("drawingBufferStorage", if (@hasDecl(Impl, "drawingBufferStorage")) Impl.drawingBufferStorage else struct {
+            fn f(_: *WebGLRenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const makeXRCompatible = bridge.function(if (@hasDecl(Impl, "makeXRCompatible")) Impl.makeXRCompatible else struct {
+            fn f(_: *WebGLRenderingContext, frame: *Frame) js.Promise {
+                return frame.js.local.?.rejectPromise(.{ .dom_exception = .{ .err = error.InvalidStateError } });
+            }
         }.f, .{});
     };
 }
 
-pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type) type {
+pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type, comptime Impl: type) type {
     return struct {
         pub const bridge = js.Bridge(WebGL2RenderingContext);
         pub const Meta = struct {
@@ -2039,6 +2206,11 @@ pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type) type {
             pub var class_id: bridge.ClassId = undefined;
         };
 
+        pub const canvas = bridge.accessor(Impl.get_canvas, null, .{});
+        pub const drawingBufferWidth = bridge.accessor(Impl.get_drawingBufferWidth, null, .{});
+        pub const drawingBufferHeight = bridge.accessor(Impl.get_drawingBufferHeight, null, .{});
+        pub const drawingBufferColorSpace = bridge.accessor(Impl.get_drawingBufferColorSpace, Impl.set_drawingBufferColorSpace, .{});
+        pub const unpackColorSpace = bridge.accessor(Impl.get_unpackColorSpace, Impl.set_unpackColorSpace, .{});
         pub const DEPTH_BUFFER_BIT = bridge.property(0x00000100, .{ .template = true });
         pub const STENCIL_BUFFER_BIT = bridge.property(0x00000400, .{ .template = true });
         pub const COLOR_BUFFER_BIT = bridge.property(0x00004000, .{ .template = true });
@@ -2088,6 +2260,7 @@ pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type) type {
         pub const FRONT = bridge.property(0x0404, .{ .template = true });
         pub const BACK = bridge.property(0x0405, .{ .template = true });
         pub const FRONT_AND_BACK = bridge.property(0x0408, .{ .template = true });
+        pub const TEXTURE_2D = bridge.property(0x0DE1, .{ .template = true });
         pub const CULL_FACE = bridge.property(0x0B44, .{ .template = true });
         pub const BLEND = bridge.property(0x0BE2, .{ .template = true });
         pub const DITHER = bridge.property(0x0BD0, .{ .template = true });
@@ -2217,7 +2390,6 @@ pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type) type {
         pub const TEXTURE_MIN_FILTER = bridge.property(0x2801, .{ .template = true });
         pub const TEXTURE_WRAP_S = bridge.property(0x2802, .{ .template = true });
         pub const TEXTURE_WRAP_T = bridge.property(0x2803, .{ .template = true });
-        pub const TEXTURE_2D = bridge.property(0x0DE1, .{ .template = true });
         pub const TEXTURE = bridge.property(0x1702, .{ .template = true });
         pub const TEXTURE_CUBE_MAP = bridge.property(0x8513, .{ .template = true });
         pub const TEXTURE_BINDING_CUBE_MAP = bridge.property(0x8514, .{ .template = true });
@@ -2299,7 +2471,6 @@ pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type) type {
         pub const RENDERBUFFER = bridge.property(0x8D41, .{ .template = true });
         pub const RGBA4 = bridge.property(0x8056, .{ .template = true });
         pub const RGB5_A1 = bridge.property(0x8057, .{ .template = true });
-        pub const RGBA8 = bridge.property(0x8058, .{ .template = true });
         pub const RGB565 = bridge.property(0x8D62, .{ .template = true });
         pub const DEPTH_COMPONENT16 = bridge.property(0x81A5, .{ .template = true });
         pub const STENCIL_INDEX8 = bridge.property(0x8D48, .{ .template = true });
@@ -2348,6 +2519,7 @@ pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type) type {
         pub const STENCIL = bridge.property(0x1802, .{ .template = true });
         pub const RED = bridge.property(0x1903, .{ .template = true });
         pub const RGB8 = bridge.property(0x8051, .{ .template = true });
+        pub const RGBA8 = bridge.property(0x8058, .{ .template = true });
         pub const RGB10_A2 = bridge.property(0x8059, .{ .template = true });
         pub const TEXTURE_BINDING_3D = bridge.property(0x806A, .{ .template = true });
         pub const UNPACK_SKIP_IMAGES = bridge.property(0x806D, .{ .template = true });
@@ -2598,752 +2770,810 @@ pub fn WebGL2RenderingContextApi(comptime WebGL2RenderingContext: type) type {
         pub const TEXTURE_IMMUTABLE_LEVELS = bridge.property(0x82DF, .{ .template = true });
         pub const TIMEOUT_IGNORED = bridge.property(-1, .{ .template = true });
         pub const MAX_CLIENT_WAIT_TIMEOUT_WEBGL = bridge.property(0x9247, .{ .template = true });
-
-        pub const canvas = bridge.accessor(WebGL2RenderingContext.get_canvas, null, .{});
-        pub const drawingBufferWidth = bridge.accessor(WebGL2RenderingContext.get_drawingBufferWidth, null, .{});
-        pub const drawingBufferHeight = bridge.accessor(WebGL2RenderingContext.get_drawingBufferHeight, null, .{});
-        pub const drawingBufferFormat = bridge.accessor(WebGL2RenderingContext.get_drawingBufferFormat, null, .{});
-        pub const drawingBufferColorSpace = bridge.accessor(WebGL2RenderingContext.get_drawingBufferColorSpace, WebGL2RenderingContext.set_drawingBufferColorSpace, .{});
-        pub const unpackColorSpace = bridge.accessor(WebGL2RenderingContext.get_unpackColorSpace, WebGL2RenderingContext.set_unpackColorSpace, .{});
-
-        pub const activeTexture = bridge.function(struct {
+        pub const activeTexture = bridge.function(Impl.lostGuard("activeTexture", if (@hasDecl(Impl, "activeTexture")) Impl.activeTexture else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const attachShader = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const attachShader = bridge.function(Impl.lostGuard("attachShader", if (@hasDecl(Impl, "attachShader")) Impl.attachShader else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const beginQuery = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const beginQuery = bridge.function(Impl.lostGuard("beginQuery", if (@hasDecl(Impl, "beginQuery")) Impl.beginQuery else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const beginTransformFeedback = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const beginTransformFeedback = bridge.function(Impl.lostGuard("beginTransformFeedback", if (@hasDecl(Impl, "beginTransformFeedback")) Impl.beginTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const bindAttribLocation = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const bindAttribLocation = bridge.function(Impl.lostGuard("bindAttribLocation", if (@hasDecl(Impl, "bindAttribLocation")) Impl.bindAttribLocation else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindBuffer = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindBufferBase = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const bindBufferBase = bridge.function(Impl.lostGuard("bindBufferBase", if (@hasDecl(Impl, "bindBufferBase")) Impl.bindBufferBase else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindBufferRange = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const bindBufferRange = bridge.function(Impl.lostGuard("bindBufferRange", if (@hasDecl(Impl, "bindBufferRange")) Impl.bindBufferRange else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const bindRenderbuffer = bridge.function(Impl.lostGuard("bindRenderbuffer", if (@hasDecl(Impl, "bindRenderbuffer")) Impl.bindRenderbuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const bindSampler = bridge.function(Impl.lostGuard("bindSampler", if (@hasDecl(Impl, "bindSampler")) Impl.bindSampler else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindSampler = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const bindTransformFeedback = bridge.function(Impl.lostGuard("bindTransformFeedback", if (@hasDecl(Impl, "bindTransformFeedback")) Impl.bindTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindTexture = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindTransformFeedback = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bindVertexArray = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const bindVertexArray = bridge.function(Impl.lostGuard("bindVertexArray", if (@hasDecl(Impl, "bindVertexArray")) Impl.bindVertexArray else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const blendColor = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const blendColor = bridge.function(Impl.lostGuard("blendColor", if (@hasDecl(Impl, "blendColor")) Impl.blendColor else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendEquation = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const blendEquation = bridge.function(Impl.lostGuard("blendEquation", if (@hasDecl(Impl, "blendEquation")) Impl.blendEquation else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const blendEquationSeparate = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const blendEquationSeparate = bridge.function(Impl.lostGuard("blendEquationSeparate", if (@hasDecl(Impl, "blendEquationSeparate")) Impl.blendEquationSeparate else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendFunc = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const blendFunc = bridge.function(Impl.lostGuard("blendFunc", if (@hasDecl(Impl, "blendFunc")) Impl.blendFunc else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blendFuncSeparate = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const blendFuncSeparate = bridge.function(Impl.lostGuard("blendFuncSeparate", if (@hasDecl(Impl, "blendFuncSeparate")) Impl.blendFuncSeparate else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const blitFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const blitFramebuffer = bridge.function(Impl.lostGuard("blitFramebuffer", if (@hasDecl(Impl, "blitFramebuffer")) Impl.blitFramebuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bufferData = bridge.function(struct {
+        }.f), .{ .length = 10 });
+        pub const bufferData = bridge.function(Impl.lostGuard("bufferData", if (@hasDecl(Impl, "bufferData")) Impl.bufferData else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const bufferSubData = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const bufferSubData = bridge.function(Impl.lostGuard("bufferSubData", if (@hasDecl(Impl, "bufferSubData")) Impl.bufferSubData else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const checkFramebufferStatus = bridge.function(WebGL2RenderingContext.checkFramebufferStatus, .{});
-        pub const clear = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const checkFramebufferStatus = bridge.function(Impl.lostGuard("checkFramebufferStatus", if (@hasDecl(Impl, "checkFramebufferStatus")) Impl.checkFramebufferStatus else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 1 });
+        pub const clientWaitSync = bridge.function(Impl.lostGuard("clientWaitSync", if (@hasDecl(Impl, "clientWaitSync")) Impl.clientWaitSync else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 3 });
+        pub const compileShader = bridge.function(Impl.lostGuard("compileShader", if (@hasDecl(Impl, "compileShader")) Impl.compileShader else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const clearBufferfi = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const clearBufferfv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const clearBufferiv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const clearBufferuiv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const clearColor = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const clearDepth = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const clearStencil = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const clientWaitSync = bridge.function(WebGL2RenderingContext.clientWaitSync, .{});
-        pub const colorMask = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const compileShader = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const compressedTexImage2D = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const compressedTexImage2D = bridge.function(Impl.lostGuard("compressedTexImage2D", if (@hasDecl(Impl, "compressedTexImage2D")) Impl.compressedTexImage2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const compressedTexImage3D = bridge.function(struct {
+        }.f), .{ .length = 7 });
+        pub const compressedTexImage3D = bridge.function(Impl.lostGuard("compressedTexImage3D", if (@hasDecl(Impl, "compressedTexImage3D")) Impl.compressedTexImage3D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const compressedTexSubImage2D = bridge.function(struct {
+        }.f), .{ .length = 8 });
+        pub const compressedTexSubImage2D = bridge.function(Impl.lostGuard("compressedTexSubImage2D", if (@hasDecl(Impl, "compressedTexSubImage2D")) Impl.compressedTexSubImage2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const compressedTexSubImage3D = bridge.function(struct {
+        }.f), .{ .length = 8 });
+        pub const compressedTexSubImage3D = bridge.function(Impl.lostGuard("compressedTexSubImage3D", if (@hasDecl(Impl, "compressedTexSubImage3D")) Impl.compressedTexSubImage3D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const copyBufferSubData = bridge.function(struct {
+        }.f), .{ .length = 10 });
+        pub const copyBufferSubData = bridge.function(Impl.lostGuard("copyBufferSubData", if (@hasDecl(Impl, "copyBufferSubData")) Impl.copyBufferSubData else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const copyTexImage2D = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const copyTexImage2D = bridge.function(Impl.lostGuard("copyTexImage2D", if (@hasDecl(Impl, "copyTexImage2D")) Impl.copyTexImage2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const copyTexSubImage2D = bridge.function(struct {
+        }.f), .{ .length = 8 });
+        pub const copyTexSubImage2D = bridge.function(Impl.lostGuard("copyTexSubImage2D", if (@hasDecl(Impl, "copyTexSubImage2D")) Impl.copyTexSubImage2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const copyTexSubImage3D = bridge.function(struct {
+        }.f), .{ .length = 8 });
+        pub const copyTexSubImage3D = bridge.function(Impl.lostGuard("copyTexSubImage3D", if (@hasDecl(Impl, "copyTexSubImage3D")) Impl.copyTexSubImage3D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const createBuffer = bridge.function(struct {
+        }.f), .{ .length = 9 });
+        pub const createBuffer = bridge.function(Impl.lostGuard("createBuffer", if (@hasDecl(Impl, "createBuffer")) Impl.createBuffer else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLBuffer {
                 return frame._factory.create(WebGLBuffer{});
             }
-        }.f, .{});
-        pub const createFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createFramebuffer = bridge.function(Impl.lostGuard("createFramebuffer", if (@hasDecl(Impl, "createFramebuffer")) Impl.createFramebuffer else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLFramebuffer {
                 return frame._factory.create(WebGLFramebuffer{});
             }
-        }.f, .{});
-        pub const createProgram = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createProgram = bridge.function(Impl.lostGuard("createProgram", if (@hasDecl(Impl, "createProgram")) Impl.createProgram else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLProgram {
                 return frame._factory.create(WebGLProgram{});
             }
-        }.f, .{});
-        pub const createQuery = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createQuery = bridge.function(Impl.lostGuard("createQuery", if (@hasDecl(Impl, "createQuery")) Impl.createQuery else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLQuery {
                 return frame._factory.create(WebGLQuery{});
             }
-        }.f, .{});
-        pub const createRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createRenderbuffer = bridge.function(Impl.lostGuard("createRenderbuffer", if (@hasDecl(Impl, "createRenderbuffer")) Impl.createRenderbuffer else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLRenderbuffer {
                 return frame._factory.create(WebGLRenderbuffer{});
             }
-        }.f, .{});
-        pub const createSampler = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createSampler = bridge.function(Impl.lostGuard("createSampler", if (@hasDecl(Impl, "createSampler")) Impl.createSampler else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLSampler {
                 return frame._factory.create(WebGLSampler{});
             }
-        }.f, .{});
-        pub const createShader = bridge.function(WebGL2RenderingContext.createShader, .{});
-        pub const createTexture = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createShader = bridge.function(Impl.lostGuard("createShader", if (@hasDecl(Impl, "createShader")) Impl.createShader else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, frame: *Frame) !*WebGLShader {
+                return frame._factory.create(WebGLShader{});
+            }
+        }.f), .{ .length = 1 });
+        pub const createTexture = bridge.function(Impl.lostGuard("createTexture", if (@hasDecl(Impl, "createTexture")) Impl.createTexture else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLTexture {
                 return frame._factory.create(WebGLTexture{});
             }
-        }.f, .{});
-        pub const createTransformFeedback = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createTransformFeedback = bridge.function(Impl.lostGuard("createTransformFeedback", if (@hasDecl(Impl, "createTransformFeedback")) Impl.createTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLTransformFeedback {
                 return frame._factory.create(WebGLTransformFeedback{});
             }
-        }.f, .{});
-        pub const createVertexArray = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const createVertexArray = bridge.function(Impl.lostGuard("createVertexArray", if (@hasDecl(Impl, "createVertexArray")) Impl.createVertexArray else struct {
             fn f(_: *WebGL2RenderingContext, frame: *Frame) !*WebGLVertexArrayObject {
                 return frame._factory.create(WebGLVertexArrayObject{});
             }
-        }.f, .{});
-        pub const cullFace = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const cullFace = bridge.function(Impl.lostGuard("cullFace", if (@hasDecl(Impl, "cullFace")) Impl.cullFace else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteBuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteBuffer = bridge.function(Impl.lostGuard("deleteBuffer", if (@hasDecl(Impl, "deleteBuffer")) Impl.deleteBuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteFramebuffer = bridge.function(Impl.lostGuard("deleteFramebuffer", if (@hasDecl(Impl, "deleteFramebuffer")) Impl.deleteFramebuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteProgram = bridge.function(Impl.lostGuard("deleteProgram", if (@hasDecl(Impl, "deleteProgram")) Impl.deleteProgram else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteQuery = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteQuery = bridge.function(Impl.lostGuard("deleteQuery", if (@hasDecl(Impl, "deleteQuery")) Impl.deleteQuery else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteRenderbuffer = bridge.function(Impl.lostGuard("deleteRenderbuffer", if (@hasDecl(Impl, "deleteRenderbuffer")) Impl.deleteRenderbuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteSampler = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteSampler = bridge.function(Impl.lostGuard("deleteSampler", if (@hasDecl(Impl, "deleteSampler")) Impl.deleteSampler else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteShader = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteShader = bridge.function(Impl.lostGuard("deleteShader", if (@hasDecl(Impl, "deleteShader")) Impl.deleteShader else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteSync = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteSync = bridge.function(Impl.lostGuard("deleteSync", if (@hasDecl(Impl, "deleteSync")) Impl.deleteSync else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteTexture = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteTexture = bridge.function(Impl.lostGuard("deleteTexture", if (@hasDecl(Impl, "deleteTexture")) Impl.deleteTexture else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteTransformFeedback = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteTransformFeedback = bridge.function(Impl.lostGuard("deleteTransformFeedback", if (@hasDecl(Impl, "deleteTransformFeedback")) Impl.deleteTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const deleteVertexArray = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const deleteVertexArray = bridge.function(Impl.lostGuard("deleteVertexArray", if (@hasDecl(Impl, "deleteVertexArray")) Impl.deleteVertexArray else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const depthFunc = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const depthFunc = bridge.function(Impl.lostGuard("depthFunc", if (@hasDecl(Impl, "depthFunc")) Impl.depthFunc else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const depthMask = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const depthMask = bridge.function(Impl.lostGuard("depthMask", if (@hasDecl(Impl, "depthMask")) Impl.depthMask else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const depthRange = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const depthRange = bridge.function(Impl.lostGuard("depthRange", if (@hasDecl(Impl, "depthRange")) Impl.depthRange else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const detachShader = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const detachShader = bridge.function(Impl.lostGuard("detachShader", if (@hasDecl(Impl, "detachShader")) Impl.detachShader else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const disable = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const disable = bridge.function(Impl.lostGuard("disable", if (@hasDecl(Impl, "disable")) Impl.disable else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const disableVertexAttribArray = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const drawArrays = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawArraysInstanced = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const drawArraysInstanced = bridge.function(Impl.lostGuard("drawArraysInstanced", if (@hasDecl(Impl, "drawArraysInstanced")) Impl.drawArraysInstanced else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawBuffers = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const drawElements = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawElementsInstanced = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const drawElementsInstanced = bridge.function(Impl.lostGuard("drawElementsInstanced", if (@hasDecl(Impl, "drawElementsInstanced")) Impl.drawElementsInstanced else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawRangeElements = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const drawRangeElements = bridge.function(Impl.lostGuard("drawRangeElements", if (@hasDecl(Impl, "drawRangeElements")) Impl.drawRangeElements else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const drawingBufferStorage = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const enable = bridge.function(struct {
+        }.f), .{ .length = 6 });
+        pub const enable = bridge.function(Impl.lostGuard("enable", if (@hasDecl(Impl, "enable")) Impl.enable else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const enableVertexAttribArray = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const endQuery = bridge.function(Impl.lostGuard("endQuery", if (@hasDecl(Impl, "endQuery")) Impl.endQuery else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const endQuery = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const endTransformFeedback = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const endTransformFeedback = bridge.function(Impl.lostGuard("endTransformFeedback", if (@hasDecl(Impl, "endTransformFeedback")) Impl.endTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext) void {}
-        }.f, .{});
-        pub const fenceSync = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const fenceSync = bridge.function(Impl.lostGuard("fenceSync", if (@hasDecl(Impl, "fenceSync")) Impl.fenceSync else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, frame: *Frame) !*WebGLSync {
                 return frame._factory.create(WebGLSync{});
             }
-        }.f, .{});
-        pub const finish = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const finish = bridge.function(Impl.lostGuard("finish", if (@hasDecl(Impl, "finish")) Impl.finish else struct {
             fn f(_: *WebGL2RenderingContext) void {}
-        }.f, .{});
-        pub const flush = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const flush = bridge.function(Impl.lostGuard("flush", if (@hasDecl(Impl, "flush")) Impl.flush else struct {
             fn f(_: *WebGL2RenderingContext) void {}
-        }.f, .{});
-        pub const framebufferRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const framebufferRenderbuffer = bridge.function(Impl.lostGuard("framebufferRenderbuffer", if (@hasDecl(Impl, "framebufferRenderbuffer")) Impl.framebufferRenderbuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const framebufferTexture2D = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const framebufferTexture2D = bridge.function(Impl.lostGuard("framebufferTexture2D", if (@hasDecl(Impl, "framebufferTexture2D")) Impl.framebufferTexture2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const framebufferTextureLayer = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const framebufferTextureLayer = bridge.function(Impl.lostGuard("framebufferTextureLayer", if (@hasDecl(Impl, "framebufferTextureLayer")) Impl.framebufferTextureLayer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const frontFace = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const frontFace = bridge.function(Impl.lostGuard("frontFace", if (@hasDecl(Impl, "frontFace")) Impl.frontFace else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const generateMipmap = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const generateMipmap = bridge.function(Impl.lostGuard("generateMipmap", if (@hasDecl(Impl, "generateMipmap")) Impl.generateMipmap else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const getActiveAttrib = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const getActiveAttrib = bridge.function(Impl.lostGuard("getActiveAttrib", if (@hasDecl(Impl, "getActiveAttrib")) Impl.getActiveAttrib else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getActiveUniform = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const getActiveUniform = bridge.function(Impl.lostGuard("getActiveUniform", if (@hasDecl(Impl, "getActiveUniform")) Impl.getActiveUniform else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getActiveUniformBlockName = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const getActiveUniformBlockName = bridge.function(Impl.lostGuard("getActiveUniformBlockName", if (@hasDecl(Impl, "getActiveUniformBlockName")) Impl.getActiveUniformBlockName else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getActiveUniformBlockParameter = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const getActiveUniformBlockParameter = bridge.function(Impl.lostGuard("getActiveUniformBlockParameter", if (@hasDecl(Impl, "getActiveUniformBlockParameter")) Impl.getActiveUniformBlockParameter else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getActiveUniforms = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const getActiveUniforms = bridge.function(Impl.lostGuard("getActiveUniforms", if (@hasDecl(Impl, "getActiveUniforms")) Impl.getActiveUniforms else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) ?u32 {
                 return null;
             }
-        }.f, .{});
-        pub const getAttachedShaders = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const getAttachedShaders = bridge.function(Impl.lostGuard("getAttachedShaders", if (@hasDecl(Impl, "getAttachedShaders")) Impl.getAttachedShaders else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) []const i32 {
                 return &.{};
             }
-        }.f, .{});
-        pub const getAttribLocation = bridge.function(WebGL2RenderingContext.getAttribLocation, .{});
-        pub const getBufferParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getBufferSubData = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const getContextAttributes = bridge.function(WebGL2RenderingContext.getContextAttributes, .{});
-        pub const getError = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext) i64 {
-                return 0;
-            }
-        }.f, .{});
-        pub const getExtension = bridge.function(WebGL2RenderingContext.getExtension, .{});
-        pub const getFragDataLocation = bridge.function(WebGL2RenderingContext.getFragDataLocation, .{});
-        pub const getFramebufferAttachmentParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getIndexedParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getInternalformatParameter = bridge.function(WebGL2RenderingContext.getInternalformatParameter, .{});
-        pub const getParameter = bridge.function(WebGL2RenderingContext.getParameter, .{});
-        pub const getProgramInfoLog = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) []const u8 {
-                return "";
-            }
-        }.f, .{});
-        pub const getProgramParameter = bridge.function(WebGL2RenderingContext.getProgramParameter, .{});
-        pub const getQuery = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getQueryParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getRenderbufferParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getSamplerParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getShaderInfoLog = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) []const u8 {
-                return "";
-            }
-        }.f, .{});
-        pub const getShaderParameter = bridge.function(WebGL2RenderingContext.getShaderParameter, .{});
-        pub const getShaderPrecisionFormat = bridge.function(WebGL2RenderingContext.getShaderPrecisionFormat, .{});
-        pub const getShaderSource = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value) []const u8 {
-                return "";
-            }
-        }.f, .{});
-        pub const getSupportedExtensions = bridge.function(WebGL2RenderingContext.getSupportedExtensions, .{});
-        pub const getSyncParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getTexParameter = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getTransformFeedbackVarying = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getUniform = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getUniformBlockIndex = bridge.function(WebGL2RenderingContext.getUniformBlockIndex, .{});
-        pub const getUniformIndices = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) []const i32 {
-                return &.{};
-            }
-        }.f, .{});
-        pub const getUniformLocation = bridge.function(WebGL2RenderingContext.getUniformLocation, .{});
-        pub const getVertexAttrib = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
-                return null;
-            }
-        }.f, .{});
-        pub const getVertexAttribOffset = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const getAttribLocation = bridge.function(Impl.lostGuard("getAttribLocation", if (@hasDecl(Impl, "getAttribLocation")) Impl.getAttribLocation else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) i64 {
                 return 0;
             }
-        }.f, .{});
-        pub const hint = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const getBufferParameter = bridge.function(Impl.lostGuard("getBufferParameter", if (@hasDecl(Impl, "getBufferParameter")) Impl.getBufferParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getBufferSubData = bridge.function(Impl.lostGuard("getBufferSubData", if (@hasDecl(Impl, "getBufferSubData")) Impl.getBufferSubData else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const getContextAttributes = bridge.function(Impl.lostGuard("getContextAttributes", if (@hasDecl(Impl, "getContextAttributes")) Impl.getContextAttributes else struct {
+            fn f(_: *WebGL2RenderingContext) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 0 });
+        pub const getError = bridge.function(Impl.lostGuard("getError", if (@hasDecl(Impl, "getError")) Impl.getError else struct {
+            fn f(_: *WebGL2RenderingContext) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 0 });
+        pub const getExtension = bridge.function(Impl.lostGuard("getExtension", if (@hasDecl(Impl, "getExtension")) Impl.getExtension else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 1 });
+        pub const getFragDataLocation = bridge.function(Impl.lostGuard("getFragDataLocation", if (@hasDecl(Impl, "getFragDataLocation")) Impl.getFragDataLocation else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 2 });
+        pub const getFramebufferAttachmentParameter = bridge.function(Impl.lostGuard("getFramebufferAttachmentParameter", if (@hasDecl(Impl, "getFramebufferAttachmentParameter")) Impl.getFramebufferAttachmentParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 3 });
+        pub const getIndexedParameter = bridge.function(Impl.lostGuard("getIndexedParameter", if (@hasDecl(Impl, "getIndexedParameter")) Impl.getIndexedParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getInternalformatParameter = bridge.function(Impl.lostGuard("getInternalformatParameter", if (@hasDecl(Impl, "getInternalformatParameter")) Impl.getInternalformatParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 3 });
+        pub const getParameter = bridge.function(Impl.lostGuard("getParameter", if (@hasDecl(Impl, "getParameter")) Impl.getParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 1 });
+        pub const getProgramInfoLog = bridge.function(Impl.lostGuard("getProgramInfoLog", if (@hasDecl(Impl, "getProgramInfoLog")) Impl.getProgramInfoLog else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) []const u8 {
+                return "";
+            }
+        }.f), .{ .length = 1 });
+        pub const getProgramParameter = bridge.function(Impl.lostGuard("getProgramParameter", if (@hasDecl(Impl, "getProgramParameter")) Impl.getProgramParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getQuery = bridge.function(Impl.lostGuard("getQuery", if (@hasDecl(Impl, "getQuery")) Impl.getQuery else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getQueryParameter = bridge.function(Impl.lostGuard("getQueryParameter", if (@hasDecl(Impl, "getQueryParameter")) Impl.getQueryParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getRenderbufferParameter = bridge.function(Impl.lostGuard("getRenderbufferParameter", if (@hasDecl(Impl, "getRenderbufferParameter")) Impl.getRenderbufferParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getSamplerParameter = bridge.function(Impl.lostGuard("getSamplerParameter", if (@hasDecl(Impl, "getSamplerParameter")) Impl.getSamplerParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getShaderInfoLog = bridge.function(Impl.lostGuard("getShaderInfoLog", if (@hasDecl(Impl, "getShaderInfoLog")) Impl.getShaderInfoLog else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) []const u8 {
+                return "";
+            }
+        }.f), .{ .length = 1 });
+        pub const getShaderParameter = bridge.function(Impl.lostGuard("getShaderParameter", if (@hasDecl(Impl, "getShaderParameter")) Impl.getShaderParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getShaderPrecisionFormat = bridge.function(Impl.lostGuard("getShaderPrecisionFormat", if (@hasDecl(Impl, "getShaderPrecisionFormat")) Impl.getShaderPrecisionFormat else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getShaderSource = bridge.function(Impl.lostGuard("getShaderSource", if (@hasDecl(Impl, "getShaderSource")) Impl.getShaderSource else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) []const u8 {
+                return "";
+            }
+        }.f), .{ .length = 1 });
+        pub const getSupportedExtensions = bridge.function(Impl.lostGuard("getSupportedExtensions", if (@hasDecl(Impl, "getSupportedExtensions")) Impl.getSupportedExtensions else struct {
+            fn f(_: *WebGL2RenderingContext) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 0 });
+        pub const getSyncParameter = bridge.function(Impl.lostGuard("getSyncParameter", if (@hasDecl(Impl, "getSyncParameter")) Impl.getSyncParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getTexParameter = bridge.function(Impl.lostGuard("getTexParameter", if (@hasDecl(Impl, "getTexParameter")) Impl.getTexParameter else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getTransformFeedbackVarying = bridge.function(Impl.lostGuard("getTransformFeedbackVarying", if (@hasDecl(Impl, "getTransformFeedbackVarying")) Impl.getTransformFeedbackVarying else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getUniform = bridge.function(Impl.lostGuard("getUniform", if (@hasDecl(Impl, "getUniform")) Impl.getUniform else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getUniformBlockIndex = bridge.function(Impl.lostGuard("getUniformBlockIndex", if (@hasDecl(Impl, "getUniformBlockIndex")) Impl.getUniformBlockIndex else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 2 });
+        pub const getUniformIndices = bridge.function(Impl.lostGuard("getUniformIndices", if (@hasDecl(Impl, "getUniformIndices")) Impl.getUniformIndices else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) []const i32 {
+                return &.{};
+            }
+        }.f), .{ .length = 2 });
+        pub const getUniformLocation = bridge.function(Impl.lostGuard("getUniformLocation", if (@hasDecl(Impl, "getUniformLocation")) Impl.getUniformLocation else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getVertexAttrib = bridge.function(Impl.lostGuard("getVertexAttrib", if (@hasDecl(Impl, "getVertexAttrib")) Impl.getVertexAttrib else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) ?u32 {
+                return null;
+            }
+        }.f), .{ .length = 2 });
+        pub const getVertexAttribOffset = bridge.function(Impl.lostGuard("getVertexAttribOffset", if (@hasDecl(Impl, "getVertexAttribOffset")) Impl.getVertexAttribOffset else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) i64 {
+                return 0;
+            }
+        }.f), .{ .length = 2 });
+        pub const hint = bridge.function(Impl.lostGuard("hint", if (@hasDecl(Impl, "hint")) Impl.hint else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const invalidateFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const invalidateFramebuffer = bridge.function(Impl.lostGuard("invalidateFramebuffer", if (@hasDecl(Impl, "invalidateFramebuffer")) Impl.invalidateFramebuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const invalidateSubFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const invalidateSubFramebuffer = bridge.function(Impl.lostGuard("invalidateSubFramebuffer", if (@hasDecl(Impl, "invalidateSubFramebuffer")) Impl.invalidateSubFramebuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const isBuffer = bridge.function(struct {
+        }.f), .{ .length = 6 });
+        pub const isBuffer = bridge.function(Impl.lostGuard("isBuffer", if (@hasDecl(Impl, "isBuffer")) Impl.isBuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isContextLost = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isContextLost = bridge.function(Impl.lostGuard("isContextLost", if (@hasDecl(Impl, "isContextLost")) Impl.isContextLost else struct {
             fn f(_: *WebGL2RenderingContext) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isEnabled = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const isEnabled = bridge.function(Impl.lostGuard("isEnabled", if (@hasDecl(Impl, "isEnabled")) Impl.isEnabled else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isFramebuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isFramebuffer = bridge.function(Impl.lostGuard("isFramebuffer", if (@hasDecl(Impl, "isFramebuffer")) Impl.isFramebuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isProgram = bridge.function(Impl.lostGuard("isProgram", if (@hasDecl(Impl, "isProgram")) Impl.isProgram else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isQuery = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isQuery = bridge.function(Impl.lostGuard("isQuery", if (@hasDecl(Impl, "isQuery")) Impl.isQuery else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isRenderbuffer = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isRenderbuffer = bridge.function(Impl.lostGuard("isRenderbuffer", if (@hasDecl(Impl, "isRenderbuffer")) Impl.isRenderbuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isSampler = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isSampler = bridge.function(Impl.lostGuard("isSampler", if (@hasDecl(Impl, "isSampler")) Impl.isSampler else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isShader = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isShader = bridge.function(Impl.lostGuard("isShader", if (@hasDecl(Impl, "isShader")) Impl.isShader else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isSync = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isSync = bridge.function(Impl.lostGuard("isSync", if (@hasDecl(Impl, "isSync")) Impl.isSync else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isTexture = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isTexture = bridge.function(Impl.lostGuard("isTexture", if (@hasDecl(Impl, "isTexture")) Impl.isTexture else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isTransformFeedback = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isTransformFeedback = bridge.function(Impl.lostGuard("isTransformFeedback", if (@hasDecl(Impl, "isTransformFeedback")) Impl.isTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const isVertexArray = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const isVertexArray = bridge.function(Impl.lostGuard("isVertexArray", if (@hasDecl(Impl, "isVertexArray")) Impl.isVertexArray else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) bool {
                 return false;
             }
-        }.f, .{});
-        pub const lineWidth = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const lineWidth = bridge.function(Impl.lostGuard("lineWidth", if (@hasDecl(Impl, "lineWidth")) Impl.lineWidth else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const linkProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const linkProgram = bridge.function(Impl.lostGuard("linkProgram", if (@hasDecl(Impl, "linkProgram")) Impl.linkProgram else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const pauseTransformFeedback = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const pauseTransformFeedback = bridge.function(Impl.lostGuard("pauseTransformFeedback", if (@hasDecl(Impl, "pauseTransformFeedback")) Impl.pauseTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext) void {}
-        }.f, .{});
-        pub const pixelStorei = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const pixelStorei = bridge.function(Impl.lostGuard("pixelStorei", if (@hasDecl(Impl, "pixelStorei")) Impl.pixelStorei else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const polygonOffset = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const polygonOffset = bridge.function(Impl.lostGuard("polygonOffset", if (@hasDecl(Impl, "polygonOffset")) Impl.polygonOffset else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const readBuffer = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const readBuffer = bridge.function(Impl.lostGuard("readBuffer", if (@hasDecl(Impl, "readBuffer")) Impl.readBuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const readPixels = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const readPixels = bridge.function(Impl.lostGuard("readPixels", if (@hasDecl(Impl, "readPixels")) Impl.readPixels else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const renderbufferStorage = bridge.function(struct {
+        }.f), .{ .length = 7 });
+        pub const renderbufferStorage = bridge.function(Impl.lostGuard("renderbufferStorage", if (@hasDecl(Impl, "renderbufferStorage")) Impl.renderbufferStorage else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const renderbufferStorageMultisample = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const renderbufferStorageMultisample = bridge.function(Impl.lostGuard("renderbufferStorageMultisample", if (@hasDecl(Impl, "renderbufferStorageMultisample")) Impl.renderbufferStorageMultisample else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const resumeTransformFeedback = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const resumeTransformFeedback = bridge.function(Impl.lostGuard("resumeTransformFeedback", if (@hasDecl(Impl, "resumeTransformFeedback")) Impl.resumeTransformFeedback else struct {
             fn f(_: *WebGL2RenderingContext) void {}
-        }.f, .{});
-        pub const sampleCoverage = bridge.function(struct {
+        }.f), .{ .length = 0 });
+        pub const sampleCoverage = bridge.function(Impl.lostGuard("sampleCoverage", if (@hasDecl(Impl, "sampleCoverage")) Impl.sampleCoverage else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const samplerParameterf = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const samplerParameterf = bridge.function(Impl.lostGuard("samplerParameterf", if (@hasDecl(Impl, "samplerParameterf")) Impl.samplerParameterf else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const samplerParameteri = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const samplerParameteri = bridge.function(Impl.lostGuard("samplerParameteri", if (@hasDecl(Impl, "samplerParameteri")) Impl.samplerParameteri else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const scissor = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const shaderSource = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const shaderSource = bridge.function(Impl.lostGuard("shaderSource", if (@hasDecl(Impl, "shaderSource")) Impl.shaderSource else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilFunc = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const stencilFunc = bridge.function(Impl.lostGuard("stencilFunc", if (@hasDecl(Impl, "stencilFunc")) Impl.stencilFunc else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilFuncSeparate = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const stencilFuncSeparate = bridge.function(Impl.lostGuard("stencilFuncSeparate", if (@hasDecl(Impl, "stencilFuncSeparate")) Impl.stencilFuncSeparate else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilMask = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const stencilMask = bridge.function(Impl.lostGuard("stencilMask", if (@hasDecl(Impl, "stencilMask")) Impl.stencilMask else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilMaskSeparate = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const stencilMaskSeparate = bridge.function(Impl.lostGuard("stencilMaskSeparate", if (@hasDecl(Impl, "stencilMaskSeparate")) Impl.stencilMaskSeparate else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilOp = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const stencilOp = bridge.function(Impl.lostGuard("stencilOp", if (@hasDecl(Impl, "stencilOp")) Impl.stencilOp else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const stencilOpSeparate = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const stencilOpSeparate = bridge.function(Impl.lostGuard("stencilOpSeparate", if (@hasDecl(Impl, "stencilOpSeparate")) Impl.stencilOpSeparate else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texImage2D = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const texImage2D = bridge.function(Impl.lostGuard("texImage2D", if (@hasDecl(Impl, "texImage2D")) Impl.texImage2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texImage3D = bridge.function(struct {
+        }.f), .{ .length = 6 });
+        pub const texImage3D = bridge.function(Impl.lostGuard("texImage3D", if (@hasDecl(Impl, "texImage3D")) Impl.texImage3D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texParameterf = bridge.function(struct {
+        }.f), .{ .length = 10 });
+        pub const texParameterf = bridge.function(Impl.lostGuard("texParameterf", if (@hasDecl(Impl, "texParameterf")) Impl.texParameterf else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texParameteri = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const texParameteri = bridge.function(Impl.lostGuard("texParameteri", if (@hasDecl(Impl, "texParameteri")) Impl.texParameteri else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texStorage2D = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const texStorage2D = bridge.function(Impl.lostGuard("texStorage2D", if (@hasDecl(Impl, "texStorage2D")) Impl.texStorage2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texStorage3D = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const texStorage3D = bridge.function(Impl.lostGuard("texStorage3D", if (@hasDecl(Impl, "texStorage3D")) Impl.texStorage3D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texSubImage2D = bridge.function(struct {
+        }.f), .{ .length = 6 });
+        pub const texSubImage2D = bridge.function(Impl.lostGuard("texSubImage2D", if (@hasDecl(Impl, "texSubImage2D")) Impl.texSubImage2D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const texSubImage3D = bridge.function(struct {
+        }.f), .{ .length = 7 });
+        pub const texSubImage3D = bridge.function(Impl.lostGuard("texSubImage3D", if (@hasDecl(Impl, "texSubImage3D")) Impl.texSubImage3D else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const transformFeedbackVaryings = bridge.function(struct {
+        }.f), .{ .length = 11 });
+        pub const transformFeedbackVaryings = bridge.function(Impl.lostGuard("transformFeedbackVaryings", if (@hasDecl(Impl, "transformFeedbackVaryings")) Impl.transformFeedbackVaryings else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1f = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const uniform1ui = bridge.function(Impl.lostGuard("uniform1ui", if (@hasDecl(Impl, "uniform1ui")) Impl.uniform1ui else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1i = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1iv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1ui = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform1uiv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2f = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const uniform2ui = bridge.function(Impl.lostGuard("uniform2ui", if (@hasDecl(Impl, "uniform2ui")) Impl.uniform2ui else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2i = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2iv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2ui = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform2uiv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3f = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const uniform3ui = bridge.function(Impl.lostGuard("uniform3ui", if (@hasDecl(Impl, "uniform3ui")) Impl.uniform3ui else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3i = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3iv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3ui = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform3uiv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4f = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const uniform4ui = bridge.function(Impl.lostGuard("uniform4ui", if (@hasDecl(Impl, "uniform4ui")) Impl.uniform4ui else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4i = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4iv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4ui = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniform4uiv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformBlockBinding = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const uniformBlockBinding = bridge.function(Impl.lostGuard("uniformBlockBinding", if (@hasDecl(Impl, "uniformBlockBinding")) Impl.uniformBlockBinding else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix2fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix2x3fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix2x4fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix3fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix3x2fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix3x4fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix4fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix4x2fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const uniformMatrix4x3fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const useProgram = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const useProgram = bridge.function(Impl.lostGuard("useProgram", if (@hasDecl(Impl, "useProgram")) Impl.useProgram else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const validateProgram = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const validateProgram = bridge.function(Impl.lostGuard("validateProgram", if (@hasDecl(Impl, "validateProgram")) Impl.validateProgram else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib1f = bridge.function(struct {
+        }.f), .{ .length = 1 });
+        pub const vertexAttribDivisor = bridge.function(Impl.lostGuard("vertexAttribDivisor", if (@hasDecl(Impl, "vertexAttribDivisor")) Impl.vertexAttribDivisor else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib1fv = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib2f = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const vertexAttribI4i = bridge.function(Impl.lostGuard("vertexAttribI4i", if (@hasDecl(Impl, "vertexAttribI4i")) Impl.vertexAttribI4i else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 5 });
+        pub const vertexAttribI4ui = bridge.function(Impl.lostGuard("vertexAttribI4ui", if (@hasDecl(Impl, "vertexAttribI4ui")) Impl.vertexAttribI4ui else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 5 });
+        pub const vertexAttribIPointer = bridge.function(Impl.lostGuard("vertexAttribIPointer", if (@hasDecl(Impl, "vertexAttribIPointer")) Impl.vertexAttribIPointer else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 5 });
+        pub const waitSync = bridge.function(Impl.lostGuard("waitSync", if (@hasDecl(Impl, "waitSync")) Impl.waitSync else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib2fv = bridge.function(struct {
+        }.f), .{ .length = 3 });
+        pub const bindBuffer = bridge.function(Impl.lostGuard("bindBuffer", if (@hasDecl(Impl, "bindBuffer")) Impl.bindBuffer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib3f = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const bindFramebuffer = bridge.function(Impl.lostGuard("bindFramebuffer", if (@hasDecl(Impl, "bindFramebuffer")) Impl.bindFramebuffer else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const bindTexture = bridge.function(Impl.lostGuard("bindTexture", if (@hasDecl(Impl, "bindTexture")) Impl.bindTexture else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const clear = bridge.function(Impl.lostGuard("clear", if (@hasDecl(Impl, "clear")) Impl.clear else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const clearBufferfi = bridge.function(Impl.lostGuard("clearBufferfi", if (@hasDecl(Impl, "clearBufferfi")) Impl.clearBufferfi else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib3fv = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const clearBufferfv = bridge.function(Impl.lostGuard("clearBufferfv", if (@hasDecl(Impl, "clearBufferfv")) Impl.clearBufferfv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const clearBufferiv = bridge.function(Impl.lostGuard("clearBufferiv", if (@hasDecl(Impl, "clearBufferiv")) Impl.clearBufferiv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const clearBufferuiv = bridge.function(Impl.lostGuard("clearBufferuiv", if (@hasDecl(Impl, "clearBufferuiv")) Impl.clearBufferuiv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const clearColor = bridge.function(Impl.lostGuard("clearColor", if (@hasDecl(Impl, "clearColor")) Impl.clearColor else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const clearDepth = bridge.function(Impl.lostGuard("clearDepth", if (@hasDecl(Impl, "clearDepth")) Impl.clearDepth else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const clearStencil = bridge.function(Impl.lostGuard("clearStencil", if (@hasDecl(Impl, "clearStencil")) Impl.clearStencil else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const colorMask = bridge.function(Impl.lostGuard("colorMask", if (@hasDecl(Impl, "colorMask")) Impl.colorMask else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const disableVertexAttribArray = bridge.function(Impl.lostGuard("disableVertexAttribArray", if (@hasDecl(Impl, "disableVertexAttribArray")) Impl.disableVertexAttribArray else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const drawArrays = bridge.function(Impl.lostGuard("drawArrays", if (@hasDecl(Impl, "drawArrays")) Impl.drawArrays else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const drawBuffers = bridge.function(Impl.lostGuard("drawBuffers", if (@hasDecl(Impl, "drawBuffers")) Impl.drawBuffers else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const drawElements = bridge.function(Impl.lostGuard("drawElements", if (@hasDecl(Impl, "drawElements")) Impl.drawElements else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const enableVertexAttribArray = bridge.function(Impl.lostGuard("enableVertexAttribArray", if (@hasDecl(Impl, "enableVertexAttribArray")) Impl.enableVertexAttribArray else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value) void {}
+        }.f), .{ .length = 1 });
+        pub const scissor = bridge.function(Impl.lostGuard("scissor", if (@hasDecl(Impl, "scissor")) Impl.scissor else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const uniform1f = bridge.function(Impl.lostGuard("uniform1f", if (@hasDecl(Impl, "uniform1f")) Impl.uniform1f else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib4f = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const uniform1fv = bridge.function(Impl.lostGuard("uniform1fv", if (@hasDecl(Impl, "uniform1fv")) Impl.uniform1fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform1i = bridge.function(Impl.lostGuard("uniform1i", if (@hasDecl(Impl, "uniform1i")) Impl.uniform1i else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform1iv = bridge.function(Impl.lostGuard("uniform1iv", if (@hasDecl(Impl, "uniform1iv")) Impl.uniform1iv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform1uiv = bridge.function(Impl.lostGuard("uniform1uiv", if (@hasDecl(Impl, "uniform1uiv")) Impl.uniform1uiv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform2f = bridge.function(Impl.lostGuard("uniform2f", if (@hasDecl(Impl, "uniform2f")) Impl.uniform2f else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniform2fv = bridge.function(Impl.lostGuard("uniform2fv", if (@hasDecl(Impl, "uniform2fv")) Impl.uniform2fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform2i = bridge.function(Impl.lostGuard("uniform2i", if (@hasDecl(Impl, "uniform2i")) Impl.uniform2i else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniform2iv = bridge.function(Impl.lostGuard("uniform2iv", if (@hasDecl(Impl, "uniform2iv")) Impl.uniform2iv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform2uiv = bridge.function(Impl.lostGuard("uniform2uiv", if (@hasDecl(Impl, "uniform2uiv")) Impl.uniform2uiv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform3f = bridge.function(Impl.lostGuard("uniform3f", if (@hasDecl(Impl, "uniform3f")) Impl.uniform3f else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const uniform3fv = bridge.function(Impl.lostGuard("uniform3fv", if (@hasDecl(Impl, "uniform3fv")) Impl.uniform3fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform3i = bridge.function(Impl.lostGuard("uniform3i", if (@hasDecl(Impl, "uniform3i")) Impl.uniform3i else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const uniform3iv = bridge.function(Impl.lostGuard("uniform3iv", if (@hasDecl(Impl, "uniform3iv")) Impl.uniform3iv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform3uiv = bridge.function(Impl.lostGuard("uniform3uiv", if (@hasDecl(Impl, "uniform3uiv")) Impl.uniform3uiv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const uniform4f = bridge.function(Impl.lostGuard("uniform4f", if (@hasDecl(Impl, "uniform4f")) Impl.uniform4f else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttrib4fv = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const uniform4fv = bridge.function(Impl.lostGuard("uniform4fv", if (@hasDecl(Impl, "uniform4fv")) Impl.uniform4fv else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribDivisor = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribI4i = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const uniform4i = bridge.function(Impl.lostGuard("uniform4i", if (@hasDecl(Impl, "uniform4i")) Impl.uniform4i else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribI4iv = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const uniform4iv = bridge.function(Impl.lostGuard("uniform4iv", if (@hasDecl(Impl, "uniform4iv")) Impl.uniform4iv else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribI4ui = bridge.function(struct {
-            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribI4uiv = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const uniform4uiv = bridge.function(Impl.lostGuard("uniform4uiv", if (@hasDecl(Impl, "uniform4uiv")) Impl.uniform4uiv else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribIPointer = bridge.function(struct {
+        }.f), .{ .length = 2 });
+        pub const uniformMatrix2fv = bridge.function(Impl.lostGuard("uniformMatrix2fv", if (@hasDecl(Impl, "uniformMatrix2fv")) Impl.uniformMatrix2fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix2x3fv = bridge.function(Impl.lostGuard("uniformMatrix2x3fv", if (@hasDecl(Impl, "uniformMatrix2x3fv")) Impl.uniformMatrix2x3fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix2x4fv = bridge.function(Impl.lostGuard("uniformMatrix2x4fv", if (@hasDecl(Impl, "uniformMatrix2x4fv")) Impl.uniformMatrix2x4fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix3fv = bridge.function(Impl.lostGuard("uniformMatrix3fv", if (@hasDecl(Impl, "uniformMatrix3fv")) Impl.uniformMatrix3fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix3x2fv = bridge.function(Impl.lostGuard("uniformMatrix3x2fv", if (@hasDecl(Impl, "uniformMatrix3x2fv")) Impl.uniformMatrix3x2fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix3x4fv = bridge.function(Impl.lostGuard("uniformMatrix3x4fv", if (@hasDecl(Impl, "uniformMatrix3x4fv")) Impl.uniformMatrix3x4fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix4fv = bridge.function(Impl.lostGuard("uniformMatrix4fv", if (@hasDecl(Impl, "uniformMatrix4fv")) Impl.uniformMatrix4fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix4x2fv = bridge.function(Impl.lostGuard("uniformMatrix4x2fv", if (@hasDecl(Impl, "uniformMatrix4x2fv")) Impl.uniformMatrix4x2fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const uniformMatrix4x3fv = bridge.function(Impl.lostGuard("uniformMatrix4x3fv", if (@hasDecl(Impl, "uniformMatrix4x3fv")) Impl.uniformMatrix4x3fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const vertexAttrib1f = bridge.function(Impl.lostGuard("vertexAttrib1f", if (@hasDecl(Impl, "vertexAttrib1f")) Impl.vertexAttrib1f else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib1fv = bridge.function(Impl.lostGuard("vertexAttrib1fv", if (@hasDecl(Impl, "vertexAttrib1fv")) Impl.vertexAttrib1fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib2f = bridge.function(Impl.lostGuard("vertexAttrib2f", if (@hasDecl(Impl, "vertexAttrib2f")) Impl.vertexAttrib2f else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const vertexAttrib2fv = bridge.function(Impl.lostGuard("vertexAttrib2fv", if (@hasDecl(Impl, "vertexAttrib2fv")) Impl.vertexAttrib2fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib3f = bridge.function(Impl.lostGuard("vertexAttrib3f", if (@hasDecl(Impl, "vertexAttrib3f")) Impl.vertexAttrib3f else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 4 });
+        pub const vertexAttrib3fv = bridge.function(Impl.lostGuard("vertexAttrib3fv", if (@hasDecl(Impl, "vertexAttrib3fv")) Impl.vertexAttrib3fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttrib4f = bridge.function(Impl.lostGuard("vertexAttrib4f", if (@hasDecl(Impl, "vertexAttrib4f")) Impl.vertexAttrib4f else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const vertexAttribPointer = bridge.function(struct {
+        }.f), .{ .length = 5 });
+        pub const vertexAttrib4fv = bridge.function(Impl.lostGuard("vertexAttrib4fv", if (@hasDecl(Impl, "vertexAttrib4fv")) Impl.vertexAttrib4fv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttribI4iv = bridge.function(Impl.lostGuard("vertexAttribI4iv", if (@hasDecl(Impl, "vertexAttribI4iv")) Impl.vertexAttribI4iv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttribI4uiv = bridge.function(Impl.lostGuard("vertexAttribI4uiv", if (@hasDecl(Impl, "vertexAttribI4uiv")) Impl.vertexAttribI4uiv else struct {
+            fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 2 });
+        pub const vertexAttribPointer = bridge.function(Impl.lostGuard("vertexAttribPointer", if (@hasDecl(Impl, "vertexAttribPointer")) Impl.vertexAttribPointer else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const viewport = bridge.function(struct {
+        }.f), .{ .length = 6 });
+        pub const viewport = bridge.function(Impl.lostGuard("viewport", if (@hasDecl(Impl, "viewport")) Impl.viewport else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value, _: js.Value) void {}
-        }.f, .{});
-        pub const waitSync = bridge.function(struct {
+        }.f), .{ .length = 4 });
+        pub const drawingBufferFormat = bridge.accessor(Impl.get_drawingBufferFormat, null, .{});
+        pub const drawingBufferStorage = bridge.function(Impl.lostGuard("drawingBufferStorage", if (@hasDecl(Impl, "drawingBufferStorage")) Impl.drawingBufferStorage else struct {
             fn f(_: *WebGL2RenderingContext, _: js.Value, _: js.Value, _: js.Value) void {}
+        }.f), .{ .length = 3 });
+        pub const makeXRCompatible = bridge.function(if (@hasDecl(Impl, "makeXRCompatible")) Impl.makeXRCompatible else struct {
+            fn f(_: *WebGL2RenderingContext, frame: *Frame) js.Promise {
+                return frame.js.local.?.rejectPromise(.{ .dom_exception = .{ .err = error.InvalidStateError } });
+            }
         }.f, .{});
     };
 }

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="testing.js"></script>
+
+<script id=shape>
+  {
+    testing.expectEqual('[object TrustedTypePolicyFactory]', Object.prototype.toString.call(trustedTypes));
+    testing.expectTrue(trustedTypes === window.trustedTypes);
+    testing.expectEqual(['emptyHTML', 'emptyScript', 'defaultPolicy', 'createPolicy', 'getAttributeType', 'getPropertyType', 'getTypeMapping', 'isHTML', 'isScript', 'isScriptURL', 'constructor'],
+      Object.getOwnPropertyNames(TrustedTypePolicyFactory.prototype));
+    testing.expectEqual(['name', 'createHTML', 'createScript', 'createScriptURL', 'constructor'], Object.getOwnPropertyNames(TrustedTypePolicy.prototype));
+    testing.expectEqual(['toJSON', 'toString', 'constructor'], Object.getOwnPropertyNames(TrustedHTML.prototype));
+    testing.expectEqual([1, 2, 2, 1, 1], [trustedTypes.createPolicy.length, trustedTypes.getAttributeType.length, trustedTypes.getPropertyType.length, trustedTypes.isHTML.length, TrustedTypePolicy.prototype.createHTML.length]);
+    testing.expectError("TypeError: Failed to construct 'TrustedHTML': Illegal constructor", () => new TrustedHTML());
+    const keys = Object.keys(window);
+    testing.expectEqual(keys.indexOf('performance') + 1, keys.indexOf('trustedTypes'));
+  }
+</script>
+
+<script id=policies>
+  {
+    const p = trustedTypes.createPolicy('a', {createHTML: (s, x, y) => s + '|' + x + '|' + y, createScriptURL: (s) => s});
+    const h = p.createHTML('x', 1, 2);
+    testing.expectEqual('x|1|2', String(h));
+    testing.expectEqual('"x|1|2"', JSON.stringify(h));
+    testing.expectTrue(h instanceof TrustedHTML);
+    testing.expectEqual('[object TrustedHTML]', Object.prototype.toString.call(h));
+    testing.expectFalse(p.createHTML('q') === p.createHTML('q'));
+    testing.expectEqual('a', p.name);
+    testing.expectEqual('{}', JSON.stringify(p));
+    testing.expectTrue(trustedTypes.isHTML(h));
+    testing.expectFalse(trustedTypes.isHTML('x|1|2'));
+    testing.expectFalse(trustedTypes.isScriptURL(h));
+    testing.expectTrue(trustedTypes.isScriptURL(p.createScriptURL('u')));
+    testing.expectError("TypeError: Failed to execute 'createScript' on 'TrustedTypePolicy': Policy a's TrustedTypePolicyOptions did not specify a 'createScript' member.", () => p.createScript('x'));
+
+    // repeats are allowed, except for "default"
+    testing.expectFalse(trustedTypes.createPolicy('a', {}) === p);
+    testing.expectEqual(null, trustedTypes.defaultPolicy);
+    const d = trustedTypes.createPolicy('default', {});
+    testing.expectTrue(trustedTypes.defaultPolicy === d);
+    testing.expectError('TypeError: Failed to execute \'createPolicy\' on \'TrustedTypePolicyFactory\': Policy with name "default" already exists.', () => trustedTypes.createPolicy('default', {}));
+
+    testing.expectEqual('', String(trustedTypes.createPolicy('n', {createHTML: () => null}).createHTML('q')));
+    testing.expectEqual('obj', String(trustedTypes.createPolicy('o', {createHTML: () => ({toString() { return 'obj'; }})}).createHTML('q')));
+    testing.expectError('RangeError: boom', () => trustedTypes.createPolicy('t', {createHTML: () => { throw new RangeError('boom'); }}).createHTML('q'));
+    testing.expectError("TypeError: Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': The provided value is not of type 'TrustedTypePolicyOptions'.", () => trustedTypes.createPolicy('b', 5));
+    testing.expectError("TypeError: Failed to execute 'createPolicy' on 'TrustedTypePolicyFactory': Failed to read the 'createHTML' property from 'TrustedTypePolicyOptions': The given value is not a function.", () => trustedTypes.createPolicy('c', {createHTML: 5}));
+    testing.expectEqual('e', trustedTypes.createPolicy('e', null).name);
+
+    testing.expectEqual('', String(trustedTypes.emptyHTML));
+    testing.expectTrue(trustedTypes.emptyHTML === trustedTypes.emptyHTML);
+    testing.expectTrue(trustedTypes.isScript(trustedTypes.emptyScript));
+  }
+</script>
+
+<script id=types>
+  {
+    const a = (...args) => trustedTypes.getAttributeType(...args);
+    testing.expectEqual('TrustedScriptURL', a('script', 'src'));
+    testing.expectEqual('TrustedScriptURL', a('SCRIPT', 'SRC'));
+    testing.expectEqual('TrustedHTML', a('iframe', 'srcdoc'));
+    testing.expectEqual('TrustedScript', a('div', 'onclick'));
+    testing.expectEqual('TrustedScript', a('div', 'ONCLICK'));
+    testing.expectEqual('TrustedScript', a('div', 'onclick', 'http://www.w3.org/2000/svg'));
+    testing.expectEqual(null, a('div', 'onclick', '', 'x'));
+    testing.expectEqual(null, a('div', 'onfoo'));
+    testing.expectEqual(null, a('div', 'id'));
+    testing.expectEqual(null, a('script', 'href'));
+    testing.expectEqual(null, a('script', 'src', 'http://www.w3.org/2000/svg'));
+    testing.expectEqual('TrustedScriptURL', a('script', 'href', 'http://www.w3.org/2000/svg'));
+    testing.expectEqual('TrustedScriptURL', a('script', 'href', 'http://www.w3.org/2000/svg', 'http://www.w3.org/1999/xlink'));
+    testing.expectEqual('TrustedScriptURL', a('object', 'codebase'));
+
+    const p = (...args) => trustedTypes.getPropertyType(...args);
+    testing.expectEqual('TrustedHTML', p('div', 'innerHTML'));
+    testing.expectEqual('TrustedHTML', p('DIV', 'outerHTML'));
+    testing.expectEqual('TrustedHTML', p('div', 'innerHTML', 'http://www.w3.org/2000/svg'));
+    testing.expectEqual('TrustedScript', p('script', 'textContent'));
+    testing.expectEqual('TrustedScriptURL', p('object', 'codeBase'));
+    testing.expectEqual(null, p('object', 'codebase'));
+    testing.expectEqual(null, p('div', 'onclick'));
+    testing.expectEqual(null, p('script', 'href'));
+
+    const m = trustedTypes.getTypeMapping();
+    testing.expectEqual(['embed', 'iframe', 'object', 'script', '*'], Object.keys(m));
+    testing.expectEqual({codeBase: 'TrustedScriptURL', data: 'TrustedScriptURL'}, m.object.properties);
+    testing.expectEqual(361, Object.keys(m['*'].attributes).length);
+    testing.expectEqual('onabort', Object.keys(m['*'].attributes)[0]);
+    testing.expectFalse(m === trustedTypes.getTypeMapping());
+    testing.expectEqual(null, trustedTypes.getTypeMapping('http://www.w3.org/2000/svg'));
+    testing.expectEqual(5, Object.keys(trustedTypes.getTypeMapping('')).length);
+  }
+</script>
+
+<script id=sinks>
+  {
+    const p = trustedTypes.createPolicy('s', {createHTML: (s) => s, createScriptURL: (s) => s});
+    const d = document.createElement('div');
+    d.innerHTML = p.createHTML('<b>1</b>');
+    testing.expectEqual('<b>1</b>', d.innerHTML);
+    d.insertAdjacentHTML('beforeend', p.createHTML('<i>2</i>'));
+    testing.expectEqual('<b>1</b><i>2</i>', d.innerHTML);
+    const s = document.createElement('script');
+    s.src = p.createScriptURL('http://example.invalid/a.js');
+    testing.expectEqual('http://example.invalid/a.js', s.src);
+  }
+</script>
+
+<script id=eval_compiles_trusted_script>
+  {
+    // As in Chrome: eval() and Function() compile a TrustedScript's string
+    const p = trustedTypes.createPolicy('e', {createScript: (s) => s});
+    const f = eval(p.createScript('(function () { return 41 + 1 })'));
+    testing.expectEqual('function', typeof f);
+    testing.expectEqual(42, f());
+    testing.expectEqual('function', typeof (0, eval)(p.createScript('(function () {})')));
+    // A direct eval sees the caller's scope
+    const local = 7;
+    testing.expectEqual(42, eval(p.createScript('local * 6')));
+    testing.expectEqual(5, new Function(p.createScript('return 5'))());
+    // Anything else goes through unchanged
+    const o = {a: 1};
+    testing.expectTrue(eval(o) === o);
+    testing.expectEqual(5, eval(5));
+    // Only a TrustedScript is code
+    testing.expectTrue(eval(trustedTypes.emptyHTML) === trustedTypes.emptyHTML);
+    // The script's own string, whatever its toString says
+    const saved = TrustedScript.prototype.toString;
+    TrustedScript.prototype.toString = () => '99';
+    try {
+      testing.expectEqual(2, eval(p.createScript('1 + 1')));
+    } finally {
+      TrustedScript.prototype.toString = saved;
+    }
+  }
+</script>

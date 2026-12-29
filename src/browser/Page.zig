@@ -38,6 +38,9 @@ const PointList = @import("webapi/svg/PointList.zig");
 const StringList = @import("webapi/svg/StringList.zig");
 const AnimatedEnumeration = @import("webapi/svg/AnimatedEnumeration.zig");
 const AnimatedLength = @import("webapi/svg/AnimatedLength.zig");
+const StylePropertyMap = @import("webapi/css/StylePropertyMap.zig");
+const CSSPseudoElement = @import("webapi/css/CSSPseudoElement.zig");
+const ViewTransition = @import("webapi/ViewTransition.zig");
 const AnimatedNumber = @import("webapi/svg/AnimatedNumber.zig");
 const AnimatedString = @import("webapi/svg/AnimatedString.zig");
 const AnimatedTransformList = @import("webapi/svg/AnimatedTransformList.zig");
@@ -72,6 +75,10 @@ session: *Session,
 // a cached lookup on Frame 2. We picked the latter.
 dom_version: usize = 0,
 
+// Parser insertions, which leave dom_version alone (the parser caches root
+// lookups on it). Live collections check both: see treeVersion.
+parse_version: usize = 0,
+
 // Superset of dom_version that also moves for non-tree state (see
 // Frame.styleChanged); validates the StyleManager memo.
 style_version: usize = 0,
@@ -83,6 +90,10 @@ broadcast_sequence: u64 = 0,
 
 // Health signals for this Page
 status: PageStatus = .{},
+
+// The browsing context group is cross-origin isolated: its top-level document
+// sent Cross-Origin-Opener-Policy: same-origin and a Cross-Origin-Embedder-Policy.
+cross_origin_isolated: bool = false,
 
 // Entered (logScope) around any work done on this Page's behalf.
 log_context: log.PageContext,
@@ -133,6 +144,16 @@ element_class_lists: Element.ClassListLookup = .empty,
 element_rel_lists: Element.RelListLookup = .empty,
 element_part_lists: Element.PartListLookup = .empty,
 element_token_lists: Element.TokenListLookup = .empty,
+// The typed views of style declarations: attributeStyleMap, styleMap and
+// computedStyleMap(), one per declaration.
+style_property_maps: StylePropertyMap.Lookup = .empty,
+// element.pseudo(type)'s objects, one per element and type.
+pseudo_elements: CSSPseudoElement.Lookup = .empty,
+// ariaLabelledByElements and the like: the elements set from script and the
+// frozen arrays handed out.
+aria_element_lists: Element.aria_elements.Lookup = .empty,
+// Each element's active scoped view transition.
+view_transitions: ViewTransition.Lookup = .empty,
 element_shadow_roots: Element.ShadowRootLookup = .empty,
 element_scroll_positions: Element.ScrollPositionLookup = .empty,
 element_namespace_uris: Element.NamespaceUriLookup = .empty,
@@ -259,6 +280,13 @@ destroying: bool = false,
 // Emulation.setDeviceMetricsOverride) is stored on the Browser so it persists
 // across page navigations; delegate to it here, keeping a single read path for
 // every viewport consumer.
+
+// Moves whenever the tree changes, by script or by the parser: what a live
+// collection's cached length and cursor are valid for.
+pub fn treeVersion(self: *const Page) usize {
+    return self.dom_version +% self.parse_version;
+}
+
 pub fn getViewport(self: *const Page) Viewport {
     return self.session.browser.getViewport();
 }

@@ -63,22 +63,22 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(TableCell);
-    pub const scope = reflect.enumerated("scope", &.{ "row", "col", "rowgroup", "colgroup" }, .{});
-    pub const noWrap = reflect.boolean("nowrap");
-    pub const width = reflect.string("width");
-    pub const vAlign = reflect.string("valign");
-    pub const height = reflect.string("height");
-    pub const headers = reflect.string("headers");
-    pub const chOff = reflect.string("charoff");
-    pub const ch = reflect.string("char");
-    pub const bgColor = reflect.stringNullToEmpty("bgcolor");
-    pub const axis = reflect.string("axis");
-    pub const @"align" = reflect.string("align");
-    pub const abbr = reflect.string("abbr");
 
     pub const colSpan = reflect.unsignedLong("colspan", .{ .default = 1, .clamp = .{ .min = 1, .max = 1000 } });
-    pub const cellIndex = bridge.accessor(TableCell.getCellIndex, null, .{});
     pub const rowSpan = reflect.unsignedLong("rowspan", .{ .default = 1, .clamp = .{ .min = 0, .max = 65534 } });
+    pub const headers = reflect.string("headers");
+    pub const cellIndex = bridge.accessor(TableCell.getCellIndex, null, .{});
+    pub const @"align" = reflect.string("align");
+    pub const axis = reflect.string("axis");
+    pub const height = reflect.string("height");
+    pub const width = reflect.string("width");
+    pub const ch = reflect.string("char");
+    pub const chOff = reflect.string("charoff");
+    pub const noWrap = reflect.boolean("nowrap");
+    pub const vAlign = reflect.string("valign");
+    pub const bgColor = reflect.stringNullToEmpty("bgcolor");
+    pub const abbr = reflect.string("abbr");
+    pub const scope = reflect.enumerated("scope", &.{ "row", "col", "rowgroup", "colgroup" }, .{});
 };
 
 const testing = @import("../../../../testing.zig");

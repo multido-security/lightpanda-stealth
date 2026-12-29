@@ -9,5 +9,7 @@ path = "lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
+lightpanda-hint = { path = "../hint" }
 lightpanda-html5ever = { path = "../html5ever" }
 lightpanda-render = { path = "../render" }
+lightpanda-webaudio = { path = "../webaudio" }

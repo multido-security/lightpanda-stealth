@@ -182,13 +182,14 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(VideoEncoder.init, .{});
-    pub const state = bridge.accessor(VideoEncoder.getState, null, .{});
+
     pub const encodeQueueSize = bridge.accessor(VideoEncoder.getEncodeQueueSize, null, .{});
     pub const ondequeue = EventTarget.handlerAccessor(VideoEncoder, "dequeue");
+    pub const state = bridge.accessor(VideoEncoder.getState, null, .{});
+    pub const close = bridge.function(VideoEncoder.close, .{});
+    pub const isConfigSupported = bridge.function(VideoEncoder.isConfigSupported, .{ .static = true });
     pub const configure = bridge.function(VideoEncoder.configure, .{});
     pub const encode = bridge.function(VideoEncoder.encode, .{});
     pub const flush = bridge.function(VideoEncoder.flush, .{});
     pub const reset = bridge.function(VideoEncoder.reset, .{});
-    pub const close = bridge.function(VideoEncoder.close, .{});
-    pub const isConfigSupported = bridge.function(VideoEncoder.isConfigSupported, .{ .static = true });
 };

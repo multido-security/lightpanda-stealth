@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<div id=d>a <math id=m><mi mathvariant=normal>x</mi><mo>+</mo></math> b</div>
+
+<script id=mathml>
+  const math = document.getElementById('m');
+  testing.expectEqual(true, math instanceof MathMLElement);
+  testing.expectEqual(true, math instanceof Element);
+  testing.expectEqual(false, math instanceof HTMLElement);
+  testing.expectEqual('[object MathMLElement]', Object.prototype.toString.call(math));
+  testing.expectEqual('math', math.tagName);
+  testing.expectEqual('http://www.w3.org/1998/Math/MathML', math.namespaceURI);
+  testing.expectEqual('mi', math.firstChild.localName);
+  testing.expectEqual('normal', math.firstChild.getAttribute('mathvariant'));
+  testing.expectEqual(math.firstChild, document.querySelector('math > mi'));
+  testing.expectEqual('a x+ b', document.getElementById('d').innerText);
+
+  const clone = math.cloneNode(true);
+  testing.expectEqual(true, clone instanceof MathMLElement);
+  testing.expectEqual(math.outerHTML, clone.outerHTML);
+
+  const created = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'mFrac');
+  testing.expectEqual('mFrac', created.tagName);
+  testing.expectEqual(true, created instanceof MathMLElement);
+  // Without the namespace it's an unknown HTML element.
+  testing.expectEqual(true, document.createElement('math') instanceof HTMLUnknownElement);
+</script>

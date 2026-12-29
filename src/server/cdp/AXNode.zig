@@ -1211,7 +1211,7 @@ fn writeName(
     return switch (node._type) {
         .document => switch (node.subtype(DOMNode.Document)._type) {
             .html => |doc_html| {
-                try w.write(try doc_html.getTitle(frame));
+                try w.write(try DOMNode.Document.HTMLDocument.getTitle(doc_html.asDocument(), frame));
                 return .title;
             },
             else => null,

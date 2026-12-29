@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<script>
+  (async () => {
+    const fp = document.featurePolicy;
+    const q = async (name) => (await navigator.permissions.query({ name })).state;
+    parent.postMessage({
+      name: location.hash.slice(1),
+      allowed: fp.allowedFeatures(),
+      fullscreen: document.fullscreenEnabled,
+      notification: Notification.permission,
+      camera: await q('camera'),
+      clipboard: await q('clipboard-write'),
+      notifications: await q('notifications'),
+      storage: await q('storage-access'),
+      summarizer: await Summarizer.availability(),
+      camera_list: fp.getAllowlistForFeature('camera'),
+      fullscreen_list: fp.getAllowlistForFeature('fullscreen'),
+      allows: [fp.allowsFeature('fullscreen'), fp.allowsFeature('camera'), fp.allowsFeature('ch-ua')],
+    }, '*');
+  })();
+</script>

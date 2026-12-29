@@ -31,6 +31,46 @@
   testing.expectEqual(3, container.childNodes.length);
 </script>
 
+<script id=normalize_live>
+{
+  // Live ranges move into the node the others merge into (DOM normalize
+  // steps 6.1-6.4), and a live childNodes list sees the removals.
+  const t = document.createTextNode('abcdef');
+  const r = document.createRange();
+  r.setStart(t, 3);
+  r.setEnd(t, 5);
+  const p = document.createElement('p');
+  p.appendChild(t);
+  const t2 = t.splitText(2);
+  const list = p.childNodes;
+  testing.expectEqual(2, list.length);
+  testing.expectEqual([t2, 1, t2, 3], [r.startContainer, r.startOffset, r.endContainer, r.endOffset]);
+  p.normalize();
+  testing.expectEqual(1, list.length);
+  testing.expectEqual(null, t2.parentNode);
+  testing.expectEqual([t, 3, t, 5, 'de'], [r.startContainer, r.startOffset, r.endContainer, r.endOffset, r.toString()]);
+
+  // A boundary in the parent, just before a merged node, moves too.
+  const q = document.createElement('p');
+  q.append('ab', 'cd', 'ef');
+  const r2 = document.createRange();
+  r2.setStart(q, 1);
+  r2.setEnd(q, 2);
+  q.normalize();
+  testing.expectEqual([q.firstChild, 2, q.firstChild, 4], [r2.startContainer, r2.startOffset, r2.endContainer, r2.endOffset]);
+
+  // The merge is one characterData change on the node merged into.
+  const m = document.createElement('p');
+  m.append('x', 'y');
+  const mo = new MutationObserver(() => {});
+  mo.observe(m, { characterData: true, characterDataOldValue: true, childList: true, subtree: true });
+  m.normalize();
+  const recs = mo.takeRecords();
+  mo.disconnect();
+  testing.expectEqual(['characterData:x', 'childList:'], recs.map((rec) => rec.type + ':' + (rec.oldValue ?? '')));
+}
+</script>
+
 <span id=token class="token" style="color:#ce9178">&quot;puppeteer &quot;</span>
                                         <h3 id=name>Leto
                                         <!-- -->

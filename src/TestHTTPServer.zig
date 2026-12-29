@@ -211,6 +211,10 @@ fn getContentType(file_path: []const u8) []const u8 {
         return "text/javascript";
     }
 
+    if (std.mem.endsWith(u8, file_path, ".ttf")) {
+        return "font/ttf";
+    }
+
     std.debug.print("TestHTTPServer asked to serve an unknown file type: {s}\n", .{file_path});
     return "text/html";
 }

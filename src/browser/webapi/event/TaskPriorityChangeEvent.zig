@@ -40,9 +40,17 @@ const TaskPriorityChangeEventOptions = struct {
 
 const Options = Event.inheritOptions(TaskPriorityChangeEvent, TaskPriorityChangeEventOptions);
 
-pub fn init(typ: []const u8, opts_: ?Options, page: *Page) !*TaskPriorityChangeEvent {
-    // previousPriority is a required member
-    const opts = opts_ orelse return error.TypeError;
+// What a script passes: the dictionary is required, and so is its
+// previousPriority, checked here for Chrome's message.
+const ScriptOptions = Event.inheritOptions(TaskPriorityChangeEvent, struct {
+    previousPriority: ?Scheduler.Priority = null,
+});
+
+pub fn init(typ: []const u8, opts: ScriptOptions, exec: *const js.Execution) !*TaskPriorityChangeEvent {
+    if (opts.previousPriority == null) {
+        return exec.js.fail(error.TypeError, "Failed to construct 'TaskPriorityChangeEvent': Failed to read the 'previousPriority' property from 'TaskPriorityChangeEventInit': Required member is undefined.", .{});
+    }
+    const page = exec.page;
     const arena = try page.getArena(.tiny, "TaskPriorityChangeEvent");
     errdefer arena.release();
     const type_string = try String.init(arena.allocator(), typ, .{});
@@ -56,13 +64,13 @@ pub fn initTrusted(opts: Options, page: *Page) !*TaskPriorityChangeEvent {
     return initWithTrusted(arena, type_string, opts, true, page);
 }
 
-fn initWithTrusted(arena: *lp.Arena, typ: String, opts: Options, trusted: bool, page: *Page) !*TaskPriorityChangeEvent {
+fn initWithTrusted(arena: *lp.Arena, typ: String, opts: anytype, trusted: bool, page: *Page) !*TaskPriorityChangeEvent {
     const event = try page.factory.event(
         arena,
         typ,
         TaskPriorityChangeEvent{
             ._proto = undefined,
-            ._previous_priority = opts.previousPriority,
+            ._previous_priority = if (@typeInfo(@TypeOf(opts.previousPriority)) == .optional) opts.previousPriority.? else opts.previousPriority,
         },
     );
 

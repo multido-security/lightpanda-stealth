@@ -53,7 +53,8 @@ fn setScrollRestoration(self: *History, str: []const u8) void {
     }
 }
 
-pub fn pushState(self: *History, state: js.Value, _: ?[]const u8, _url: ?[]const u8) !void {
+// The unused title is a required argument, as in Chrome.
+pub fn pushState(self: *History, state: js.Value, _: js.Value, _url: ?[]const u8) !void {
     // The URL resolves against this history's document, not the caller's.
     const target = self._frame;
     const session = target._session;
@@ -90,7 +91,7 @@ pub fn pushState(self: *History, state: js.Value, _: ?[]const u8, _url: ?[]const
     }
 }
 
-fn replaceState(self: *History, state: js.Value, _: ?[]const u8, _url: ?[]const u8) !void {
+fn replaceState(self: *History, state: js.Value, _: js.Value, _url: ?[]const u8) !void {
     // The URL resolves against this history's document, not the caller's.
     const target = self._frame;
     const session = target._session;
@@ -194,11 +195,11 @@ pub const JsApi = struct {
     pub const length = bridge.accessor(History.getLength, null, .{});
     pub const scrollRestoration = bridge.accessor(History.getScrollRestoration, History.setScrollRestoration, .{});
     pub const state = bridge.accessor(History.getState, null, .{});
-    pub const pushState = bridge.function(History.pushState, .{});
-    pub const replaceState = bridge.function(History.replaceState, .{});
     pub const back = bridge.function(History.back, .{});
     pub const forward = bridge.function(History.forward, .{});
     pub const go = bridge.function(History.go, .{});
+    pub const pushState = bridge.function(History.pushState, .{});
+    pub const replaceState = bridge.function(History.replaceState, .{});
 };
 
 const testing = @import("../../testing.zig");

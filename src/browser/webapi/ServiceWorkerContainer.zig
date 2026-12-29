@@ -110,6 +110,16 @@ fn scheduleReady(self: *ServiceWorkerContainer) !void {
 pub fn register(self: *ServiceWorkerContainer, url: []const u8, options: ?RegisterOptions, frame: *Frame) !js.Promise {
     const resolver = frame.js.local.?.createPromiseResolver();
 
+    // Without --experimental-features serviceworker no worker runs: refuse the
+    // way Chrome does when its settings block ServiceWorkers.
+    if (frame._session.experimental_features.serviceworker == false) {
+        resolver.reject("ServiceWorkerContainer.register", @import("DOMException.zig").init(
+            "Failed to register a ServiceWorker: The user denied permission to use Service Worker.",
+            "SecurityError",
+        ));
+        return resolver.promise();
+    }
+
     const opts = options orelse RegisterOptions{};
     const script_url = URL.resolve(frame.local_arena, frame.base(), url, .{ .encoding = frame.charset }) catch {
         resolver.rejectError("ServiceWorkerContainer.register", .{ .type_error = "Failed to resolve script URL" });
@@ -297,13 +307,17 @@ pub const JsApi = struct {
 
     pub const controller = bridge.accessor(ServiceWorkerContainer.getController, null, .{});
     pub const ready = bridge.accessor(ServiceWorkerContainer.getReady, null, .{});
-    pub const register = bridge.function(ServiceWorkerContainer.register, .{});
-    pub const getRegistration = bridge.function(ServiceWorkerContainer.getRegistration, .{});
-    pub const getRegistrations = bridge.function(ServiceWorkerContainer.getRegistrations, .{});
-    pub const startMessages = bridge.function(ServiceWorkerContainer.startMessages, .{});
 
     // A worker has no way to reach a client yet, so the API is missing things
     // like onmessage for now
+    pub const oncontrollerchange = EventTarget.handlerAccessor(ServiceWorkerContainer, "controllerchange");
+
+    pub const onmessage = EventTarget.handlerAccessor(ServiceWorkerContainer, "message");
+    pub const onmessageerror = EventTarget.handlerAccessor(ServiceWorkerContainer, "messageerror");
+    pub const getRegistration = bridge.function(ServiceWorkerContainer.getRegistration, .{});
+    pub const getRegistrations = bridge.function(ServiceWorkerContainer.getRegistrations, .{});
+    pub const register = bridge.function(ServiceWorkerContainer.register, .{});
+    pub const startMessages = bridge.function(ServiceWorkerContainer.startMessages, .{});
 };
 
 const testing = @import("../../testing.zig");

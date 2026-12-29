@@ -2,21 +2,24 @@
 <meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
-<script id="caches_absent_without_the_flag">
-  // `caches` rides on --experimental-features serviceworker. Like
-  // navigator.serviceWorker it is absent rather than null, and only the way in
-  // is removed.
+<!-- `caches` doesn't depend on --experimental-features serviceworker: like
+     Chrome, a secure context has it. -->
+<script id="caches_present_without_the_flag" type=module>
   {
-    testing.diverges("Chrome has this enabled", () => {
-      testing.expectFalse('caches' in window);
-      testing.expectEqual(undefined, window.caches);
+    testing.expectTrue('caches' in window);
+    testing.expectEqual('[object CacheStorage]', Object.prototype.toString.call(caches));
+    const keys = Object.keys(window);
+    testing.expectEqual(keys.indexOf('onpointerrawupdate') + 1, keys.indexOf('caches'));
+    const state = await testing.async();
+    const has = await caches.has('nope');
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(false, has);
     });
-    testing.expectTrue(typeof CacheStorage === 'function');
-    testing.expectTrue(typeof Cache === 'function');
   }
 </script>
 
-<script id="caches_absent_in_a_worker" type=module>
+<script id="caches_present_in_a_worker" type=module>
   {
     const state = await testing.async();
     const worker = new Worker('./disabled-worker.js');
@@ -26,9 +29,7 @@
 
     state.resolve();
     await state.done(() => {
-      testing.diverges("Chrome has this enabled", () => {
-        testing.expectEqual(false, data.present);
-      });
+      testing.expectEqual(true, data.present);
       testing.expectEqual('function', data.constructor);
     });
   }

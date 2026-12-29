@@ -44,8 +44,9 @@
     ctx.stroke(path);
     ctx.clip(path);
     ctx.clip(path, "nonzero");
+    // A line has no inside, but its stroke covers the point (as in Chrome).
     testing.expectEqual(false, ctx.isPointInPath(path, 5, 5));
-    testing.expectEqual(false, ctx.isPointInStroke(path, 5, 5));
+    testing.expectEqual(true, ctx.isPointInStroke(path, 5, 5));
   }
 }
 </script>

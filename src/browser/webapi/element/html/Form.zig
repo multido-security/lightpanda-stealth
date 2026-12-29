@@ -352,12 +352,14 @@ pub fn getNoValidate(self: *const Form) bool {
 
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Form);
+
     pub const Meta = struct {
         pub const name = "HTMLFormElement";
         pub var class_id: bridge.ClassId = undefined;
     };
 
     pub const @"[int]" = bridge.indexed(Form.getAtIndex, null, .{ .null_as_undefined = true });
+
     pub const @"[str]" = bridge.namedIndexed(Form.namedItem, null, null, null, struct {
         fn wrap(self: *Form, field_name: []const u8, frame: *Frame) !u32 {
             if (field_name.len == 0) {
@@ -375,25 +377,25 @@ pub const JsApi = struct {
     }.wrap, .{ .null_as_undefined = true });
 
     const reflect = Element.Reflect(Form);
-    pub const encoding = reflect.enumerated("enctype", &.{ "application/x-www-form-urlencoded", "multipart/form-data", "text/plain" }, .{ .missing = "application/x-www-form-urlencoded" });
-    pub const autocomplete = reflect.enumerated("autocomplete", &.{ "on", "off" }, .{ .missing = "on" });
 
-    pub const name = reflect.string("name");
-    pub const method = bridge.accessor(Form.getMethod, Form.setMethod, .{ .ce_reactions = true });
+    pub const acceptCharset = bridge.accessor(Form.getAcceptCharset, Form.setAcceptCharset, .{ .ce_reactions = true });
     pub const action = bridge.accessor(Form.getAction, Form.setAction, .{ .ce_reactions = true });
+    pub const autocomplete = reflect.enumerated("autocomplete", &.{ "on", "off" }, .{ .missing = "on" });
+    pub const enctype = bridge.accessor(Form.getEnctype, Form.setEnctype, .{ .ce_reactions = true });
+    pub const encoding = reflect.enumerated("enctype", &.{ "application/x-www-form-urlencoded", "multipart/form-data", "text/plain" }, .{ .missing = "application/x-www-form-urlencoded" });
+    pub const method = bridge.accessor(Form.getMethod, Form.setMethod, .{ .ce_reactions = true });
+    pub const name = reflect.string("name");
+    pub const noValidate = reflect.boolean("novalidate");
     pub const target = reflect.string("target");
     pub const rel = reflect.string("rel");
     pub const relList = bridge.accessor(Form.getRelList, Form.setRelList, .{ .ce_reactions = true });
-    pub const acceptCharset = bridge.accessor(Form.getAcceptCharset, Form.setAcceptCharset, .{ .ce_reactions = true });
-    pub const enctype = bridge.accessor(Form.getEnctype, Form.setEnctype, .{ .ce_reactions = true });
-    pub const noValidate = reflect.boolean("novalidate");
-    pub const elements = bridge.accessor(Form.getElements, null, .{});
+    pub const elements = bridge.accessor(Form.getElements, null, .{ .cache = .{ .private = "elements" } });
     pub const length = bridge.accessor(Form.getLength, null, .{});
-    pub const submit = bridge.function(Form.submit, .{});
-    pub const requestSubmit = bridge.function(Form.requestSubmit, .{});
-    pub const reset = bridge.function(Form.reset, .{ .ce_reactions = true });
     pub const checkValidity = bridge.function(Form.checkValidity, .{});
     pub const reportValidity = bridge.function(Form.reportValidity, .{});
+    pub const requestSubmit = bridge.function(Form.requestSubmit, .{});
+    pub const reset = bridge.function(Form.reset, .{ .ce_reactions = true });
+    pub const submit = bridge.function(Form.submit, .{});
 };
 
 const testing = @import("../../../../testing.zig");

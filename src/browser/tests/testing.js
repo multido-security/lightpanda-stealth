@@ -333,7 +333,14 @@
   const IS_TEST_RUNNER = window.navigator.userAgent.startsWith("Lightpanda/")
     || window.navigator.userAgent.endsWith(" internal-tester");
 
+  // Like Chrome, Lightpanda only exposes SharedArrayBuffer to cross-origin
+  // isolated pages, which it never serves. Tests reach the constructor
+  // through a shared memory's buffer.
+  const SharedArrayBufferCtor = typeof WebAssembly === 'undefined' ? undefined
+    : new WebAssembly.Memory({ initial: 0, maximum: 1, shared: true }).buffer.constructor;
+
   window.testing = {
+    SharedArrayBuffer: SharedArrayBufferCtor,
     fail: fail,
     async: async,
     diverges: diverges,

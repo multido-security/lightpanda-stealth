@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<meta charset=utf-8>
 <meta name=lp-mode content=test>
 <script src="../testing.js"></script>
 
@@ -74,5 +75,71 @@
     testing.expectError("SyntaxError", () => container.querySelector('[x=a\\\rb]'));
     testing.expectError("SyntaxError", () => container.querySelector('[x=a\\\fb]'));
     testing.expectError("SyntaxError", () => container.querySelector('[x=\\\n]'));
+}
+</script>
+
+<script id="chrome_grammar">
+{
+    const container = $('#container');
+    // Pseudo-classes Chrome parses for states we never enter match nothing.
+    for (const pc of [':autofill', ':-webkit-autofill', ':fullscreen', ':user-invalid', ':user-valid',
+                      ':interest-source', ':active-view-transition', ':picture-in-picture', ':host',
+                      ':host(div)', ':host-context(div)', ':active-view-transition-type(a, b)', ':window-inactive']) {
+        testing.expectEqual(null, container.querySelector(pc));
+        testing.expectEqual(true, CSS.supports('selector(' + pc + ')'));
+    }
+    testing.expectEqual(true, CSS.supports('selector(:host::before)'));
+
+    // Blink takes one identifier in :lang(), the i flag only, and no :has()
+    // inside :has().
+    testing.expectError("SyntaxError", () => container.querySelector(':lang("en")'));
+    testing.expectError("SyntaxError", () => container.querySelector(':lang(en, fr)'));
+    testing.expectError("SyntaxError", () => container.querySelector('[a="b" s]'));
+    testing.expectError("SyntaxError", () => container.querySelector('div:has(:has(p))'));
+    testing.expectError("SyntaxError", () => container.querySelector('div:has(:is(:has(p)))'));
+    testing.expectError("SyntaxError", () => container.querySelector('a|b'));
+
+    // Namespace prefixes, and the nesting selector as :scope.
+    testing.expectEqual(container.querySelector('*'), container.querySelector('*|*'));
+    testing.expectEqual(null, container.querySelector('|p'));
+    testing.expectEqual(container.querySelector('p'), container.querySelector('& p'));
+
+    // CSS.supports() doesn't parse forgivingly, and an unknown -webkit-
+    // pseudo-element parses but isn't supported.
+    testing.expectEqual(false, CSS.supports('selector(:is())'));
+    testing.expectEqual(false, CSS.supports('selector(:is(::before))'));
+    testing.expectEqual(null, container.querySelector('div::-webkit-details-marker'));
+    testing.expectEqual(false, CSS.supports('selector(div::-webkit-details-marker)'));
+    testing.expectEqual(true, CSS.supports('selector(div::-webkit-scrollbar-thumb)'));
+    testing.expectEqual(true, CSS.supports('selector(::scroll-button(left))'));
+}
+</script>
+
+<details id=d1 open><summary>s</summary></details>
+<details id=d2><summary>s</summary></details>
+<div dir=rtl><span id=r>x</span><span id=l dir=ltr>y</span><bdi id=a dir=auto>שלום</bdi></div>
+<script id="state_open_dir">
+{
+    testing.expectEqual('d1', document.querySelector('details:open').id);
+    testing.expectEqual(1, document.querySelectorAll('details:open').length);
+    testing.expectEqual(true, $('#r').matches(':dir(rtl)'));
+    testing.expectEqual(false, $('#r').matches(':dir(ltr)'));
+    testing.expectEqual(true, $('#l').matches(':dir(ltr)'));
+    testing.expectEqual(true, $('#a').matches(':dir(rtl)'));
+    testing.expectEqual(false, $('#r').matches(':dir(foo)'));
+
+    class StatefulEl extends HTMLElement {
+        constructor() { super(); this.internals = this.attachInternals(); }
+    }
+    customElements.define('stateful-el', StatefulEl);
+    const el = document.createElement('stateful-el');
+    document.body.appendChild(el);
+    testing.expectEqual(false, el.matches(':state(on)'));
+    el.internals.states.add('on');
+    testing.expectEqual(true, el.matches(':state(on)'));
+    testing.expectEqual(false, el.matches(':state(off)'));
+    el.internals.states.delete('on');
+    testing.expectEqual(false, el.matches(':state(on)'));
+    el.remove();
 }
 </script>

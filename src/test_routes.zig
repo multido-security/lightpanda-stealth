@@ -207,6 +207,18 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
+    if (std.mem.eql(u8, path, "/src/browser/tests/net/client_hints.html")) {
+        return req.respond(@embedFile("browser/tests/net/client_hints.html"), .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html" },
+                // Google sends one header per hint.
+                .{ .name = "Accept-CH", .value = "Sec-CH-Prefers-Color-Scheme" },
+                .{ .name = "Accept-CH", .value = "Downlink, RTT" },
+                .{ .name = "Accept-CH", .value = "Sec-CH-UA-Bitness" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/xhr/json")) {
         return req.respond("{\"over\":\"9000!!!\",\"updated_at\":1765867200000}", .{
             .extra_headers = &.{
@@ -230,6 +242,25 @@ pub fn handle(req: *std.http.Server.Request) !void {
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "text/javascript" },
                 .{ .name = "Timing-Allow-Origin", .value = "https://example.com, *" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/resource-timing/server-timing")) {
+        return req.respond("window.__rt_server_timing = true;", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/javascript" },
+                .{ .name = "Server-Timing", .value = "cfL4;desc=\"?proto=TCP&rtt=12\", miss, db;dur=53.2;desc=x;dur=99" },
+                .{ .name = "Server-Timing", .value = "total;dur=\"7.5\";desc=\"say \\\"hi\\\"\"" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/server-timing/document")) {
+        return req.respond("<html><body>timed</body></html>", .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html" },
+                .{ .name = "Server-Timing", .value = "chlray;desc=\"a70f\"" },
             },
         });
     }
@@ -410,6 +441,35 @@ pub fn handle(req: *std.http.Server.Request) !void {
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
                 .{ .name = "x-vercel-mitigated", .value = "challenge" },
+            },
+        });
+    }
+
+    // A Cloudflare managed challenge: the widget iframe's URL carries the
+    // markers Turnstile.findCheckbox looks for. Checking its box passes the
+    // challenge with `?then=pass`; otherwise the page reloads into the same
+    // challenge, as Cloudflare does for a session it does not trust.
+    if (std.mem.startsWith(u8, path, "/challenge/cloudflare")) {
+        return req.respond(
+            \\<!DOCTYPE html><title>Just a moment...</title>
+            \\<iframe src="/src/browser/tests/turnstile/widget.html?challenges.cloudflare.com"></iframe>
+            \\<script>
+            \\// With ?then=pass-moved the pointer must also have crossed this page
+            \\// on its way to the widget, as Cloudflare's page records.
+            \\let moves = 0;
+            \\addEventListener('pointermove', (e) => { if (e.isTrusted) moves++; }, { capture: true, passive: true });
+            \\function solved() {
+            \\  const pass = location.search === '?then=pass' || (location.search === '?then=pass-moved' && moves > 0);
+            \\  if (pass) location.href = '/src/browser/tests/turnstile/passed.html';
+            \\  else location.reload();
+            \\}
+            \\</script>
+        , .{
+            .status = .forbidden,
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
+                .{ .name = "Cache-Control", .value = "no-store" },
+                .{ .name = "cf-mitigated", .value = "challenge" },
             },
         });
     }

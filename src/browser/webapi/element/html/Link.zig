@@ -147,6 +147,12 @@ pub fn linkAddedCallback(self: *Link, frame: *Frame) !void {
                 return;
             }
         }
+        if (std.ascii.eqlIgnoreCase(as, "image")) {
+            if (Frame.resource_load.imagePreload(frame, self, href) catch false) {
+                // load/error fires when the fetch settles
+                return;
+            }
+        }
         // synthetic load, fires next tick
         return frame.queueLoad(Factory.protoOf(self));
     }
@@ -165,6 +171,18 @@ pub fn linkAddedCallback(self: *Link, frame: *Frame) !void {
     }
 }
 
+fn getSheet(self: *const Link) ?*@import("../../css/CSSStyleSheet.zig") {
+    return self._sheet;
+}
+
+fn getBlocking(self: *Link, frame: *Frame) !*DOMTokenList {
+    return self.asElement().getTokenList(.blocking, frame);
+}
+
+fn setBlocking(self: *Link, value: String, frame: *Frame) !void {
+    try (try self.getBlocking(frame)).setValue(value, frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Link);
 
@@ -174,22 +192,27 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Link);
-    pub const nonce = reflect.string("nonce");
 
-    pub const as = reflect.enumerated("as", &.{ "fetch", "audio", "document", "embed", "font", "image", "manifest", "object", "report", "script", "sharedworker", "style", "track", "video", "worker", "xslt" }, .{});
-    pub const rel = bridge.accessor(Link.getRel, Link.setRel, .{ .ce_reactions = true });
-    pub const media = bridge.accessor(Link.getMedia, Link.setMedia, .{ .ce_reactions = true });
+    pub const disabled = reflect.boolean("disabled");
     pub const href = bridge.accessor(Link.getHref, Link.setHref, .{ .ce_reactions = true });
     pub const crossOrigin = reflect.enumerated("crossorigin", &.{ "anonymous", "use-credentials" }, .{ .missing = null, .nullable = true, .invalid = "anonymous" });
-    pub const referrerPolicy = reflect.referrerPolicy();
-    pub const charset = reflect.string("charset");
+    pub const rel = bridge.accessor(Link.getRel, Link.setRel, .{ .ce_reactions = true });
+    pub const relList = bridge.accessor(Link.getRelList, Link.setRelList, .{ .null_as_undefined = true, .ce_reactions = true });
+    pub const media = bridge.accessor(Link.getMedia, Link.setMedia, .{ .ce_reactions = true });
     pub const hreflang = reflect.string("hreflang");
-    pub const integrity = reflect.string("integrity");
     pub const @"type" = reflect.string("type");
+    pub const as = reflect.enumerated("as", &.{ "fetch", "audio", "document", "embed", "font", "image", "manifest", "object", "report", "script", "sharedworker", "style", "track", "video", "worker", "xslt" }, .{});
+    pub const referrerPolicy = reflect.referrerPolicy();
+    pub const sizes = bridge.accessor(Link.getSizes, Link.setSizes, .{ .null_as_undefined = true, .ce_reactions = true });
+    pub const fetchPriority = reflect.enumerated("fetchpriority", &.{ "high", "low", "auto" }, .{ .missing = "auto" });
+    pub const imageSrcset = reflect.string("imagesrcset");
+    pub const imageSizes = reflect.string("imagesizes");
+    pub const charset = reflect.string("charset");
     pub const rev = reflect.string("rev");
     pub const target = reflect.string("target");
-    pub const relList = bridge.accessor(Link.getRelList, Link.setRelList, .{ .null_as_undefined = true, .ce_reactions = true });
-    pub const sizes = bridge.accessor(Link.getSizes, Link.setSizes, .{ .null_as_undefined = true, .ce_reactions = true });
+    pub const sheet = bridge.accessor(Link.getSheet, null, .{});
+    pub const integrity = reflect.string("integrity");
+    pub const blocking = bridge.accessor(Link.getBlocking, Link.setBlocking, .{ .ce_reactions = true });
 };
 
 // Parser-created <link> elements are void (no closing tag) so they never
@@ -224,6 +247,11 @@ pub const Build = struct {
 const testing = @import("../../../../testing.zig");
 test "WebApi: HTML.Link" {
     try testing.htmlRunner("element/html/link.html", .{});
+}
+
+test "WebApi: HTML.Link preload as image" {
+    testing.silenceLog(&.{.http});
+    try testing.htmlRunner("element/html/link_preload_image.html", .{ .load_resources = .{ .image = true } });
 }
 
 test "WebApi: HTML.Link external stylesheet" {

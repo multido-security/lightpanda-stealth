@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<head>
+  <script src="../testing.js"></script>
+<style>
+html { font-size: 10px }
+.t1 { transition: all 1s }
+.t2 { transition: opacity .15s linear, transform 1s 2s }
+.t3 { transition: color 0s 1s }
+.a1 { animation: 1s 2s spin }
+.a2 { animation: spin 2s linear infinite, fade 500ms ease-in-out alternate both }
+.f1 { font: 12px/1.5 Arial, sans-serif }
+.f2 { font: italic bold 2em 'Helvetica Neue' }
+.f3 { font: condensed 300 14px/20px monospace }
+.f4 { font: small-caps 1.2rem serif }
+.bg1 { background: url(a.png) no-repeat }
+.bg2 { background: #00f url(a.png) }
+.bg3 { background: red; background-color: lime }
+.bg4 { background-color: lime; background: none }
+.cascade p { margin: 1em 2px 3px; padding: 0 1% }
+.cascade #x { margin-left: 5px !important }
+.cascade p:first-child { color: red }
+.cascade p.k { color: blue }
+@layer base { .lay { color: green !important; padding-top: 7px } }
+.lay { color: red; padding-top: 9px }
+.b1 { border: 2px dashed; color: purple }
+.b2 { border-top: thick double #000; border-style: solid none }
+.ws1 { white-space: pre } .ws2 { white-space: nowrap } .ws3 { white-space: pre-line } .ws4 { white-space: pre-wrap }
+.lh { line-height: 150%; font-size: 20px } .lh2 { line-height: 2em }
+.fl { display: flex } .fl > span { display: inline } .abs { position: absolute; display: inline-block }
+.inh { border-color: inherit; border-style: solid }
+.ol { outline: thin dotted }
+.cc { color: rgb(1, 2, 3); text-decoration: underline wavy }
+.v { --g: 4px; margin: var(--g) calc(var(--g) * 2) }
+.vbad { --h: foo; margin-top: var(--h) }
+</style>
+</head>
+
+<!--
+  getComputedStyle of shorthands and of the longhands that shorthands in
+  rules set: transition, animation, font, background, border, outline, @layer,
+  white-space, blockification. Every expected value is what Chrome 155 gives
+  for the same page.
+-->
+
+<div class=t1 id=t1></div><div class=t2 id=t2></div><div class=t3 id=t3></div>
+<div class=a1 id=a1></div><div class=a2 id=a2></div>
+<div class=f1 id=f1></div><div class=f2 id=f2></div><div class=f3 id=f3></div><div class=f4 id=f4></div>
+<div class=bg1 id=bg1></div><div class=bg2 id=bg2></div><div class=bg3 id=bg3></div><div class=bg4 id=bg4></div>
+<div class=cascade><p id=p1>a</p><p id=x class=k>b</p></div>
+<div class=lay id=lay></div>
+<div class=b1 id=b1></div><div class=b2 id=b2></div>
+<div class=ws1 id=ws1></div><div class=ws2 id=ws2></div><div class=ws3 id=ws3></div><div class=ws4 id=ws4></div>
+<div class=lh id=lh><span id=lhs class=lh2></span></div>
+<div class=fl id=fl><span id=fls></span></div><span class=abs id=abs></span>
+<div class=b1><div class=inh id=inh></div></div>
+<div class=ol id=ol></div><div class=cc id=cc></div>
+<div class=v id=v></div><div class=vbad id=vbad></div>
+<div id=inl style="font: bold 15px Verdana; background: green; transition: width 3s; animation: x 1s"></div>
+
+<script id=computed_shorthands>
+{
+const R = {};
+const props = {
+  t1: ['transition', 'transition-property', 'transition-duration', 'transition-timing-function', 'transition-delay'],
+  t2: ['transition', 'transition-property', 'transition-duration', 'transition-timing-function', 'transition-delay'],
+  t3: ['transition', 'transition-duration', 'transition-delay'],
+  a1: ['animation', 'animation-name', 'animation-duration', 'animation-delay'],
+  a2: ['animation', 'animation-name', 'animation-duration', 'animation-timing-function', 'animation-iteration-count', 'animation-direction', 'animation-fill-mode'],
+  f1: ['font', 'font-size', 'line-height', 'font-family', 'font-weight', 'font-style'],
+  f2: ['font', 'font-size', 'font-family', 'font-weight', 'font-style'],
+  f3: ['font', 'font-size', 'line-height', 'font-family', 'font-weight', 'font-stretch'],
+  f4: ['font', 'font-size', 'font-variant-caps', 'font-family'],
+  bg1: ['background', 'background-color'], bg2: ['background', 'background-color'], bg3: ['background-color'], bg4: ['background-color', 'background'],
+  p1: ['margin', 'margin-top', 'margin-right', 'margin-bottom', 'padding', 'padding-right', 'color'],
+  x: ['margin-left', 'color'],
+  lay: ['color', 'padding-top'],
+  b1: ['border', 'border-top-width', 'border-top-style', 'border-top-color', 'border-color'],
+  b2: ['border-top', 'border-top-width', 'border-top-style', 'border-right-width', 'border-style', 'border-width'],
+  ws1: ['white-space', 'white-space-collapse', 'text-wrap-mode'], ws2: ['white-space'], ws3: ['white-space', 'white-space-collapse'], ws4: ['white-space'],
+  lh: ['line-height'], lhs: ['line-height', 'font-size'],
+  fl: ['display'], fls: ['display'], abs: ['display'],
+  inh: ['border-top-color', 'border-color'],
+  ol: ['outline', 'outline-width', 'outline-style', 'outline-color'],
+  cc: ['text-decoration', 'text-decoration-color', 'text-decoration-style', 'text-decoration-line'],
+  v: ['margin', 'margin-right'], vbad: ['margin-top'],
+  inl: ['font', 'font-size', 'font-weight', 'font-family', 'background-color', 'transition', 'transition-duration', 'animation', 'animation-name'],
+};
+for (const [id, ps] of Object.entries(props)) {
+  const cs = getComputedStyle(document.getElementById(id));
+  for (const p of ps) R[id + '.' + p] = cs.getPropertyValue(p);
+}
+const inl = document.getElementById('inl');
+R['inl.style'] = [inl.style.font, inl.style.length, inl.style.cssText.length > 0].join(' | ');
+const expected = {
+  "t1.transition": "1s",
+  "t1.transition-property": "all",
+  "t1.transition-duration": "1s",
+  "t1.transition-timing-function": "ease",
+  "t1.transition-delay": "0s",
+  "t2.transition": "opacity 0.15s linear, transform 1s 2s",
+  "t2.transition-property": "opacity, transform",
+  "t2.transition-duration": "0.15s, 1s",
+  "t2.transition-timing-function": "linear, ease",
+  "t2.transition-delay": "0s, 2s",
+  "t3.transition": "color 0s 1s",
+  "t3.transition-duration": "0s",
+  "t3.transition-delay": "1s",
+  "a1.animation": "1s 2s spin",
+  "a1.animation-name": "spin",
+  "a1.animation-duration": "1s",
+  "a1.animation-delay": "2s",
+  "a2.animation": "2s linear infinite spin, 0.5s ease-in-out alternate both fade",
+  "a2.animation-name": "spin, fade",
+  "a2.animation-duration": "2s, 0.5s",
+  "a2.animation-timing-function": "linear, ease-in-out",
+  "a2.animation-iteration-count": "infinite, 1",
+  "a2.animation-direction": "normal, alternate",
+  "a2.animation-fill-mode": "none, both",
+  "f1.font": "12px / 18px Arial, sans-serif",
+  "f1.font-size": "12px",
+  "f1.line-height": "18px",
+  "f1.font-family": "Arial, sans-serif",
+  "f1.font-weight": "400",
+  "f1.font-style": "normal",
+  "f2.font": "italic 700 20px \"Helvetica Neue\"",
+  "f2.font-size": "20px",
+  "f2.font-family": "\"Helvetica Neue\"",
+  "f2.font-weight": "700",
+  "f2.font-style": "italic",
+  "f3.font": "300 condensed 14px / 20px monospace",
+  "f3.font-size": "14px",
+  "f3.line-height": "20px",
+  "f3.font-family": "monospace",
+  "f3.font-weight": "300",
+  "f3.font-stretch": "75%",
+  "f4.font": "small-caps 12px serif",
+  "f4.font-size": "12px",
+  "f4.font-variant-caps": "small-caps",
+  "f4.font-family": "serif",
+  "bg1.background": "rgba(0, 0, 0, 0) url(\"http://127.0.0.1:8767/a.png\") no-repeat scroll 0% 0% / auto padding-box border-box",
+  "bg1.background-color": "rgba(0, 0, 0, 0)",
+  "bg2.background": "rgb(0, 0, 255) url(\"http://127.0.0.1:8767/a.png\") repeat scroll 0% 0% / auto padding-box border-box",
+  "bg2.background-color": "rgb(0, 0, 255)",
+  "bg3.background-color": "rgb(0, 255, 0)",
+  "bg4.background-color": "rgba(0, 0, 0, 0)",
+  "bg4.background": "rgba(0, 0, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box",
+  "p1.margin": "10px 2px 3px",
+  "p1.margin-top": "10px",
+  "p1.margin-right": "2px",
+  "p1.margin-bottom": "3px",
+  "p1.color": "rgb(255, 0, 0)",
+  "x.margin-left": "5px",
+  "x.color": "rgb(0, 0, 255)",
+  "lay.color": "rgb(0, 128, 0)",
+  "lay.padding-top": "9px",
+  "b1.border": "2px dashed rgb(128, 0, 128)",
+  "b1.border-top-width": "2px",
+  "b1.border-top-style": "dashed",
+  "b1.border-top-color": "rgb(128, 0, 128)",
+  "b1.border-color": "rgb(128, 0, 128)",
+  "b2.border-top": "5px solid rgb(0, 0, 0)",
+  "b2.border-top-width": "5px",
+  "b2.border-top-style": "solid",
+  "b2.border-right-width": "0px",
+  "b2.border-style": "solid none",
+  "b2.border-width": "5px 0px 3px",
+  "ws1.white-space": "pre",
+  "ws1.white-space-collapse": "preserve",
+  "ws1.text-wrap-mode": "nowrap",
+  "ws2.white-space": "nowrap",
+  "ws3.white-space": "pre-line",
+  "ws3.white-space-collapse": "preserve-breaks",
+  "ws4.white-space": "pre-wrap",
+  "lh.line-height": "30px",
+  "lhs.line-height": "40px",
+  "lhs.font-size": "20px",
+  "fl.display": "flex",
+  "fls.display": "block",
+  "abs.display": "block",
+  "inh.border-top-color": "rgb(128, 0, 128)",
+  "inh.border-color": "rgb(128, 0, 128)",
+  "ol.outline": "rgb(0, 0, 0) dotted 1px",
+  "ol.outline-width": "1px",
+  "ol.outline-style": "dotted",
+  "ol.outline-color": "rgb(0, 0, 0)",
+  "cc.text-decoration": "underline wavy",
+  "cc.text-decoration-color": "rgb(1, 2, 3)",
+  "cc.text-decoration-style": "wavy",
+  "cc.text-decoration-line": "underline",
+  "v.margin": "4px 8px",
+  "v.margin-right": "8px",
+  "vbad.margin-top": "0px",
+  "inl.font": "700 15px Verdana",
+  "inl.font-size": "15px",
+  "inl.font-weight": "700",
+  "inl.font-family": "Verdana",
+  "inl.background-color": "rgb(0, 128, 0)",
+  "inl.transition": "width 3s",
+  "inl.transition-duration": "3s",
+  "inl.animation": "1s x",
+  "inl.animation-name": "x"
+};
+// Chrome loaded the page from http://127.0.0.1:8767/; url()s resolve against this one
+const base = new URL('.', location.href).href;
+for (const [key, value] of Object.entries(expected)) {
+  testing.expectEqual(key + ' => ' + JSON.stringify(value).replaceAll("http://127.0.0.1:8767/", base), key + ' => ' + JSON.stringify(R[key]));
+}
+}
+</script>

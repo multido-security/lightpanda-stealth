@@ -146,12 +146,12 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const scope = bridge.accessor(ServiceWorkerRegistration.getScope, null, .{});
     pub const installing = bridge.accessor(ServiceWorkerRegistration.getInstalling, null, .{});
     pub const waiting = bridge.accessor(ServiceWorkerRegistration.getWaiting, null, .{});
     pub const active = bridge.accessor(ServiceWorkerRegistration.getActive, null, .{});
+    pub const scope = bridge.accessor(ServiceWorkerRegistration.getScope, null, .{});
     pub const updateViaCache = bridge.accessor(ServiceWorkerRegistration.getUpdateViaCache, null, .{});
-    pub const update = bridge.function(ServiceWorkerRegistration.update, .{});
-    pub const unregister = bridge.function(ServiceWorkerRegistration.unregister, .{});
     pub const onupdatefound = EventTarget.handlerAccessor(ServiceWorkerRegistration, "updatefound");
+    pub const unregister = bridge.function(ServiceWorkerRegistration.unregister, .{});
+    pub const update = bridge.function(ServiceWorkerRegistration.update, .{});
 };

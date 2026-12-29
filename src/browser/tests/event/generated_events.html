@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!-- The expected values are Chrome 155's. -->
+
+<script id=defaults>
+{
+  const e = new AnimationEvent('a');
+  testing.expectEqual('a', e.type);
+  testing.expectEqual('', e.animationName);
+  testing.expectEqual(0, e.elapsedTime);
+  testing.expectEqual('', e.pseudoElement);
+  testing.expectEqual(null, e.animation);
+  testing.expectEqual(null, e.pseudoTarget);
+  testing.expectEqual(false, e.bubbles);
+  testing.expectEqual(false, e.isTrusted);
+  testing.expectEqual(true, e instanceof Event);
+  testing.expectEqual('[object AnimationEvent]', Object.prototype.toString.call(e));
+  testing.expectEqual(1, AnimationEvent.length);
+  testing.expectEqual(true, Number.isNaN(new BlobEvent('b', {data: new Blob(['x'])}).timecode));
+}
+</script>
+
+<script id=initValues>
+{
+  const e = new TransitionEvent('t', {propertyName: 'opacity', elapsedTime: 1.5, bubbles: true, cancelable: true});
+  testing.expectEqual('opacity', e.propertyName);
+  testing.expectEqual(1.5, e.elapsedTime);
+  testing.expectEqual(true, e.bubbles);
+  testing.expectEqual(true, e.cancelable);
+
+  const blob = new Blob(['x']);
+  const be = new BlobEvent('b', {data: blob, timecode: 5});
+  testing.expectEqual(true, be.data === blob);
+  testing.expectEqual(5, be.timecode);
+
+  const source = document.createElement('button');
+  const ce = new CommandEvent('command', {source, command: 'show-modal'});
+  testing.expectEqual(true, ce.source === source);
+  testing.expectEqual('show-modal', ce.command);
+
+  const message = new ArrayBuffer(2);
+  const mk = new MediaKeyMessageEvent('m', {messageType: 'license-renewal', message});
+  testing.expectEqual(true, mk.message === message);
+  testing.expectEqual('license-renewal', mk.messageType);
+
+  const ice = new RTCPeerConnectionIceErrorEvent('i', {errorCode: 70000, port: -1});
+  testing.expectEqual(4464, ice.errorCode);
+  testing.expectEqual(65535, ice.port);
+  testing.expectEqual(null, ice.address);
+
+  const spv = new SecurityPolicyViolationEvent('s', {lineNumber: -1, columnNumber: 4.7, disposition: 'report', cancelable: true});
+  testing.expectEqual(-1, spv.lineNumber);
+  testing.expectEqual(4, spv.columnNumber);
+  testing.expectEqual('report', spv.disposition);
+  // Chrome fixes these whatever the dictionary says.
+  testing.expectEqual(true, spv.bubbles);
+  testing.expectEqual(false, spv.cancelable);
+  testing.expectEqual(true, spv.composed);
+
+  const tu = new TextUpdateEvent('u', {updateRangeStart: -1, text: 5});
+  testing.expectEqual(4294967295, tu.updateRangeStart);
+  testing.expectEqual('5', tu.text);
+}
+</script>
+
+<script id=inheritedDictionary>
+{
+  const utterance = new SpeechSynthesisUtterance('hi');
+  const e = new SpeechSynthesisErrorEvent('e', {utterance, error: 'network', charIndex: 3, elapsedTime: 0.1, bubbles: true});
+  testing.expectEqual(true, e instanceof SpeechSynthesisEvent);
+  testing.expectEqual(true, e.utterance === utterance);
+  testing.expectEqual('network', e.error);
+  testing.expectEqual(3, e.charIndex);
+  testing.expectEqual(0.10000000149011612, e.elapsedTime);
+  testing.expectEqual(false, e.bubbles);
+  testing.expectError("Failed to construct 'SpeechSynthesisErrorEvent': Failed to read the 'utterance' property from 'SpeechSynthesisEventInit': Required member is undefined.", () => {
+    new SpeechSynthesisErrorEvent('e', {error: 'network'});
+  });
+}
+</script>
+
+<script id=sequences>
+{
+  const e = new BeforeInstallPromptEvent('b', {platforms: new Set(['web', 5])});
+  testing.expectEqual('web,5', String(e.platforms));
+  testing.expectEqual(true, Object.isFrozen(e.platforms));
+  testing.expectEqual(false, e.platforms === e.platforms);
+  testing.expectEqual(0, new FontFaceSetLoadEvent('f').fontfaces.length);
+  testing.expectEqual(true, Array.isArray(new TextFormatUpdateEvent('t').getTextFormats()));
+  testing.expectError("Failed to read the 'fontfaces' property from 'FontFaceSetLoadEventInit': The provided value cannot be converted to a sequence.", () => {
+    new FontFaceSetLoadEvent('f', {fontfaces: 5});
+  });
+  testing.expectError("Failed to read the 'fontfaces' property from 'FontFaceSetLoadEventInit': Failed to convert value to 'FontFace'.", () => {
+    new FontFaceSetLoadEvent('f', {fontfaces: [{}]});
+  });
+}
+</script>
+
+<script id=errors>
+{
+  testing.expectError("TypeError: Failed to construct 'BlobEvent': 2 arguments required, but only 1 present.", () => new BlobEvent('b'));
+  testing.expectError("TypeError: Failed to construct 'BlobEvent': The provided value is not of type 'BlobEventInit'.", () => new BlobEvent('b', null));
+  testing.expectError("TypeError: Failed to construct 'BlobEvent': Failed to read the 'data' property from 'BlobEventInit': Required member is undefined.", () => new BlobEvent('b', {}));
+  testing.expectError("TypeError: Failed to construct 'AnimationEvent': The provided value is not of type 'AnimationEventInit'.", () => new AnimationEvent('a', 5));
+  testing.expectError("TypeError: Failed to construct 'AnimationEvent': Failed to read the 'elapsedTime' property from 'AnimationEventInit': The provided double value is non-finite.", () => {
+    new AnimationEvent('a', {elapsedTime: NaN});
+  });
+  testing.expectError("TypeError: Failed to construct 'AnimationEvent': Failed to read the 'animationName' property from 'AnimationEventInit': Cannot convert a Symbol value to a string", () => {
+    new AnimationEvent('a', {animationName: Symbol()});
+  });
+  testing.expectError("TypeError: Failed to construct 'CommandEvent': Failed to read the 'source' property from 'CommandEventInit': Failed to convert value to 'Element'.", () => {
+    new CommandEvent('c', {source: document.createTextNode('x')});
+  });
+  testing.expectError("TypeError: Failed to construct 'TrackEvent': Failed to read the 'track' property from 'TrackEventInit': The provided value is not of type '(AudioTrack or TextTrack or VideoTrack)'.", () => {
+    new TrackEvent('t', {track: {}});
+  });
+  testing.expectError("The provided value 'bogus' is not a valid enum value of type SecurityPolicyViolationEventDisposition.", () => {
+    new SecurityPolicyViolationEvent('s', {disposition: 'bogus'});
+  });
+  // XRSession has no instances here, so this one can never be constructed.
+  testing.expectError("Failed to read the 'session' property from 'XRSessionEventInit': Failed to convert value to 'XRSession'.", () => {
+    new XRSessionEvent('x', {session: {}});
+  });
+}
+</script>
+
+<script id=readOrder>
+{
+  const reads = [];
+  const init = new Proxy({utterance: new SpeechSynthesisUtterance('x'), error: 'canceled'}, {
+    get(target, key, receiver) {
+      reads.push(String(key));
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  new SpeechSynthesisErrorEvent('e', init);
+  testing.expectEqual('bubbles,cancelable,composed,charIndex,charLength,elapsedTime,name,utterance,error', reads.join());
+}
+</script>
+
+<script id=dispatch>
+{
+  let got = null;
+  const target = document.createElement('div');
+  target.addEventListener('animationend', (e) => {
+    got = [e.animationName, e.target === target];
+  });
+  target.dispatchEvent(new AnimationEvent('animationend', {animationName: 'spin'}));
+  testing.expectEqual('spin,true', String(got));
+}
+</script>
+
+<script id=promises type=module>
+{
+  const state = await testing.async();
+  const e = new BeforeInstallPromptEvent('b');
+  state.resolve(await e.prompt().catch((err) => err.name + ': ' + err.message));
+  await state.done((message) => {
+    testing.expectEqual("InvalidStateError: Failed to execute 'prompt' on 'BeforeInstallPromptEvent': The prompt() method cannot be called.", message);
+  });
+}
+</script>

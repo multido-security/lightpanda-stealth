@@ -48,3 +48,22 @@
   n.close();
 }
 </script>
+
+<script id=notification_members>
+{
+  // Chrome 155: a trailing pause is dropped from the vibration pattern, and
+  // data is the given value.
+  const n = new Notification('t', { data: { k: 1 }, vibrate: [100, 50] });
+  testing.expectEqual([100], n.vibrate);
+  testing.expectEqual(true, n.vibrate === n.vibrate);
+  testing.expectEqual([], n.actions);
+  testing.expectEqual(1, n.data.k);
+  testing.expectEqual(true, Math.abs(n.timestamp - Date.now()) < 5000);
+  testing.expectEqual(null, n.onclick);
+  testing.expectEqual(null, n.onshow);
+  testing.expectEqual(null, n.onerror);
+  testing.expectEqual(null, n.onclose);
+  testing.expectEqual([200], new Notification('u', { vibrate: 200 }).vibrate);
+  testing.expectEqual([10000], new Notification('v', { vibrate: [20000] }).vibrate);
+}
+</script>

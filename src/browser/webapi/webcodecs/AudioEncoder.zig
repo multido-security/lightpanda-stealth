@@ -187,13 +187,14 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(AudioEncoder.init, .{});
-    pub const state = bridge.accessor(AudioEncoder.getState, null, .{});
+
     pub const encodeQueueSize = bridge.accessor(AudioEncoder.getEncodeQueueSize, null, .{});
     pub const ondequeue = EventTarget.handlerAccessor(AudioEncoder, "dequeue");
+    pub const state = bridge.accessor(AudioEncoder.getState, null, .{});
+    pub const close = bridge.function(AudioEncoder.close, .{});
+    pub const isConfigSupported = bridge.function(AudioEncoder.isConfigSupported, .{ .static = true });
     pub const configure = bridge.function(AudioEncoder.configure, .{});
     pub const encode = bridge.function(AudioEncoder.encode, .{});
     pub const flush = bridge.function(AudioEncoder.flush, .{});
     pub const reset = bridge.function(AudioEncoder.reset, .{});
-    pub const close = bridge.function(AudioEncoder.close, .{});
-    pub const isConfigSupported = bridge.function(AudioEncoder.isConfigSupported, .{ .static = true });
 };

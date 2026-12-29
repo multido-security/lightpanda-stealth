@@ -146,7 +146,7 @@ pub const Plugin = struct {
         pub const name = bridge.accessor(Plugin.getName, null, .{});
         pub const filename = bridge.accessor(Plugin.getFilename, null, .{});
         pub const description = bridge.accessor(Plugin.getDescription, null, .{});
-        pub const length = bridge.property(mime_type_names.len, .{ .template = false });
+        pub const length = bridge.fixed(mime_type_names.len, .{});
         pub const item = bridge.function(Plugin.item, .{});
         pub const namedItem = bridge.function(Plugin.namedItem, .{});
         pub const @"[int]" = bridge.indexed(Plugin.getAtIndex, struct {
@@ -191,7 +191,7 @@ pub const MimeTypeArray = struct {
             pub const empty_with_no_proto = true;
         };
 
-        pub const length = bridge.property(mime_type_names.len, .{ .template = false });
+        pub const length = bridge.fixed(mime_type_names.len, .{});
         pub const item = bridge.function(MimeTypeArray.item, .{});
         pub const namedItem = bridge.function(MimeTypeArray.namedItem, .{});
         pub const @"[int]" = bridge.indexed(MimeTypeArray.getAtIndex, struct {
@@ -261,19 +261,7 @@ pub const JsApi = struct {
         pub const empty_with_no_proto = true;
     };
 
-    pub const length = bridge.property(plugin_names.len, .{ .template = false });
-    pub const refresh = bridge.function(PluginArray.refresh, .{});
-    pub const @"[int]" = bridge.indexed(PluginArray.getAtIndex, struct {
-        fn wrap(_: *const PluginArray, frame: *Frame) !js.Array {
-            return indexes(plugin_names.len, frame);
-        }
-    }.wrap, .{ .null_as_undefined = true });
-    pub const @"[str]" = bridge.namedIndexed(PluginArray.getByName, null, null, null, struct {
-        fn wrap(_: *const PluginArray, key: []const u8) !u32 {
-            if (pluginNamed(key) == null) return error.NotHandled;
-            return js.v8.None;
-        }
-    }.wrap, .{ .null_as_undefined = true });
+    pub const length = bridge.fixed(plugin_names.len, .{});
 
     pub const item = bridge.function(struct {
         fn wrap(_: *const PluginArray, index: i64) ?*Plugin {
@@ -283,4 +271,18 @@ pub const JsApi = struct {
 
     pub const namedItem = bridge.function(PluginArray.getByName, .{});
     pub const symbol_iterator = bridge.iterator(PluginArray.values, .{});
+    pub const refresh = bridge.function(PluginArray.refresh, .{});
+
+    pub const @"[int]" = bridge.indexed(PluginArray.getAtIndex, struct {
+        fn wrap(_: *const PluginArray, frame: *Frame) !js.Array {
+            return indexes(plugin_names.len, frame);
+        }
+    }.wrap, .{ .null_as_undefined = true });
+
+    pub const @"[str]" = bridge.namedIndexed(PluginArray.getByName, null, null, null, struct {
+        fn wrap(_: *const PluginArray, key: []const u8) !u32 {
+            if (pluginNamed(key) == null) return error.NotHandled;
+            return js.v8.None;
+        }
+    }.wrap, .{ .null_as_undefined = true });
 };

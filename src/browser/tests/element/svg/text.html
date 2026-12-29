@@ -5,6 +5,7 @@
 <svg>
   <text id=text font-size="20">Hello<tspan id=tspan>🌍</tspan></text>
   <text id=invalidFont font-size="-10">A</text>
+  <text id=a16 font-size="16">A</text>
   <path id=guide d="M0 0 L100 0"></path>
   <text><textPath id=textPath href="#guide" startOffset="25%" method="stretch" spacing="auto">abc</textPath></text>
 </svg>
@@ -43,36 +44,43 @@
 }
 </script>
 
-<!-- This block asserts our deterministic fallback metrics; real browsers
-     shape text and produce different numbers, so it is not expected to pass
-     there. The other blocks are browser-comparable. -->
-<script id=fallbackMetrics>
+<script id=metrics>
 {
   const text = $('#text');
   // Characters are UTF-16 code units, like DOM strings: the emoji counts as
-  // two, and addressing either of its halves measures the full glyph.
+  // two.
   testing.expectEqual(7, text.getNumberOfChars());
-  testing.expectEqual(80, text.getComputedTextLength());
-  testing.expectEqual(60, text.getSubStringLength(0, 5));
-  testing.expectEqual(20, text.getSubStringLength(5, 1));
-  testing.expectEqual(20, text.getSubStringLength(6, 1));
-  testing.expectEqual(32, text.getSubStringLength(4, 99));
+  testing.expectEqual(2, $('#tspan').getNumberOfChars());
+
+  // Advances are in LayoutUnits (1/64px), and each Text node is a fragment
+  // of its own: the text's length is theirs added up.
+  const len = text.getComputedTextLength();
+  testing.expectEqual(true, len > 0);
+  testing.expectEqual(0, (len * 64) % 1);
+  const hello = text.getSubStringLength(0, 5);
+  const globe = $('#tspan').getComputedTextLength();
+  testing.expectEqual(len, hello + globe);
+
+  // Addressing either half of the surrogate pair measures the whole glyph.
+  testing.expectEqual(globe, text.getSubStringLength(5, 1));
+  testing.expectEqual(globe, text.getSubStringLength(6, 1));
+  // A substring's ends round out to LayoutUnits.
+  const tail = text.getSubStringLength(4, 99);
+  testing.expectEqual(true, tail >= len - text.getSubStringLength(0, 4) && tail - (len - text.getSubStringLength(0, 4)) <= 1 / 32);
   testing.expectError('IndexSizeError', () => text.getSubStringLength(7, 1));
   testing.expectError('IndexSizeError', () => text.getSubStringLength(7, 0));
-  testing.expectEqual(2, $('#tspan').getNumberOfChars());
-  testing.expectEqual(20, $('#tspan').getComputedTextLength());
-  testing.expectEqual(9.6, $('#invalidFont').getComputedTextLength());
 
-  // Chrome answers an absent textLength with the computed (shaped) text
-  // length; without shaping we default to 0.
-  testing.expectEqual(0, text.textLength.baseVal.value);
+  // An invalid font-size is ignored: the text takes the inherited 16px.
+  testing.expectEqual($('#a16').getComputedTextLength(), $('#invalidFont').getComputedTextLength());
 
-  // The box spans the advance, 0.8em above the baseline to 0.2em below.
+  // Without the attribute, textLength reads as the computed text length.
+  testing.expectEqual(len, text.textLength.baseVal.value);
+
+  // The box covers the advance, from above the baseline to below it.
   const box = text.getBBox();
   testing.expectEqual(0, box.x);
-  testing.expectEqual(-16, box.y);
-  testing.expectEqual(80, box.width);
-  testing.expectEqual(20, box.height);
+  testing.expectEqual(true, box.width >= len);
+  testing.expectEqual(true, box.y < -10 && box.y + box.height > 0);
 }
 </script>
 
@@ -146,5 +154,199 @@
   testing.expectEqual(1, textPath.spacing.baseVal);
   textPath.spacing.baseVal = 2;
   testing.expectEqual('exact', textPath.getAttribute('spacing'));
+}
+</script>
+
+<svg id=scaledHost></svg>
+
+<script id=screenFontScale>
+{
+  // Blink lays SVG text out in its font times the scale of its transform to
+  // the screen, and divides the metrics back as floats: a transform changes
+  // what's reported, through the rounding at the bigger size.
+  const ns = 'http://www.w3.org/2000/svg';
+  const host = $('#scaledHost');
+  const word = 'dc7c811b9561739d9b75bb3e9e1715970a868834e62251b0b9ca02e74d0f42c9';
+  const make = (parent, style) => {
+    const t = document.createElementNS(ns, 'text');
+    t.setAttribute('x', '32');
+    t.setAttribute('y', '32');
+    t.setAttribute('style', style);
+    t.textContent = word;
+    parent.appendChild(t);
+    return t;
+  };
+  const f = Math.fround;
+  for (const s of [1.000998, 1.001, 2, 0.5]) {
+    const scaled = make(host, `font: italic 150px serif; transform: scale(${s})`);
+    const big = make(host, `font: italic ${f(150 * f(s))}px serif`);
+    testing.expectEqual(f(f(big.getComputedTextLength()) / f(s)), scaled.getComputedTextLength());
+  }
+  // The factor is the whole chain's, an ancestor's CSS transform included.
+  const g = document.createElementNS(ns, 'g');
+  g.style.transform = 'scale(2)';
+  host.appendChild(g);
+  const inner = make(g, 'font: 20px serif');
+  const twice = make(host, 'font: 40px serif');
+  testing.expectEqual(f(f(twice.getComputedTextLength()) / 2), inner.getComputedTextLength());
+  // A clone keeps the exact transform its style attribute rounds, as the
+  // challenge's do: it styles one <text> and clones it.
+  const proto = document.createElementNS(ns, 'text');
+  proto.style.transform = 'scale(1.000998)';
+  testing.expectEqual('transform: scale(1.001);', proto.getAttribute('style'));
+  const clone = proto.cloneNode(false);
+  clone.setAttribute('x', '32');
+  clone.style.font = 'italic 150px serif';
+  clone.textContent = word;
+  host.appendChild(clone);
+  const s = f(1.000998);
+  const exact = make(host, `font: italic ${f(150 * s)}px serif`);
+  testing.expectEqual(f(f(exact.getComputedTextLength()) / s), clone.getComputedTextLength());
+  // One parsed from the rounded text is rounded.
+  const reparsed = document.createElementNS(ns, 'text');
+  reparsed.setAttribute('style', proto.getAttribute('style') + 'font: italic 150px serif');
+  reparsed.textContent = word;
+  host.appendChild(reparsed);
+  const rounded = make(host, `font: italic ${f(150 * f(1.001))}px serif`);
+  testing.expectEqual(f(f(rounded.getComputedTextLength()) / f(1.001)), reparsed.getComputedTextLength());
+
+  // Unscaled text measures as before.
+  const one = make(host, 'font: 20px serif; transform: scale(1)');
+  testing.expectEqual(make(host, 'font: 20px serif').getComputedTextLength(), one.getComputedTextLength());
+}
+</script>
+
+<script id=cssTransformBox>
+{
+  // A child's CSS transform beats its transform attribute in its group's box.
+  const ns = 'http://www.w3.org/2000/svg';
+  const host = $('#scaledHost');
+  const g = document.createElementNS(ns, 'g');
+  host.appendChild(g);
+  const t = document.createElementNS(ns, 'text');
+  t.setAttribute('x', '10');
+  t.setAttribute('y', '50');
+  t.setAttribute('transform', 'translate(5,0)');
+  t.textContent = 'hello';
+  g.appendChild(t);
+  const own = t.getBBox();
+  testing.expectEqual(15, g.getBBox().x);
+  t.style.transform = 'translate(100px, 0px)';
+  testing.expectEqual(110, g.getBBox().x);
+  // A scale scales the box, which is the text's own box at that scale.
+  t.style.transform = 'scale(2)';
+  const box = g.getBBox();
+  const scaled = t.getBBox();
+  testing.expectEqual(20, box.x);
+  testing.expectEqual(scaled.width * 2, box.width);
+  testing.expectEqual(own.width >= 0, true);
+}
+</script>
+
+<svg id=charHost></svg>
+
+<script id=charGeometry>
+{
+  const text = $('#plain');
+  const SVGText = SVGTextContentElement.prototype;
+  testing.expectEqual(1, SVGText.getExtentOfChar.length);
+  testing.expectEqual(1, SVGText.getStartPositionOfChar.length);
+  testing.expectEqual(1, SVGText.getEndPositionOfChar.length);
+  testing.expectEqual(1, SVGText.getRotationOfChar.length);
+  testing.expectEqual(0, SVGText.getCharNumAtPosition.length);
+  testing.expectEqual(2, SVGText.selectSubString.length);
+
+  // A character's cell runs along the baseline over its advance, from its
+  // font's ascent above the baseline to its descent below.
+  const h = text.getExtentOfChar(0);
+  testing.expectEqual(10, h.x);
+  testing.expectEqual(text.getSubStringLength(0, 1), h.width);
+  testing.expectEqual(true, h.y < 50 && h.y + h.height > 50);
+  // The next one starts where this one's advance ends, rounded down to a
+  // LayoutUnit, as this one's end is rounded up.
+  const e = text.getExtentOfChar(1);
+  testing.expectEqual(h.y, e.y);
+  testing.expectEqual(h.height, e.height);
+  testing.expectEqual(true, e.x <= h.x + h.width && h.x + h.width - e.x < 1 / 32);
+
+  // Positions are on the baseline, at either end of the cell.
+  const start = text.getStartPositionOfChar(1);
+  testing.expectEqual(e.x, start.x);
+  testing.expectEqual(50, start.y);
+  const end = text.getEndPositionOfChar(1);
+  testing.expectEqual(e.x + e.width, end.x);
+  testing.expectEqual(50, end.y);
+  testing.expectEqual(0, text.getRotationOfChar(4));
+
+  // Either half of a surrogate pair is the whole glyph.
+  const pair = $('#text');
+  testing.expectEqual(JSON.stringify(pair.getExtentOfChar(5)), JSON.stringify(pair.getExtentOfChar(6)));
+  testing.expectEqual(pair.getSubStringLength(5, 1), pair.getExtentOfChar(6).width);
+  testing.expectEqual(0, text.getSubStringLength(2, 0));
+
+  // Hit testing finds the fragment the point is in, edges included, then
+  // the glyph under it: where two glyphs meet is the second's, and the
+  // fragment's right edge is past its last character.
+  testing.expectEqual(1, text.getCharNumAtPosition({ x: e.x + 1, y: 45 }));
+  testing.expectEqual(1, text.getCharNumAtPosition(new DOMPoint(e.x, e.y)));
+  testing.expectEqual(1, text.getCharNumAtPosition({ x: h.x + h.width, y: 45 }));
+  const o = text.getExtentOfChar(4);
+  testing.expectEqual(5, text.getCharNumAtPosition({ x: o.x + o.width, y: o.y + o.height }));
+  testing.expectEqual(-1, text.getCharNumAtPosition({ x: o.x + o.width + 1, y: 45 }));
+  testing.expectEqual(-1, text.getCharNumAtPosition({ x: o.x, y: o.y + o.height + 1 }));
+  testing.expectEqual(-1, text.getCharNumAtPosition({ x: 0, y: 45 }));
+  testing.expectEqual(-1, text.getCharNumAtPosition());
+
+  testing.expectError('IndexSizeError', () => text.getExtentOfChar(5));
+  testing.expectError('The charnum provided (5) is greater than or equal to the maximum bound (5).', () => text.getStartPositionOfChar(5));
+  testing.expectError('The charnum provided (9) is greater than the maximum bound (5).', () => text.getRotationOfChar(9));
+}
+</script>
+
+<script id=charGeometryScaled>
+{
+  // Under a transform, the ends round to LayoutUnits in the scaled font, and
+  // a range that is all of a fragment is its whole advance.
+  const ns = 'http://www.w3.org/2000/svg';
+  const host = $('#charHost');
+  const f = Math.fround;
+  const s = f(1.000998);
+  const make = (str, font) => {
+    const t = document.createElementNS(ns, 'text');
+    t.setAttribute('x', '32');
+    t.setAttribute('y', '32');
+    t.style.transform = 'scale(1.000998)';
+    t.style.font = font;
+    t.textContent = str;
+    host.appendChild(t);
+    return t;
+  };
+  const word = make('dc7c811b9561', 'italic 150px serif');
+  const all = word.getSubStringLength(0, 12);
+  testing.expectEqual(word.getComputedTextLength(), all);
+  const d = word.getExtentOfChar(0);
+  testing.expectEqual(word.getSubStringLength(0, 1), d.width);
+  testing.expectEqual(0, (f(d.width * s) * 64) % 1);
+  testing.expectEqual(32, word.getStartPositionOfChar(0).x);
+  testing.expectEqual(32, word.getStartPositionOfChar(0).y);
+
+  const one = make('x', '16px serif');
+  testing.expectEqual(one.getComputedTextLength(), one.getExtentOfChar(0).width);
+  testing.expectEqual(one.getComputedTextLength(), one.getSubStringLength(0, 1));
+}
+</script>
+
+<script id=selectSubString>
+{
+  const selection = document.getSelection();
+  $('#plain').selectSubString(1, 3);
+  testing.expectEqual('ell', selection.toString());
+  // Characters count in the rendered text, whose collapsed spaces are gone.
+  $('#spaced').selectSubString(0, 5);
+  testing.expectEqual('hello', selection.toString());
+  $('#plain').selectSubString(3, 99);
+  testing.expectEqual('lo', selection.toString());
+  testing.expectError('IndexSizeError', () => $('#plain').selectSubString(5, 1));
+  selection.removeAllRanges();
 }
 </script>

@@ -82,9 +82,10 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(TextEncoder.init, .{});
+
+    pub const encoding = bridge.fixed("utf-8", .{});
     pub const encode = bridge.function(TextEncoder.encode, .{});
     pub const encodeInto = bridge.function(TextEncoder.encodeInto, .{});
-    pub const encoding = bridge.property("utf-8", .{ .template = false });
 };
 
 const testing = @import("../../../testing.zig");

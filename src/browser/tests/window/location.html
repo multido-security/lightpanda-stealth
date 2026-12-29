@@ -27,11 +27,41 @@
 </script>
 
 <script id=location_pathname_setter>
-  testing.expectEqual('function', typeof Object.getOwnPropertyDescriptor(Location.prototype, 'pathname').set);
+  testing.expectEqual('function', typeof Object.getOwnPropertyDescriptor(location, 'pathname').set);
 </script>
 
 <script id=location_search_setter>
-  testing.expectEqual('function', typeof Object.getOwnPropertyDescriptor(Location.prototype, 'search').set);
+  testing.expectEqual('function', typeof Object.getOwnPropertyDescriptor(location, 'search').set);
+</script>
+
+<script id=location_unforgeable>
+  {
+    // Every Location member is [LegacyUnforgeable]: an own, non-configurable
+    // property of the location object, in Chrome's order.
+    testing.expectEqual(['constructor'], Object.getOwnPropertyNames(Location.prototype));
+    const own = Object.getOwnPropertyNames(location);
+    testing.expectEqual('href,origin,protocol,host,hostname,port,pathname,search,hash,assign,reload,replace,toString',
+      own.filter((n) => n !== 'valueOf' && n !== 'ancestorOrigins').join());
+
+    const href = Object.getOwnPropertyDescriptor(location, 'href');
+    testing.expectEqual(true, href.enumerable);
+    testing.expectEqual(false, href.configurable);
+    testing.expectEqual('function', typeof href.set);
+    testing.expectEqual(undefined, Object.getOwnPropertyDescriptor(location, 'origin').set);
+
+    const assign = Object.getOwnPropertyDescriptor(location, 'assign');
+    testing.expectEqual(true, assign.enumerable);
+    testing.expectEqual(false, assign.writable);
+    testing.expectEqual(false, assign.configurable);
+    testing.expectEqual(1, location.assign.length);
+    testing.expectEqual('toString', location.toString.name);
+
+    // Not replaceable.
+    testing.expectEqual(false, delete location.href);
+    location.toString = () => 'x';
+    testing.expectEqual(location.href, location.toString());
+    testing.expectEqual(location.href, String(location));
+  }
 </script>
 
 <div id="sec1"></div>

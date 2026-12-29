@@ -82,7 +82,10 @@
     testing.expectEqual('red', style.getPropertyValue('color'));
     testing.expectEqual('blue', style.getPropertyValue('background'));
     testing.expectEqual('10px', style.getPropertyValue('margin'));
-    testing.expectEqual(3, style.length);
+
+    // margin is stored as its four longhands, as in Chrome
+    style.cssText = 'color: red; margin: 10px';
+    testing.expectEqual(5, style.length);
 }
 </script>
 
@@ -174,7 +177,7 @@
     testing.expectEqual('', style.getPropertyValue('color'));
     testing.expectEqual('', style.getPropertyValue('background'));
     testing.expectEqual('10px', style.getPropertyValue('margin'));
-    testing.expectEqual(1, style.length);
+    testing.expectEqual(4, style.length);
 }
 </script>
 
@@ -790,5 +793,97 @@
 
   div.remove();
   style.remove();
+}
+</script>
+
+<script id="rule_text_as_chrome_serializes_it">
+{
+  // Chrome 155's cssText for each rule of a <style>
+  const cases = [
+    ['a,b>c{color:red}', ['a, b > c { color: red; }']],
+    ['a  ~  b , input:checked+.x::after{color:red}', ['a ~ b, input:checked + .x::after { color: red; }']],
+    ['a:not(.x,.y) li:nth-child(2n+1){color:red}', ['a:not(.x, .y) li:nth-child(2n+1) { color: red; }']],
+    ['a{fill:#fff;stroke:#228b49;background:#fff}', ['a { fill: rgb(255, 255, 255); stroke: rgb(34, 139, 73); background: rgb(255, 255, 255); }']],
+    ['a{box-shadow:inset 0 0 0 #228b49}', ['a { box-shadow: rgb(34, 139, 73) 0px 0px 0px inset; }']],
+    ['a{animation:spin 5s linear infinite}', ['a { animation: 5s linear 0s infinite normal none running spin; }']],
+    ['a{animation:none}', ['a { animation: auto ease 0s 1 normal none running none; }']],
+    ['a{animation:x 1s 2s 3s}', ['a { }']],
+    ['a{transition:all 0.1s ease-in}', ['a { transition: 0.1s ease-in; }']],
+    ['a{transform-origin:center;stroke-dasharray:0,100,0}', ['a { transform-origin: center center; stroke-dasharray: 0, 100, 0; }']],
+    ['a{transform:translate(0,0) rotate(0)}', ['a { transform: translate(0px, 0px) rotate(0deg); }']],
+    ['@keyframes a{from{opacity:0}to{opacity:1}}', ['@keyframes a { \n  0% { opacity: 0; }\n  100% { opacity: 1; }\n}']],
+    ['@keyframes b{0%,100%{opacity:0}50%{}}', ['@keyframes b { \n  0%, 100% { opacity: 0; }\n  50% { }\n}']],
+    ['@keyframes "str"{0%{transform:scale(.6)}}', ['@keyframes str { \n  0% { transform: scale(0.6); }\n}']],
+    ['@keyframes c{}', ['@keyframes c { \n}']],
+    ['@media (max-width:350px){a,b{display:none}}', ['@media (max-width: 350px) {\n  a, b { display: none; }\n}']],
+    ['@media SCREEN AND (MAX-WIDTH:100PX){a{}b{color:#fff}}', ['@media screen and (max-width: 100px) {\n  a { }\n  b { color: rgb(255, 255, 255); }\n}']],
+    ['@media (prefers-reduced-motion:reduce){}', ['@media (prefers-reduced-motion: reduce) {\n}']],
+  ];
+  for (const [text, expected] of cases) {
+    const style = document.createElement('style');
+    style.textContent = text;
+    document.head.appendChild(style);
+    testing.expectEqual(expected, [...style.sheet.cssRules].map((r) => r.cssText));
+    style.remove();
+  }
+
+  const style = document.createElement('style');
+  style.textContent = 'a,b>c{color:red}';
+  document.head.appendChild(style);
+  testing.expectEqual('a, b > c', style.sheet.cssRules[0].selectorText);
+  style.remove();
+
+  // The cascade still takes an animation without a duration
+  const div = document.createElement('div');
+  div.style.animation = 'x';
+  document.documentElement.appendChild(div);
+  testing.expectEqual('animation: auto ease 0s 1 normal none running x;', div.style.cssText);
+  testing.expectEqual('x', getComputedStyle(div).animationName);
+  testing.expectEqual('0s', getComputedStyle(div).animationDuration);
+  div.remove();
+}
+</script>
+
+<script id="document_styleSheets_document_tree">
+{
+    // As Chrome's: document.styleSheets has the sheets of the document tree
+    // only, in tree order, and it is live. A shadow tree's <style> sheets are
+    // the shadow root's; they leave the cascade with the host.
+    const sheets = document.styleSheets;
+    // Earlier scripts leave their sheets: count from them.
+    const base = sheets.length;
+    const names = () => [...sheets].map((s) => s.ownerNode.id).filter((id) => id.startsWith('tree-')).join(',');
+    const a = document.createElement('style');
+    a.id = 'tree-a';
+    a.textContent = '.tree-a { color: red; }';
+    document.head.appendChild(a);
+    testing.expectEqual('tree-a', names());
+
+    const host = document.createElement('div');
+    document.documentElement.appendChild(host);
+    const shadow = host.attachShadow({ mode: 'closed' });
+    shadow.innerHTML = '<style id="tree-shadow">.tree-a { color: red; }</style><div class="tree-a"></div>';
+    const inner = shadow.querySelector('style');
+    testing.expectEqual(1, shadow.styleSheets.length);
+    testing.expectEqual(inner.sheet, shadow.styleSheets[0]);
+    testing.expectEqual(base + 1, sheets.length);
+    testing.expectEqual('tree-a', names());
+
+    const b = document.createElement('style');
+    b.id = 'tree-b';
+    document.head.prepend(b);
+    testing.expectEqual('tree-b,tree-a', names());
+    testing.expectEqual(b.sheet, sheets.item(0));
+    // b is the head's first child, a its last
+    testing.expectEqual(base + 1, [...sheets].indexOf(a.sheet));
+
+    host.remove();
+    testing.expectEqual(null, inner.sheet);
+    testing.expectEqual(base + 2, sheets.length);
+
+    a.remove();
+    b.remove();
+    testing.expectEqual(base, sheets.length);
+    testing.expectEqual(undefined, sheets[base]);
 }
 </script>

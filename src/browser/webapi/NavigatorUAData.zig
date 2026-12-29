@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
 const builtin = @import("builtin");
 
 const Config = @import("../../Config.zig");
@@ -61,29 +62,42 @@ fn isStealth(exec: *const Execution) bool {
 }
 
 fn getHighEntropyValues(_: *const NavigatorUAData, hints: []const []const u8, exec: *const Execution) !js.Promise {
-    // This should always return `brands` + `mobile` + `platform` and then whatever
-    // "hints" field is requested (assuming the browser has permission), but it's
-    // also valid to just return everything.
-
-    _ = hints;
-
     const stealth = isStealth(exec);
     const full_versions = fullVersionList(stealth);
+    // Not the first brand's: Chrome's list may start with the GREASE one.
+    const full_version = if (stealth) Config.HttpHeaders.Chrome.full_version else if (full_versions.len > 0) full_versions[0].version else "1.0.0.0";
 
-    return exec.js.local.?.resolvePromise(.{
-        .brands = brandList(stealth),
-        .mobile = false,
-        .platform = uaPlatform(stealth),
-        .architecture = uaArchitecture(),
-        .bitness = uaBitness(),
-        .model = "",
-        .platformVersion = uaPlatformVersion(stealth),
-        // Not the first brand's: Chrome's list may start with the GREASE one.
-        .uaFullVersion = if (stealth) Config.HttpHeaders.Chrome.full_version else if (full_versions.len > 0) full_versions[0].version else "1.0.0.0",
-        .fullVersionList = full_versions,
-        .wow64 = false,
-        .formFactor = [_][]const u8{"Desktop"},
-    });
+    // The low-entropy values, plus only what was asked for.
+    const values = .{
+        .{ "architecture", uaArchitecture(), true },
+        .{ "bitness", uaBitness(), true },
+        .{ "brands", brandList(stealth), false },
+        .{ "formFactors", @as([]const []const u8, &.{"Desktop"}), true },
+        .{ "fullVersionList", full_versions, true },
+        .{ "mobile", false, false },
+        .{ "model", "", true },
+        .{ "platform", uaPlatform(stealth), false },
+        .{ "platformVersion", uaPlatformVersion(stealth), true },
+        .{ "uaFullVersion", full_version, true },
+        .{ "wow64", false, true },
+    };
+
+    const local = exec.js.local.?;
+    const result = local.newObject();
+    inline for (values) |entry| {
+        const name, const value, const on_request = entry;
+        if (on_request == false or contains(hints, name)) {
+            _ = try result.set(name, value, .{});
+        }
+    }
+    return local.resolvePromise(result);
+}
+
+fn contains(hints: []const []const u8, name: []const u8) bool {
+    for (hints) |hint| {
+        if (std.mem.eql(u8, hint, name)) return true;
+    }
+    return false;
 }
 
 // Chrome's `brands` carry the major version; Lightpanda's own historically
@@ -125,20 +139,20 @@ fn uaPlatform(stealth: bool) []const u8 {
     };
 }
 
-// A typical current OS release (Chrome reports "" only where it can't tell):
-// Windows 11 reports 13.0.0 or later, macOS its own version, Linux the kernel.
-fn uaPlatformVersion(stealth: bool) []const u8 {
+// A typical current OS release: Windows 11 reports 13.0.0 or later, macOS its
+// own version. Chrome doesn't report one on Linux.
+pub fn uaPlatformVersion(stealth: bool) []const u8 {
     if (!stealth) {
         return "";
     }
     return switch (builtin.target.os.tag) {
         .macos => "15.5.0",
         .windows => "19.0.0",
-        else => "6.8.0",
+        else => "",
     };
 }
 
-fn uaArchitecture() []const u8 {
+pub fn uaArchitecture() []const u8 {
     return switch (builtin.target.cpu.arch) {
         .x86, .x86_64 => "x86",
         .aarch64, .aarch64_be, .arm, .armeb => "arm",
@@ -146,7 +160,7 @@ fn uaArchitecture() []const u8 {
     };
 }
 
-fn uaBitness() []const u8 {
+pub fn uaBitness() []const u8 {
     return switch (builtin.target.cpu.arch) {
         .x86_64, .aarch64, .aarch64_be, .powerpc64, .powerpc64le, .riscv64 => "64",
         else => "32",
@@ -165,6 +179,6 @@ pub const JsApi = struct {
     pub const brands = bridge.accessor(NavigatorUAData.getBrands, null, .{});
     pub const mobile = bridge.accessor(NavigatorUAData.getMobile, null, .{});
     pub const platform = bridge.accessor(NavigatorUAData.getPlatform, null, .{});
-    pub const toJSON = bridge.function(NavigatorUAData.toJSON, .{});
     pub const getHighEntropyValues = bridge.function(NavigatorUAData.getHighEntropyValues, .{});
+    pub const toJSON = bridge.function(NavigatorUAData.toJSON, .{});
 };

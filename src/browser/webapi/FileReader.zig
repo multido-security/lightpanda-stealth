@@ -385,30 +385,34 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(FileReader.init, .{});
 
-    // State constants
-    pub const EMPTY = bridge.property(@backingInt(FileReader.ReadyState.empty), .{ .template = true });
-    pub const LOADING = bridge.property(@backingInt(FileReader.ReadyState.loading), .{ .template = true });
-    pub const DONE = bridge.property(@backingInt(FileReader.ReadyState.done), .{ .template = true });
-
     // Properties
     pub const readyState = bridge.accessor(FileReader.getReadyState, null, .{});
+
     pub const result = bridge.accessor(FileReader.getResult, null, .{});
     pub const @"error" = bridge.accessor(FileReader.getError, null, .{});
+    pub const onloadstart = EventTarget.handlerAccessor(FileReader, "loadstart");
+    pub const onprogress = EventTarget.handlerAccessor(FileReader, "progress");
+    pub const onload = EventTarget.handlerAccessor(FileReader, "load");
 
     // Event handlers
     pub const onabort = EventTarget.handlerAccessor(FileReader, "abort");
+
     pub const onerror = EventTarget.handlerAccessor(FileReader, "error");
-    pub const onload = EventTarget.handlerAccessor(FileReader, "load");
     pub const onloadend = EventTarget.handlerAccessor(FileReader, "loadend");
-    pub const onloadstart = EventTarget.handlerAccessor(FileReader, "loadstart");
-    pub const onprogress = EventTarget.handlerAccessor(FileReader, "progress");
+
+    // State constants
+    pub const EMPTY = bridge.property(@backingInt(FileReader.ReadyState.empty), .{ .template = true });
+
+    pub const LOADING = bridge.property(@backingInt(FileReader.ReadyState.loading), .{ .template = true });
+    pub const DONE = bridge.property(@backingInt(FileReader.ReadyState.done), .{ .template = true });
+    pub const abort = bridge.function(FileReader.abort, .{});
 
     // Methods
     pub const readAsArrayBuffer = bridge.function(FileReader.readAsArrayBuffer, .{});
+
     pub const readAsBinaryString = bridge.function(FileReader.readAsBinaryString, .{});
-    pub const readAsText = bridge.function(FileReader.readAsText, .{});
     pub const readAsDataURL = bridge.function(FileReader.readAsDataURL, .{});
-    pub const abort = bridge.function(FileReader.abort, .{});
+    pub const readAsText = bridge.function(FileReader.readAsText, .{});
 };
 
 const testing = @import("../../testing.zig");

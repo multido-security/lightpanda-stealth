@@ -439,30 +439,30 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Table);
-    pub const width = reflect.string("width");
-    pub const summary = reflect.string("summary");
-    pub const rules = reflect.string("rules");
-    pub const frame = reflect.string("frame");
-    pub const cellSpacing = reflect.stringNullToEmpty("cellspacing");
-    pub const cellPadding = reflect.stringNullToEmpty("cellpadding");
-    pub const border = reflect.string("border");
-    pub const bgColor = reflect.stringNullToEmpty("bgcolor");
-    pub const @"align" = reflect.string("align");
 
     pub const caption = bridge.accessor(Table.getCaption, Table.setCaption, .{ .ce_reactions = true });
-    pub const createCaption = bridge.function(Table.createCaption, .{ .ce_reactions = true });
-    pub const deleteCaption = bridge.function(Table.deleteCaption, .{ .ce_reactions = true });
     pub const tHead = bridge.accessor(Table.getTHead, Table.setTHead, .{ .ce_reactions = true });
-    pub const createTHead = bridge.function(Table.createTHead, .{ .ce_reactions = true });
-    pub const deleteTHead = bridge.function(Table.deleteTHead, .{ .ce_reactions = true });
     pub const tFoot = bridge.accessor(Table.getTFoot, Table.setTFoot, .{ .ce_reactions = true });
-    pub const createTFoot = bridge.function(Table.createTFoot, .{ .ce_reactions = true });
-    pub const deleteTFoot = bridge.function(Table.deleteTFoot, .{ .ce_reactions = true });
-    pub const tBodies = bridge.accessor(Table.getTBodies, null, .{});
+    pub const tBodies = bridge.accessor(Table.getTBodies, null, .{ .cache = .{ .private = "tbodies" } });
+    pub const rows = bridge.accessor(Table.getRows, null, .{ .cache = .{ .private = "rows" } });
+    pub const @"align" = reflect.string("align");
+    pub const border = reflect.string("border");
+    pub const frame = reflect.string("frame");
+    pub const rules = reflect.string("rules");
+    pub const summary = reflect.string("summary");
+    pub const width = reflect.string("width");
+    pub const bgColor = reflect.stringNullToEmpty("bgcolor");
+    pub const cellPadding = reflect.stringNullToEmpty("cellpadding");
+    pub const cellSpacing = reflect.stringNullToEmpty("cellspacing");
+    pub const createCaption = bridge.function(Table.createCaption, .{ .ce_reactions = true });
     pub const createTBody = bridge.function(Table.createTBody, .{ .ce_reactions = true });
-    pub const rows = bridge.accessor(Table.getRows, null, .{});
-    pub const insertRow = bridge.function(Table.insertRow, .{ .ce_reactions = true });
+    pub const createTFoot = bridge.function(Table.createTFoot, .{ .ce_reactions = true });
+    pub const createTHead = bridge.function(Table.createTHead, .{ .ce_reactions = true });
+    pub const deleteCaption = bridge.function(Table.deleteCaption, .{ .ce_reactions = true });
     pub const deleteRow = bridge.function(Table.deleteRow, .{ .ce_reactions = true });
+    pub const deleteTFoot = bridge.function(Table.deleteTFoot, .{ .ce_reactions = true });
+    pub const deleteTHead = bridge.function(Table.deleteTHead, .{ .ce_reactions = true });
+    pub const insertRow = bridge.function(Table.insertRow, .{ .ce_reactions = true });
 };
 
 const testing = @import("../../../../testing.zig");

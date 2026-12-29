@@ -955,6 +955,16 @@ pub fn createElementNS(document: *const Node.Document, namespace: Element.Namesp
                 std.meta.stringToEnum(Element.Tag, std.ascii.lowerString(&lower_buf, name)) orelse .unknown;
             return createSvgElementT(document, Element.Svg.Generic, name, attribute_iterator, .{ ._tag = tag });
         },
+        .mathml => {
+            const mathml = try frame._factory.element(document, Element.MathML{
+                ._tag_name = try String.init(frame.page_arena, name, .{}),
+            });
+            const element = mathml.asElement();
+            element._namespace = .mathml;
+            element._attributes.normalize = false;
+            try populateElementAttributes(frame, element, attribute_iterator);
+            return element.asNode();
+        },
         else => {
             const tag_name = try String.init(frame.page_arena, name, .{});
             return createHtmlElementT(document, Element.Html.Unknown, namespace, attribute_iterator, .{ ._tag_name = tag_name });

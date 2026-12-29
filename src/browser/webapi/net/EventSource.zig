@@ -544,18 +544,15 @@ pub const JsApi = struct {
 
     pub const constructor = bridge.constructor(EventSource.init, .{});
 
-    pub const CONNECTING = bridge.property(@backingInt(ReadyState.connecting), .{ .template = true });
-    pub const OPEN = bridge.property(@backingInt(ReadyState.open), .{ .template = true });
-    pub const CLOSED = bridge.property(@backingInt(ReadyState.closed), .{ .template = true });
-
     pub const url = bridge.accessor(EventSource.getUrl, null, .{});
-    pub const readyState = bridge.accessor(EventSource.getReadyState, null, .{});
     pub const withCredentials = bridge.accessor(EventSource.getWithCredentials, null, .{});
-
+    pub const readyState = bridge.accessor(EventSource.getReadyState, null, .{});
     pub const onopen = EventTarget.handlerAccessor(EventSource, "open");
     pub const onmessage = EventTarget.handlerAccessor(EventSource, "message");
     pub const onerror = EventTarget.handlerAccessor(EventSource, "error");
-
+    pub const CONNECTING = bridge.property(@backingInt(ReadyState.connecting), .{ .template = true });
+    pub const OPEN = bridge.property(@backingInt(ReadyState.open), .{ .template = true });
+    pub const CLOSED = bridge.property(@backingInt(ReadyState.closed), .{ .template = true });
     pub const close = bridge.function(EventSource.close, .{});
 };
 

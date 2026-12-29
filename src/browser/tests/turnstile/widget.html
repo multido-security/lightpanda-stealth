@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<!-- The Turnstile widget document /challenge/cloudflare frames. -->
+<input type="checkbox" id="cb">
+<script>
+  // Only a click as a person's arrives counts: after the pointer moved in,
+  // through the top-level window, so that its screen point is the top-level
+  // viewport's, offset by where this frame sits, not this frame's own.
+  let moved = false;
+  addEventListener('pointermove', () => moved = true);
+  document.getElementById('cb').addEventListener('click', (e) => {
+    if (moved && e.isTrusted && e.screenX !== e.clientX && e.detail === 1) parent.solved();
+  });
+</script>

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<script id=shape>
+  {
+    testing.expectEqual(['baseLatency', 'outputLatency', 'onerror', 'close', 'createMediaElementSource', 'createMediaStreamDestination', 'createMediaStreamSource', 'getOutputTimestamp', 'resume', 'suspend', 'playbackStats', 'constructor', 'sinkId', 'onsinkchange', 'setSinkId'],
+      Object.getOwnPropertyNames(AudioContext.prototype));
+    testing.expectTrue(Object.getPrototypeOf(AudioContext.prototype) === BaseAudioContext.prototype);
+    const names = Object.getOwnPropertyNames(BaseAudioContext.prototype);
+    testing.expectEqual(['constructor', 'renderQuantumSize', 'audioWorklet'], names.slice(-3));
+    testing.expectEqual(3, names.indexOf('listener'));
+    testing.expectEqual(0, AudioContext.length);
+    testing.expectEqual(['setOrientation', 'setPosition', 'constructor'], Object.getOwnPropertyNames(AudioListener.prototype).slice(-3));
+    testing.expectTrue(Object.getPrototypeOf(AudioWorklet.prototype) === Worklet.prototype);
+  }
+</script>
+
+<script id=suspended_without_a_gesture>
+  {
+    const ctx = new AudioContext();
+    testing.expectEqual(48000, ctx.sampleRate);
+    testing.expectEqual(512 / 48000, ctx.baseLatency);
+    testing.expectEqual(0, ctx.outputLatency);
+    testing.expectEqual('suspended', ctx.state);
+    testing.expectEqual(0, ctx.currentTime);
+    testing.expectEqual(2, ctx.destination.maxChannelCount);
+    testing.expectEqual(2, ctx.destination.channelCount);
+    testing.expectEqual('', ctx.sinkId);
+    testing.expectEqual(128, ctx.renderQuantumSize);
+    testing.expectEqual({contextTime: 0, performanceTime: 0}, ctx.getOutputTimestamp());
+    testing.expectTrue(ctx.listener === ctx.listener);
+    testing.expectEqual(-1, ctx.listener.forwardZ.value);
+    testing.expectEqual(1, ctx.listener.upY.value);
+    ctx.listener.setPosition(1, 2, 3);
+    testing.expectEqual(3, ctx.listener.positionZ.value);
+    testing.expectTrue(ctx.audioWorklet instanceof AudioWorklet);
+    testing.expectTrue(ctx.audioWorklet === ctx.audioWorklet);
+    testing.expectEqual(0, ctx.playbackStats.underrunEvents);
+    testing.expectEqual(44100, new AudioContext({sampleRate: 44100}).sampleRate);
+
+    let error = null;
+    try { new AudioContext({sampleRate: 1}); } catch (e) { error = e; }
+    testing.expectEqual('NotSupportedError', error.name);
+  }
+</script>
+
+<script id=promises type=module>
+  {
+    const ctx = new AudioContext();
+    const pending = (p) => Promise.race([p.then(() => 'settled', () => 'settled'), new Promise((r) => setTimeout(() => r('pending'), 50))]);
+    const state = await testing.async();
+    const r = {};
+    r.resume = await pending(ctx.resume());
+    r.stateAfterResume = ctx.state;
+    r.sink = await ctx.setSinkId('');
+    r.worklet = await ctx.audioWorklet.addModule('nope.js').catch((e) => e.name);
+    let changes = 0;
+    ctx.onstatechange = () => changes++;
+    r.close = await ctx.close();
+    r.stateAfterClose = ctx.state;
+    r.closeAgain = await ctx.close().catch((e) => e.name);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    r.changes = changes;
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('pending', r.resume);
+      testing.expectEqual('suspended', r.stateAfterResume);
+      testing.expectEqual(undefined, r.sink);
+      testing.expectEqual('AbortError', r.worklet);
+      testing.expectEqual(undefined, r.close);
+      testing.expectEqual('closed', r.stateAfterClose);
+      testing.expectEqual('InvalidStateError', r.closeAgain);
+      testing.expectEqual(1, r.changes);
+    });
+  }
+</script>
+
+<script id=offline_still_renders type=module>
+  {
+    // The realtime context shares BaseAudioContext with the offline one.
+    const ctx = new OfflineAudioContext(1, 128, 44100);
+    testing.expectEqual(128, ctx.renderQuantumSize);
+    testing.expectTrue(ctx.listener instanceof AudioListener);
+    const state = await testing.async();
+    const buffer = await ctx.startRendering();
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(128, buffer.length);
+    });
+  }
+</script>

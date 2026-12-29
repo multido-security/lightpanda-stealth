@@ -1513,6 +1513,7 @@ pub const IsolatedWorld = struct {
         });
         errdefer browser.env.destroyContext(ctx);
         try ctx.setOrigin(frame.origin);
+        try ctx.installConsole();
 
         try self.contexts.append(self.arena.allocator(), .{
             .frame = frame,

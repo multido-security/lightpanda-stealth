@@ -20,6 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
+const IteratorParent = @import("collections/iterator.zig").IteratorPrototype;
 const Frame = @import("../Frame.zig");
 
 const log = lp.log;
@@ -140,18 +141,21 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const get = bridge.function(EventCounts.get, .{});
-    pub const has = bridge.function(EventCounts.has, .{});
     pub const size = bridge.accessor(EventCounts.getSize, null, .{});
-    pub const keys = bridge.function(EventCounts.keys, .{});
-    pub const values = bridge.function(EventCounts.values, .{});
     pub const entries = bridge.function(EventCounts.entries, .{});
     pub const forEach = bridge.function(EventCounts.forEach, .{});
     pub const symbol_iterator = bridge.iterator(EventCounts.entries, .{});
+    pub const get = bridge.function(EventCounts.get, .{});
+    pub const has = bridge.function(EventCounts.has, .{});
+    pub const keys = bridge.function(EventCounts.keys, .{});
+    pub const values = bridge.function(EventCounts.values, .{});
 };
 
 // Iterator implementation
 pub const Iterator = struct {
+    pub const iterator_tag = "EventCounts Iterator";
+    pub const iterator_parent: IteratorParent = .map;
+
     index: u32 = 0,
     event_counts: *EventCounts,
 

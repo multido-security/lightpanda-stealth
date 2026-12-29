@@ -46,7 +46,7 @@ pub fn write(self: *WritableStreamDefaultWriter, chunk: js.Value, exec: *const E
         else => return err,
     };
 
-    return local.resolvePromise(.{});
+    return local.resolvePromise({});
 }
 
 pub fn close(self: *WritableStreamDefaultWriter, exec: *const Execution) !js.Promise {
@@ -65,7 +65,7 @@ pub fn close(self: *WritableStreamDefaultWriter, exec: *const Execution) !js.Pro
         else => return err,
     };
 
-    return local.resolvePromise(.{});
+    return local.resolvePromise({});
 }
 
 /// An errored stream rejects with what it errored with; a closed one with a TypeError.
@@ -78,6 +78,19 @@ fn rejectNotWritable(stream: *const WritableStream, local: *const js.Local) !js.
             return resolver.promise();
         },
     }
+}
+
+fn construct(stream: *WritableStream, exec: *const Execution) !*WritableStreamDefaultWriter {
+    return stream.getWriter(exec);
+}
+
+fn abort(self: *WritableStreamDefaultWriter, reason: ?js.Value, exec: *const Execution) !js.Promise {
+    const local = exec.js.local.?;
+    const stream = self._stream orelse {
+        return local.rejectPromise(.{ .type_error = "This writable stream writer has been released and cannot be used to abort its stream" });
+    };
+    try stream.abortStream(reason, exec);
+    return local.resolvePromise({});
 }
 
 pub fn releaseLock(self: *WritableStreamDefaultWriter) void {
@@ -99,7 +112,7 @@ pub fn getClosed(self: *WritableStreamDefaultWriter, exec: *const Execution) !js
         return resolver.promise();
     }
 
-    return local.resolvePromise(.{});
+    return local.resolvePromise({});
 }
 
 pub fn getDesiredSize(self: *const WritableStreamDefaultWriter) ?i32 {
@@ -113,7 +126,7 @@ pub fn getDesiredSize(self: *const WritableStreamDefaultWriter) ?i32 {
 
 pub fn getReady(self: *WritableStreamDefaultWriter, exec: *const Execution) !js.Promise {
     _ = self;
-    return exec.js.local.?.resolvePromise(.{});
+    return exec.js.local.?.resolvePromise({});
 }
 
 pub const JsApi = struct {
@@ -124,10 +137,13 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const write = bridge.function(WritableStreamDefaultWriter.write, .{});
+    pub const constructor = bridge.constructor(WritableStreamDefaultWriter.construct, .{});
+
+    pub const closed = bridge.accessor(WritableStreamDefaultWriter.getClosed, null, .{});
+    pub const desiredSize = bridge.accessor(WritableStreamDefaultWriter.getDesiredSize, null, .{});
+    pub const ready = bridge.accessor(WritableStreamDefaultWriter.getReady, null, .{});
+    pub const abort = bridge.function(WritableStreamDefaultWriter.abort, .{});
     pub const close = bridge.function(WritableStreamDefaultWriter.close, .{});
     pub const releaseLock = bridge.function(WritableStreamDefaultWriter.releaseLock, .{});
-    pub const closed = bridge.accessor(WritableStreamDefaultWriter.getClosed, null, .{});
-    pub const ready = bridge.accessor(WritableStreamDefaultWriter.getReady, null, .{});
-    pub const desiredSize = bridge.accessor(WritableStreamDefaultWriter.getDesiredSize, null, .{});
+    pub const write = bridge.function(WritableStreamDefaultWriter.write, .{ .length = 0 });
 };

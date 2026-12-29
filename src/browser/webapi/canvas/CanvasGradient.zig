@@ -16,22 +16,36 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
+
 const js = @import("../../js/js.zig");
+const paint = @import("paint.zig");
+const style_color = @import("style_color.zig");
 
 const Execution = js.Execution;
 
-/// Nothing is painted, so a gradient only has to exist and accept stops.
+/// https://html.spec.whatwg.org/multipage/canvas.html#canvasgradient
 const CanvasGradient = @This();
 
-_stops: u32 = 0,
+_kind: paint.Gradient.Kind,
+/// Sorted by offset; a stop at an offset already present goes after it.
+_stops: std.ArrayList(paint.Stop) = .empty,
 
-pub fn init(exec: *const Execution) !*CanvasGradient {
-    return exec._factory.create(CanvasGradient{});
+pub fn init(kind: paint.Gradient.Kind, exec: *const Execution) !*CanvasGradient {
+    return exec._factory.create(CanvasGradient{ ._kind = kind });
 }
 
-fn addColorStop(self: *CanvasGradient, offset: f64, _: []const u8) !void {
+fn addColorStop(self: *CanvasGradient, offset: f64, color: []const u8, exec: *const Execution) !void {
     if (!(offset >= 0 and offset <= 1)) return error.IndexSizeError;
-    self._stops += 1;
+    const c = style_color.parse(color, .black) orelse return error.SyntaxError;
+    const stop: paint.Stop = .{ .offset = @floatCast(offset), .color = .{ c.r, c.g, c.b, c.a } };
+    var i: usize = self._stops.items.len;
+    while (i > 0 and self._stops.items[i - 1].offset > stop.offset) i -= 1;
+    try self._stops.insert(exec._factory.storageAllocator(), i, stop);
+}
+
+pub fn gradient(self: *const CanvasGradient) paint.Gradient {
+    return .{ .kind = self._kind, .stops = self._stops.items };
 }
 
 pub const JsApi = struct {

@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!--
+An iframe's document gets what its parent's Permissions Policy and its allow
+attribute give its origin. Chrome 155's answers, with Turnstile's allow
+attribute among them. localhost is cross-origin to the 127.0.0.1 test page.
+-->
+
+<script id="iframe_policy" type=module>
+{
+  const state = await testing.async();
+  const ALT_BASE = testing.BASE_URL.replace('127.0.0.1', 'localhost');
+  const ALT_ORIGIN = testing.ORIGIN.replace('127.0.0.1', 'localhost');
+  const probe = 'frames/support/policy_probe.html';
+  const cases = [
+    ['turnstile', ALT_BASE + probe, 'cross-origin-isolated; fullscreen; autoplay; keyboard-map; gamepad; xr-spatial-tracking'],
+    ['cross', ALT_BASE + probe, null],
+    ['cross_self', ALT_BASE + probe, "camera 'self'"],
+    ['cross_camera', ALT_BASE + probe, 'camera; clipboard-write *; summarizer ' + ALT_ORIGIN],
+    ['same', testing.BASE_URL + probe, null],
+    ['same_none', testing.BASE_URL + probe, "camera 'none'; ch-ua 'none'"],
+  ];
+  const results = {};
+  const containers = {};
+  let pending = cases.length;
+  window.addEventListener('message', (e) => {
+    results[e.data.name] = e.data;
+    if (--pending === 0) state.resolve();
+  });
+  for (const [name, src, allow] of cases) {
+    const iframe = document.createElement('iframe');
+    iframe.name = name;
+    if (allow) iframe.setAttribute('allow', allow);
+    iframe.src = src + '#' + name;
+    document.documentElement.appendChild(iframe);
+    containers[name] = iframe.featurePolicy.allowedFeatures().length;
+  }
+
+  await state.done(() => {
+    testing.expectEqual({ turnstile: 19, cross: 14, cross_self: 14, cross_camera: 17, same: 75, same_none: 73 }, containers);
+    const summary = (r) => [r.allowed.length, r.fullscreen, r.notification, r.camera, r.clipboard, r.notifications, r.storage, r.summarizer, r.allows];
+    testing.expectEqual([19, true, 'denied', 'denied', 'denied', 'denied', 'prompt', 'unavailable', [true, false, true]], summary(results.turnstile));
+    testing.expectEqual([[], [ALT_ORIGIN]], [results.turnstile.camera_list, results.turnstile.fullscreen_list]);
+    const extra = results.turnstile.allowed.filter((f) => !results.cross.allowed.includes(f)).sort();
+    testing.expectEqual(['autoplay', 'cross-origin-isolated', 'fullscreen', 'keyboard-map', 'xr-spatial-tracking'], extra);
+    testing.expectEqual([14, false, 'denied', 'denied', 'denied', 'denied', 'prompt', 'unavailable', [false, false, true]], summary(results.cross));
+    testing.expectEqual([14, false, 'denied', 'denied', 'denied', 'denied', 'prompt', 'unavailable', [false, false, true]], summary(results.cross_self));
+    testing.expectEqual([17, false, 'denied', 'prompt', 'granted', 'denied', 'prompt', 'downloadable', [false, true, true]], summary(results.cross_camera));
+    testing.expectEqual([ALT_ORIGIN], results.cross_camera.camera_list);
+    testing.expectEqual([75, true, 'default', 'prompt', 'granted', 'prompt', 'prompt', 'downloadable', [true, true, true]], summary(results.same));
+    testing.expectEqual([testing.ORIGIN], results.same.camera_list);
+    testing.expectEqual([73, true, 'default', 'denied', 'granted', 'prompt', 'prompt', 'downloadable', [true, false, false]], summary(results.same_none));
+  });
+}
+</script>

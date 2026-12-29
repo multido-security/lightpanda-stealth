@@ -138,17 +138,12 @@
   }
 </script>
 
-<!-- Regions are in the spec, WPT and Firefox; Chrome doesn't expose them. -->
+<!-- Regions are in the spec, WPT and Firefox; Chrome doesn't expose them
+     (they are only in a -Dwpt_extensions build). -->
 <script id=region>
   {
-    const cue = new VTTCue(0, 1, "test");
-    testing.expectEqual(null, cue.region);
-    const region = new VTTRegion();
-    cue.region = region;
-    testing.expectEqual(region, cue.region);
-    cue.region = null;
-    testing.expectEqual(null, cue.region);
-    testing.expectError("TypeError", () => { cue.region = {}; });
+    testing.expectEqual(undefined, window.VTTRegion);
+    testing.expectFalse('region' in new VTTCue(0, 1, "test"));
   }
 </script>
 

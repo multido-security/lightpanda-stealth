@@ -20,11 +20,18 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const Frame = @import("Frame.zig");
+const URL = @import("URL.zig");
 const Viewport = @import("Viewport.zig");
 const text_measure = @import("text_measure.zig");
 
 const units = @import("css/units.zig");
 const CssParser = @import("css/Parser.zig");
+const shorthands = @import("css/shorthands.zig");
+const keywords = @import("css/keywords.zig");
+const font_family = @import("css/font_family.zig");
+const computed = @import("css/computed.zig");
+const properties = @import("css/properties.zig");
+const color = @import("color.zig");
 const MediaQuery = @import("css/MediaQuery.zig");
 const Element = @import("webapi/Element.zig");
 const popover = @import("webapi/element/popover.zig");
@@ -37,6 +44,7 @@ const CSSRule = @import("webapi/css/CSSRule.zig");
 const CSSStyleRule = @import("webapi/css/CSSStyleRule.zig");
 const CSSStyleSheet = @import("webapi/css/CSSStyleSheet.zig");
 const CSSStyleProperties = @import("webapi/css/CSSStyleProperties.zig");
+const CSSStyleDeclaration = @import("webapi/css/CSSStyleDeclaration.zig");
 
 const log = lp.log;
 const String = lp.String;
@@ -65,6 +73,9 @@ widths: WidthMemo = .{},
 
 // Keyed by property name, pruning to what is (hopefully) one or few rules
 custom_rules: std.StringHashMapUnmanaged(CustomProperty) = .empty,
+
+// Every style rule, for computing the properties the groups don't track
+generic: Generic = .{},
 
 /// The thing to remember about layers is that we can't determine priority's
 /// layer_rank until everything is parsed. So we need to build up meta data when
@@ -98,6 +109,9 @@ pub fn init(frame: *Frame) !StyleManager {
 }
 
 pub fn deinit(self: *StyleManager) void {
+    if (self.generic.memo_arena) |arena| {
+        arena.release();
+    }
     self.arena.release();
 }
 
@@ -273,7 +287,7 @@ fn applyInnerRules(self: *StyleManager, build_arena: Allocator, inner: []const u
 /// comment-aware scan so a `/* { */` in the prelude doesn't split the rule at
 /// the wrong place; the block's own trivia is handled by the CssParser re-parse
 /// in `applyInnerRules`, so only this outer boundary needs the special-case scan.
-fn atRuleBlock(text: []const u8, keyword: []const u8) ?struct { prelude: []const u8, body: []const u8 } {
+pub fn atRuleBlock(text: []const u8, keyword: []const u8) ?struct { prelude: []const u8, body: []const u8 } {
     if (std.ascii.startsWithIgnoreCase(text, keyword) == false) {
         return null;
     }
@@ -456,6 +470,12 @@ fn finalizeLayerRanks(self: *StyleManager, build_arena: Allocator) Allocator.Err
         @field(self, field).stampRules(self);
     }
 
+    for (self.generic.rules.items) |*rule| {
+        if (rule.layer != NO_LAYER) {
+            rule.rank = layers[rule.layer].rank;
+        }
+    }
+
     // Custom rules parse their selectors lazily, but the layer ranks are only
     // known now that every sheet has been read
     var custom_it = self.custom_rules.valueIterator();
@@ -490,7 +510,7 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
     }
     var customs: CustomSink = .{ .allocator = build_arena };
     const folded = try foldDeclarations(Declarations, CssParser.parseStyleBlock(block_text), &customs);
-    _ = try self.addSelectorRules(selector_text, folded.props(.normal), folded.props(.important), customs.map.values(), layer);
+    _ = try self.addSelectorRules(selector_text, .{ .raw = block_text }, folded.props(.normal), folded.props(.important), customs.map.values(), layer);
 
     // CSS Nesting: the rules nested in the block follow their parent in
     // cascade order. Most blocks have none, and every nested rule needs a `{`.
@@ -515,15 +535,25 @@ fn addRawRule(self: *StyleManager, build_arena: Allocator, selector_text: []cons
 // Tracked rules get one group Rule per selector (not per selector list)
 // so each has correct specificity, bucketed by their rightmost selector part.
 // Custom properties are keyed by name instead, and lazily parse the selector.
+// Every rule is also kept whole for computing the other properties.
 // Returns whether the rule set any tracked property.
 fn addSelectorRules(
     self: *StyleManager,
     selector_text: []const u8,
+    source: GenericSource,
     props: Declarations,
     important: Declarations,
     customs: []const CustomDeclaration,
     layer: u16,
 ) !bool {
+    try self.generic.rules.append(self.arena.allocator(), .{
+        .selector_text = selector_text,
+        .source = source,
+        .layer = layer,
+        .order = self.generic.next_order,
+    });
+    self.generic.next_order +|= 1;
+
     const relevant = props.isRelevant() or important.isRelevant();
     if (relevant == false and customs.len == 0) {
         return false;
@@ -643,6 +673,8 @@ fn rebuildIfDirty(self: *StyleManager) !void {
 
     self.custom_rules = .empty;
     try self.custom_rules.ensureTotalCapacity(self.arena.allocator(), custom_rules_count);
+
+    self.generic.reset();
 
     const sheets = self.frame.document._style_sheets orelse return;
     for (sheets._sheets.items) |sheet| {
@@ -1017,6 +1049,25 @@ pub fn position(self: *StyleManager, el: *Element) Position {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .static;
     return self.flowProps(el).position;
+}
+
+/// Whether `el`'s box is the containing block of its absolutely positioned
+/// descendants for something other than its position: a transform, a
+/// filter, perspective, or containment (an inline box takes none of them).
+pub fn containsAbsolute(self: *StyleManager, el: *Element) bool {
+    if (std.mem.eql(u8, self.computedValue(el, "display"), "inline")) return false;
+    inline for (.{ "transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter" }) |name| {
+        if (!std.mem.eql(u8, self.computedValue(el, name), "none")) return true;
+    }
+    var it = std.mem.tokenizeAny(u8, self.computedValue(el, "will-change"), ", ");
+    while (it.next()) |w| inline for (.{ "transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter" }) |name| {
+        if (std.mem.eql(u8, w, name)) return true;
+    };
+    var c = std.mem.tokenizeScalar(u8, self.computedValue(el, "contain"), ' ');
+    while (c.next()) |w| inline for (.{ "layout", "paint", "strict", "content" }) |name| {
+        if (std.mem.eql(u8, w, name)) return true;
+    };
+    return false;
 }
 
 /// `position: fixed` on `el` or on a box above it.
@@ -1475,7 +1526,7 @@ fn addRuleAs(self: *StyleManager, style_rule: *CSSStyleRule, selector_text: []co
     // frame arena and never frees the old one. Worst case we match a stale
     // selector, which is what the rest of this file already does when a rule is
     // mutated without going through sheetModified().
-    return self.addSelectorRules(selector_text, folded.props(.normal), folded.props(.important), customs, NO_LAYER);
+    return self.addSelectorRules(selector_text, .{ .cssom = style }, folded.props(.normal), folded.props(.important), customs, NO_LAYER);
 }
 
 /// The CSSOM counterpart to the nested rules addRawRule adds: a style rule
@@ -1518,6 +1569,8 @@ pub fn ruleInserted(self: *StyleManager, sheet: *CSSStyleSheet, rule: *CSSRule) 
         return self.sheetModified();
     }
     const added = self.addRule(style_rule) catch return self.sheetModified();
+    // The rule joins the computed values' cascade either way
+    self.generic.version +%= 1;
     if (!added) {
         // Nothing tracked changed, so every memoized answer still holds.
         return;
@@ -1626,7 +1679,7 @@ fn extractDeclared(comptime Declared: type, style: *CSSStyleProperties) Slots(De
     var slots: Slots(Declared) = .{};
     var it = style.asCSSStyleDeclaration().iterator();
     while (it.next()) |property| {
-        slots.apply(property._name.str(), property._value.str(), property._important);
+        slots.apply(property._name.str(), property.cascadeValue(), property._important);
     }
     return slots;
 }
@@ -1962,8 +2015,9 @@ const WhiteSpace = struct {
 
     fn uaDefault(tag: Tag) ?WhiteSpace {
         return switch (tag) {
-            .pre => .{ .collapse = .preserve, .wrap = .nowrap },
+            .pre, .select => .{ .collapse = .preserve, .wrap = .nowrap },
             .textarea => .{ .collapse = .preserve, .wrap = .wrap },
+            .option => .{ .collapse = .collapse, .wrap = .nowrap },
             else => null,
         };
     }
@@ -2043,8 +2097,8 @@ pub const Length = packed struct(u35) {
 /// Whether an element is rendered and takes pointer input.
 const Visibility = struct {
     const Declared = struct {
-        // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap" };
+        // Shorthands (flex-flow) arrive as their longhands
+        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-direction", "flex-wrap" };
 
         display: ?Display = null,
         box: ?Box = null,
@@ -2063,19 +2117,6 @@ const Visibility = struct {
                 self.flex_column = isColumnDirection(value);
             } else if (std.ascii.eqlIgnoreCase(name, "flex-wrap")) {
                 self.flex_wrap = isWrap(value);
-            } else if (std.ascii.eqlIgnoreCase(name, "flex-flow")) {
-                self.flex_column = false;
-                self.flex_wrap = false;
-                // Either order; an omitted one resets to row or nowrap
-                var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-                while (it.next()) |token| {
-                    if (isColumnDirection(token)) {
-                        self.flex_column = true;
-                    }
-                    if (isWrap(token)) {
-                        self.flex_wrap = true;
-                    }
-                }
             } else if (std.ascii.eqlIgnoreCase(name, "visibility")) {
                 self.visibility_hidden = parseInheritedFlag(value, &.{ "hidden", "collapse" }, &.{ "visible", "initial" });
             } else if (std.ascii.eqlIgnoreCase(name, "opacity")) {
@@ -2170,7 +2211,8 @@ const Visibility = struct {
 /// An element's box: its size and how it scrolls.
 const Geometry = struct {
     const Declared = struct {
-        const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "flex", "flex-grow", "flex-shrink", "margin", "margin-inline", "margin-left", "margin-right", "margin-inline-start", "margin-inline-end" };
+        // Shorthands (flex, margin, margin-inline) arrive as their longhands
+        const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "flex-grow", "flex-shrink", "margin-left", "margin-right", "margin-inline-start", "margin-inline-end" };
 
         overflow_x_scrolls: ?bool = null,
         overflow_x_clips: ?bool = null,
@@ -2196,32 +2238,6 @@ const Geometry = struct {
                 if (flexFactor(value)) |factor| {
                     self.flex_no_shrink = factor == 0;
                 }
-            } else if (std.ascii.eqlIgnoreCase(name, "flex")) {
-                self.flex_grow = flexShorthandGrows(value);
-                self.flex_no_shrink = flexShorthandNoShrink(value);
-            } else if (std.ascii.eqlIgnoreCase(name, "margin")) {
-                var count: usize = 0;
-                // margin: top [right [bottom [left]]]
-                var tokens: [4][]const u8 = undefined;
-                var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-                while (it.next()) |token| : (count += 1) {
-                    if (count == tokens.len) {
-                        return;
-                    }
-                    tokens[count] = token;
-                }
-                if (count == 0) {
-                    return;
-                }
-                const right = tokens[@min(count - 1, 1)];
-                self.margin_right = Length.parseMargin(right);
-                self.margin_left = Length.parseMargin(if (count == 4) tokens[3] else right);
-            } else if (std.ascii.eqlIgnoreCase(name, "margin-inline")) {
-                // margin-inline: start [end], in a left-to-right flow
-                var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-                const start = it.next() orelse return;
-                self.margin_left = Length.parseMargin(start);
-                self.margin_right = Length.parseMargin(it.next() orelse start);
             } else if (std.ascii.eqlIgnoreCase(name, "margin-left") or std.ascii.eqlIgnoreCase(name, "margin-inline-start")) {
                 self.margin_left = Length.parseMargin(value);
             } else if (std.ascii.eqlIgnoreCase(name, "margin-right") or std.ascii.eqlIgnoreCase(name, "margin-inline-end")) {
@@ -2266,30 +2282,6 @@ const Geometry = struct {
         fn flexFactor(value: []const u8) ?f64 {
             const number = std.fmt.parseFloat(f64, std.mem.trim(u8, value, &std.ascii.whitespace)) catch return null;
             return if (number >= 0) number else null;
-        }
-
-        // `flex: <grow> [<shrink>] [<basis>]`; `auto` grows, `none` and
-        // `initial` don't, and a lone width (`flex: 200px`) is a basis.
-        fn flexShorthandGrows(value: []const u8) bool {
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-            const first = it.next() orelse return false;
-            if (std.ascii.eqlIgnoreCase(first, "auto")) return true;
-            return flexGrows(first);
-        }
-
-        // Only `none` and an explicit 0 shrink factor stop the shrinking; an
-        // omitted shrink is 1. The shrink is the number after the grow.
-        fn flexShorthandNoShrink(value: []const u8) bool {
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-            const first = it.next() orelse return false;
-            if (std.ascii.eqlIgnoreCase(first, "none")) {
-                return true;
-            }
-            if (flexFactor(first) == null) {
-                return false;
-            }
-            const second = it.next() orelse return false;
-            return flexFactor(second) == 0;
         }
 
         // `contain` keeps the scroll in the box, `none` also kills the bounce we
@@ -2671,32 +2663,58 @@ fn Slots(comptime Declared: type) type {
         const Self = @This();
 
         slots: [Declared.names.len]Slot = @splat(.{}),
+        // Stamps each slot's last declaration, so the block applies in
+        // source order: margin-left after margin-inline-start wins the
+        // left margin both set.
+        next_order: u16 = 0,
 
         fn apply(self: *Self, name: []const u8, value: []const u8, important: bool) void {
-            if (CssParser.axisShorthand(name)) |shorthand| {
-                const values = CssParser.splitAxisPair(value) orelse return;
-                self.apply(shorthand.x, values.x, important);
-                self.apply(shorthand.y, values.y, important);
+            // A shorthand declares its longhands, as the CSSOM stores it.
+            // Without an allocator its values are slices of `value`.
+            if (findShorthand(name)) |shorthand| {
+                const expanded = (shorthands.expand(null, shorthand, value, .{}) catch unreachable) orelse return;
+                for (expanded.names, 0..) |longhand, i| {
+                    self.apply(longhand, expanded.values[i], important);
+                }
                 return;
             }
             for (Declared.names, &self.slots) |tracked, *slot| {
                 if (std.ascii.eqlIgnoreCase(name, tracked)) {
-                    slot.apply(value, important);
+                    // a keyword property's invalid value is dropped
+                    if (!shorthands.usesSubstitution(value) and shorthands.cssWideKeyword(std.mem.trim(u8, value, &std.ascii.whitespace)) == null) {
+                        if (keywords.check(tracked, value) == false) return;
+                    }
+                    if (slot.apply(value, important)) {
+                        slot.order = self.next_order;
+                        self.next_order +|= 1;
+                    }
                     return;
                 }
             }
         }
 
         fn props(self: Self, comptime importance: Importance) Declared {
+            // the declared slots, in source order
+            var order: [Declared.names.len]u8 = undefined;
+            var count: usize = 0;
+            for (self.slots, 0..) |s, i| {
+                if (s.value == null) continue;
+                var at = count;
+                while (at > 0 and self.slots[order[at - 1]].order > s.order) : (at -= 1) {
+                    order[at] = order[at - 1];
+                }
+                order[at] = @intCast(i);
+                count += 1;
+            }
             var p: Declared = .{};
-            for (Declared.names, self.slots) |name, s| {
-                const value = s.value orelse continue;
+            for (order[0..count]) |i| {
+                const s = self.slots[i];
                 switch (importance) {
                     .any => {},
                     .normal => if (s.important) continue,
                     .important => if (s.important == false) continue,
                 }
-                p.apply(name, value);
+                p.apply(Declared.names[i], s.value.?);
             }
             return p;
         }
@@ -2705,20 +2723,32 @@ fn Slots(comptime Declared: type) type {
 
 const Importance = enum { any, normal, important };
 
+/// The shorthand `name` names, in any case.
+fn findShorthand(name: []const u8) ?*const shorthands.Shorthand {
+    var buf: [32]u8 = undefined;
+    if (name.len > buf.len) {
+        return null;
+    }
+    return shorthands.find(std.ascii.lowerString(&buf, name));
+}
+
 const Slot = struct {
     value: ?[]const u8 = null,
     important: bool = false,
+    order: u16 = 0,
 
-    fn apply(self: *Slot, value: []const u8, important: bool) void {
+    // Whether the declaration took the slot
+    fn apply(self: *Slot, value: []const u8, important: bool) bool {
         if (self.important and !important) {
-            return;
+            return false;
         }
         if (value.len == 0) {
             self.* = .{};
-            return;
+            return false;
         }
         self.value = value;
         self.important = important;
+        return true;
     }
 };
 
@@ -2752,6 +2782,38 @@ fn importantRuleWins(self: *StyleManager, el: *Element, name: []const u8, value:
         }
     }
     return false;
+}
+
+/// The custom properties `el`'s computed style has (declared on it or
+/// inherited), sorted, allocated in `arena`.
+pub fn computedCustomNames(self: *StyleManager, el: *Element, arena: Allocator) ![]const []const u8 {
+    self.assertOwns(el);
+    try self.rebuildIfDirty();
+    var candidates: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer candidates.deinit(self.frame.local_arena);
+    var keys = self.custom_rules.keyIterator();
+    while (keys.next()) |name| {
+        try candidates.put(self.frame.local_arena, name.*, {});
+    }
+    var current: ?*Element = el;
+    while (current) |elem| : (current = elem.asNode().flatTreeParentElement(self.frame)) {
+        const attr = elem.getAttributeInterned("style") orelse continue;
+        var declarations = CssParser.parseDeclarationsList(attr);
+        while (declarations.next()) |declaration| {
+            if (isCustomProperty(declaration.name)) try candidates.put(self.frame.local_arena, declaration.name, {});
+        }
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    for (candidates.keys()) |name| {
+        if (self.customPropertyValue(el, .wrap(name)) == null) continue;
+        try names.append(arena, try arena.dupe(u8, name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+    return names.items;
 }
 
 /// Computed value of a custom property (`--x`) on `el`, or null when nothing
@@ -2828,39 +2890,891 @@ fn parsedCustomRules(self: *StyleManager, name: []const u8) ![]const ParsedCusto
     return parsed.items;
 }
 
-/// Bounds computedFontSize's ancestor recursion (the parent walk and
-/// `inherit`/relative-unit chains share it).
-const MAX_FONT_ANCESTOR_DEPTH = 32;
+// The cascade of every property, which getComputedStyle reads and the groups
+// above don't track. Every style rule is recorded as the sheets are read, and
+// the first computed value after that indexes their declarations by
+// (physical) longhand, then by the bucket of each selector's rightmost
+// compound, as the groups do. A lookup only sees the rules declaring that
+// property in the element's buckets, strongest first, and stops at the first
+// one that matches.
+const Generic = struct {
+    rules: std.ArrayList(GenericRule) = .empty,
+    index: std.StringHashMapUnmanaged(GenericBuckets) = .empty,
+    // rules[0..indexed] are in `index`
+    indexed: usize = 0,
+    next_seq: u32 = 0,
+    next_order: u32 = 1,
+    // A rule joined without a rebuild
+    version: u32 = 0,
+
+    // Computed values, valid while Page.style_version and `version` hold.
+    // Kept in memo_arena, reset with the memo.
+    memo: std.HashMapUnmanaged(MemoKey, []const u8, MemoContext, 80) = .empty,
+    memo_style_version: usize = 0,
+    memo_version: u32 = 0,
+    memo_arena: ?*lp.Arena = null,
+    // Each element's font-size with the keyword it derives from, reset with
+    // the memo.
+    font_sizes: std.AutoHashMapUnmanaged(*Element, FontSize) = .empty,
+    // computedValue's recursion, through relative values up the tree
+    depth: u16 = 0,
+
+    // The rule list lives in the StyleManager arena, which the rebuild resets
+    fn reset(self: *Generic) void {
+        self.rules = .empty;
+        self.index = .empty;
+        self.indexed = 0;
+        self.next_seq = 0;
+        self.next_order = 1;
+        self.version +%= 1;
+    }
+};
+
+const GenericSource = union(enum) {
+    // A block of a <style> sheet's text
+    raw: []const u8,
+    // A CSSOM rule's declarations, read when the index is built
+    cssom: *CSSStyleProperties,
+};
+
+const GenericRule = struct {
+    selector_text: []const u8,
+    source: GenericSource,
+    layer: u16,
+    order: u32,
+    // The layer's rank, stamped once every layer is known
+    rank: u32 = 0,
+
+    // Without the specificity, which depends on the selector
+    fn priority(self: *const GenericRule, important: bool) u64 {
+        const rank: u64 = if (self.layer == NO_LAYER)
+            (if (important) 0 else UNLAYERED_RANK)
+        else if (important)
+            UNLAYERED_RANK - self.rank
+        else
+            self.rank;
+        const bit: u64 = if (important) IMPORTANT_BIT else 0;
+        return bit | (rank << RANK_SHIFT) | @min(self.order, MAX_DOC_ORDER);
+    }
+};
+
+// One property's declarations, bucketed by selector; each list strongest
+// first once sorted
+const GenericBuckets = struct {
+    id: std.StringHashMapUnmanaged(GenericList) = .empty,
+    class: std.StringHashMapUnmanaged(GenericList) = .empty,
+    tag: std.AutoHashMapUnmanaged(Tag, GenericList) = .empty,
+    other: GenericList = .empty,
+    sorted: bool = true,
+
+    fn list(self: *GenericBuckets, arena: Allocator, key: BucketKey) !*GenericList {
+        return switch (key) {
+            .id => |id| (try self.id.getOrPutValue(arena, id, .empty)).value_ptr,
+            .class => |class| (try self.class.getOrPutValue(arena, class, .empty)).value_ptr,
+            .tag => |tag| (try self.tag.getOrPutValue(arena, tag, .empty)).value_ptr,
+            .other => &self.other,
+        };
+    }
+
+    fn sort(self: *GenericBuckets) void {
+        sortList(&self.other);
+        inline for (.{ &self.id, &self.class, &self.tag }) |map| {
+            var it = map.valueIterator();
+            while (it.next()) |l| sortList(l);
+        }
+        self.sorted = true;
+    }
+
+    fn sortList(l: *GenericList) void {
+        std.mem.sort(GenericEntry, l.items, {}, struct {
+            fn stronger(_: void, a: GenericEntry, b: GenericEntry) bool {
+                // The later declaration of a rule wins
+                return a.priority > b.priority or (a.priority == b.priority and a.seq > b.seq);
+            }
+        }.stronger);
+    }
+};
+
+const GenericList = std.ArrayList(GenericEntry);
+
+const GenericEntry = struct {
+    selector: *const Selector.Selector,
+    // With the selector's specificity
+    priority: u64,
+    // Indexing order: a rule's declarations of a property follow each other
+    seq: u32,
+    value: []const u8,
+    // A shorthand with var(): `value` is its text, and `longhand` the
+    // property of it this entry is
+    pending: ?*const shorthands.Shorthand = null,
+    longhand: []const u8 = "",
+};
+
+const GenericSelector = struct {
+    selector: Selector.Selector,
+    specificity: u32,
+    key: BucketKey,
+};
+
+const MemoKey = struct {
+    el: *Element,
+    name: []const u8,
+};
+
+const MemoContext = struct {
+    pub fn hash(_: MemoContext, key: MemoKey) u64 {
+        var h = std.hash.Wyhash.init(@intFromPtr(key.el));
+        h.update(key.name);
+        return h.final();
+    }
+    pub fn eql(_: MemoContext, a: MemoKey, b: MemoKey) bool {
+        return a.el == b.el and std.mem.eql(u8, a.name, b.name);
+    }
+};
+
+/// Bounds computedValue's recursion through relative values (em, bolder,
+/// currentcolor) up the tree.
+const MAX_COMPUTE_DEPTH = 256;
+
+/// The rules not yet in the index, indexed.
+fn genericIndex(self: *StyleManager) !*std.StringHashMapUnmanaged(GenericBuckets) {
+    const generic = &self.generic;
+    const arena = self.arena.allocator();
+    while (generic.indexed < generic.rules.items.len) {
+        const rule = &generic.rules.items[generic.indexed];
+        generic.indexed += 1;
+
+        // Dynamic pseudo-classes (:hover) never match here
+        var selectors: std.ArrayList(GenericSelector) = .empty;
+        const parsed = SelectorParser.parseList(arena, rule.selector_text) catch &.{};
+        for (parsed) |selector| {
+            const key = getBucketKey(selector.rightmost()) orelse continue;
+            try selectors.append(arena, .{ .selector = selector, .specificity = computeSpecificity(selector), .key = key });
+        }
+        if (selectors.items.len == 0) {
+            continue;
+        }
+        const target: IndexTarget = .{ .rule = rule, .selectors = selectors.items };
+
+        switch (rule.source) {
+            .raw => |block| {
+                var it = CssParser.parseStyleBlock(block);
+                while (it.next()) |declaration| {
+                    try self.indexDeclaration(target, declaration);
+                }
+            },
+            .cssom => |style| {
+                // Copied: the CSSOM can change or free its properties
+                var it = style.asCSSStyleDeclaration().iterator();
+                while (it.next()) |property| {
+                    const name = property._name.str();
+                    if (isCustomProperty(name)) {
+                        continue;
+                    }
+                    const value = try arena.dupe(u8, property.cascadeValue());
+                    if (try computed.cascadeLonghands(arena, name, value)) |longhands| {
+                        for (longhands) |longhand| {
+                            try self.indexLonghand(target, longhand.name, longhand.value, property._important, null);
+                        }
+                        continue;
+                    }
+                    try self.indexLonghand(target, try arena.dupe(u8, name), value, property._important, property._pending);
+                }
+            },
+        }
+    }
+    return &generic.index;
+}
+
+const IndexTarget = struct {
+    rule: *const GenericRule,
+    selectors: []const GenericSelector,
+};
+
+// One declaration of a sheet's block, validated as the CSSOM would: an
+// invalid one is dropped, a shorthand sets its longhands.
+fn indexDeclaration(self: *StyleManager, target: IndexTarget, declaration: CssParser.Declaration) !void {
+    if (isCustomProperty(declaration.name)) {
+        return;
+    }
+    const arena = self.arena.allocator();
+    var buf: [64]u8 = undefined;
+    if (declaration.name.len > buf.len) {
+        return;
+    }
+    const lower = std.ascii.lowerString(&buf, declaration.name);
+    const name = shorthands.longhandAlias(lower) orelse lower;
+    const trimmed = std.mem.trim(u8, declaration.value, &std.ascii.whitespace);
+    if (trimmed.len == 0) {
+        return;
+    }
+    // page-break-after: always is break-after: page
+    const value = if (shorthands.LegacyBreak.of(lower)) |legacy| blk: {
+        if (shorthands.usesSubstitution(trimmed) or shorthands.cssWideKeyword(trimmed) != null) break :blk trimmed;
+        break :blk legacy.toModern(trimmed) orelse return;
+    } else trimmed;
+    const opts: shorthands.Options = .{ .quirks = self.frame.document.isQuirksMode() };
+    if (shorthands.find(name)) |shorthand| {
+        const expanded = try shorthands.expand(arena, shorthand, value, opts) orelse return;
+        const pending: ?*const shorthands.Shorthand = if (expanded.pending) shorthand else null;
+        for (expanded.names, 0..) |longhand, i| {
+            try self.indexLonghand(target, longhand, expanded.values[i], declaration.important, pending);
+        }
+        return;
+    }
+    if (try computed.cascadeLonghands(arena, name, value)) |longhands| {
+        for (longhands) |longhand| {
+            try self.indexLonghand(target, longhand.name, longhand.value, declaration.important, null);
+        }
+        return;
+    }
+    if (properties.isKnown(name) == false) {
+        return;
+    }
+    if (!shorthands.usesSubstitution(value) and shorthands.cssWideKeyword(std.mem.trim(u8, value, &std.ascii.whitespace)) == null) {
+        if (keywords.check(name, value) == false) {
+            return;
+        }
+        if (std.mem.eql(u8, name, "font-family") and try font_family.serialize(arena, value) == null) {
+            return;
+        }
+    }
+    var checked = value;
+    switch (try shorthands.parseLonghand(arena, name, value, opts)) {
+        .invalid => return,
+        .value => |v| checked = v,
+        .unchecked => {},
+    }
+    if (std.mem.endsWith(u8, name, "color") and !shorthands.usesSubstitution(value)) {
+        if (color.parse(value) == .invalid) {
+            return;
+        }
+    }
+    try self.indexLonghand(target, try arena.dupe(u8, name), checked, declaration.important, null);
+}
+
+fn indexLonghand(self: *StyleManager, target: IndexTarget, longhand: []const u8, value: []const u8, important: bool, pending: ?*const shorthands.Shorthand) !void {
+    const arena = self.arena.allocator();
+    const gop = try self.generic.index.getOrPut(arena, computed.physical(longhand));
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .{};
+    }
+    const buckets = gop.value_ptr;
+    buckets.sorted = false;
+    const base = target.rule.priority(important);
+    const seq = self.generic.next_seq;
+    self.generic.next_seq +%= 1;
+    for (target.selectors) |*s| {
+        const list = try buckets.list(arena, s.key);
+        try list.append(arena, .{
+            .selector = &s.selector,
+            .priority = base | (@as(u64, s.specificity) << SPEC_SHIFT),
+            .seq = seq,
+            .value = value,
+            .pending = pending,
+            .longhand = longhand,
+        });
+    }
+}
+
+const Winner = struct {
+    value: []const u8,
+    pending: ?*const shorthands.Shorthand = null,
+    longhand: []const u8 = "",
+};
+
+/// The declaration of the physical longhand `name` that wins for `el`:
+/// the UA's, outranked by the rules', by inline styles and by !important.
+fn cascadedDeclaration(self: *StyleManager, el: *Element, name: []const u8) ?Winner {
+    var best: ?Winner = null;
+    var best_priority: u64 = 0;
+
+    if (CSSStyleDeclaration.uaDefaultValue(el, .wrap(name))) |value| {
+        best = .{ .value = value };
+    } else if (computed.uaValue(uaElement(el), name)) |value| {
+        best = .{ .value = value };
+    }
+    // The UA sheet's hidden elements ([hidden], closed dialogs, …): any
+    // author display beats them.
+    if (std.mem.eql(u8, name, "display") and matchesUaDisplayNoneRule(el, self.frame)) {
+        best = .{ .value = "none" };
+    }
+    // A presentation attribute (SVG) is an author declaration below every rule
+    if (std.mem.eql(u8, name, "font-size")) {
+        if (el.getAttributeSafe(comptime .wrap("font-size"))) |value| {
+            best = .{ .value = value };
+        }
+    }
+
+    const index = self.genericIndex() catch |err| blk: {
+        log.err(.browser, "StyleManager index", .{ .err = err });
+        break :blk &self.generic.index;
+    };
+    if (index.getPtr(name)) |buckets| {
+        if (!buckets.sorted) {
+            buckets.sort();
+        }
+        if (el.getId()) |id| {
+            if (buckets.id.get(id)) |list| self.strongestMatch(list, el, &best, &best_priority);
+        }
+        if (el.getClassName()) |class_attr| {
+            var it = std.mem.tokenizeAny(u8, class_attr, &std.ascii.whitespace);
+            while (it.next()) |class| {
+                if (buckets.class.get(class)) |list| self.strongestMatch(list, el, &best, &best_priority);
+            }
+        }
+        if (buckets.tag.get(el.getTag())) |list| self.strongestMatch(list, el, &best, &best_priority);
+        self.strongestMatch(buckets.other, el, &best, &best_priority);
+    }
+
+    if (el._flags.has_inline_style) {
+        if (el.inlineStyle(self.frame)) |style| {
+            var it = style.asCSSStyleDeclaration().iterator();
+            while (it.next()) |property| {
+                const longhand = property._name.str();
+                const value = if (computed.cascade_shorthands.get(longhand)) |longhands| blk: {
+                    // background, font, transition, animation: kept whole
+                    for (longhands) |l| {
+                        if (std.mem.eql(u8, l, name)) break;
+                    } else continue;
+                    break :blk self.cascadeLonghandOf(longhand, property.cascadeValue(), name) orelse continue;
+                } else if (std.mem.eql(u8, computed.physical(longhand), name))
+                    property.cascadeValue()
+                else
+                    continue;
+                const p = if (property._important) INLINE_IMPORTANT_PRIORITY else INLINE_PRIORITY;
+                if (p >= best_priority) {
+                    best = .{ .value = value, .pending = property._pending, .longhand = longhand };
+                    best_priority = p;
+                }
+            }
+        }
+    }
+    return best;
+}
+
+// The first entry of the list, strongest first, that matches `el`, when it
+// outranks `best`
+fn strongestMatch(self: *StyleManager, list: GenericList, el: *Element, best: *?Winner, best_priority: *u64) void {
+    for (list.items) |*entry| {
+        if (entry.priority < best_priority.*) {
+            return;
+        }
+        if (matchesSelector(el, entry.selector.*, self.frame)) {
+            best.* = .{ .value = entry.value, .pending = entry.pending, .longhand = entry.longhand };
+            best_priority.* = entry.priority;
+            return;
+        }
+    }
+}
+
+// One longhand of an inline background, font, transition or animation
+fn cascadeLonghandOf(self: *StyleManager, shorthand: []const u8, value: []const u8, longhand: []const u8) ?[]const u8 {
+    const arena = (self.freshComputedMemo() catch return null).memo_arena.?.allocator();
+    const longhands = (computed.cascadeLonghands(arena, shorthand, value) catch return null) orelse return null;
+    for (longhands) |l| {
+        if (std.mem.eql(u8, l.name, longhand)) return l.value;
+    }
+    return null;
+}
+
+fn uaElement(el: *Element) computed.UaElement {
+    var ua: computed.UaElement = .{ .tag = el.getTagNameLower(), .is_link = isLink(el) };
+    switch (el.getTag()) {
+        .input => if (el.is(Input)) |input| {
+            ua.input_type = input._input_type.toString();
+        },
+        .select => {
+            // A list box: multiple, or a size above 1
+            const size = if (el.getAttributeSafe(comptime .wrap("size"))) |v| std.fmt.parseInt(i32, std.mem.trim(u8, v, &std.ascii.whitespace), 10) catch 0 else 0;
+            ua.list_box = el.hasAttributeSafe(comptime .wrap("multiple")) or size > 1;
+        },
+        else => {},
+    }
+    return ua;
+}
+
+fn isLink(el: *Element) bool {
+    const tag = el.getTag();
+    return (tag == .a or tag == .area) and el.hasAttributeInterned("href");
+}
+
+const CascadedValue = union(enum) {
+    value: []const u8,
+    inherit,
+    initial,
+    unset,
+    revert,
+    // Nothing declares it
+    none,
+};
+
+/// The winning declaration's value for `el`, its var()s substituted.
+fn cascadedValue(self: *StyleManager, el: *Element, name: []const u8, arena: Allocator) CascadedValue {
+    const winner = self.cascadedDeclaration(el, name) orelse return .none;
+    var value = winner.value;
+    if (winner.pending != null or shorthands.usesSubstitution(value)) {
+        // Invalid at computed-value time: as if unset
+        value = self.substituteVars(el, value, arena, 0) orelse return .unset;
+        if (winner.pending) |shorthand| {
+            const expanded = (shorthands.expand(arena, shorthand, value, .{}) catch null) orelse return .unset;
+            value = expanded.get(winner.longhand) orelse return .unset;
+        }
+    }
+    value = std.mem.trim(u8, value, &std.ascii.whitespace);
+    if (value.len == 0) {
+        return .unset;
+    }
+    if (winner.pending != null or shorthands.usesSubstitution(winner.value)) {
+        // What the var()s gave must be valid for the property
+        switch (shorthands.parseLonghand(arena, name, value, .{}) catch return .unset) {
+            .invalid => return .unset,
+            .value, .unchecked => {},
+        }
+        if (std.mem.endsWith(u8, name, "color") and shorthands.cssWideKeyword(value) == null and color.parse(value) == .invalid) {
+            return .unset;
+        }
+    }
+    if (shorthands.cssWideKeyword(value)) |keyword| {
+        if (std.mem.eql(u8, keyword, "inherit")) return .inherit;
+        if (std.mem.eql(u8, keyword, "initial")) return .initial;
+        if (std.mem.eql(u8, keyword, "unset")) return .unset;
+        return .revert;
+    }
+    return .{ .value = value };
+}
+
+/// `value` with each var() replaced by the custom property's value on `el`,
+/// or its fallback; null when one has neither.
+fn substituteVars(self: *StyleManager, el: *Element, value: []const u8, arena: Allocator, depth: u8) ?[]const u8 {
+    if (depth > 16) {
+        return null;
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var i: usize = 0;
+    while (i < value.len) {
+        const start = std.ascii.findIgnoreCasePos(value, i, "var(") orelse {
+            out.writer.writeAll(value[i..]) catch return null;
+            break;
+        };
+        out.writer.writeAll(value[i..start]) catch return null;
+        // the matching paren
+        var depth_paren: usize = 1;
+        var j = start + 4;
+        while (j < value.len and depth_paren > 0) : (j += 1) {
+            switch (value[j]) {
+                '(' => depth_paren += 1,
+                ')' => depth_paren -= 1,
+                else => {},
+            }
+        }
+        if (depth_paren != 0) {
+            return null;
+        }
+        const inner = value[start + 4 .. j - 1];
+        const comma = std.mem.indexOfScalar(u8, inner, ',');
+        const name = std.mem.trim(u8, if (comma) |c| inner[0..c] else inner, &std.ascii.whitespace);
+        if (!isCustomProperty(name)) {
+            return null;
+        }
+        const replacement = blk: {
+            if (self.customPropertyValue(el, .wrap(name))) |custom| {
+                const trimmed = std.mem.trim(u8, custom, &std.ascii.whitespace);
+                if (trimmed.len > 0) break :blk trimmed;
+            }
+            const c = comma orelse return null;
+            break :blk std.mem.trim(u8, inner[c + 1 ..], &std.ascii.whitespace);
+        };
+        const substituted = if (std.ascii.findIgnoreCase(replacement, "var(") != null)
+            self.substituteVars(el, replacement, arena, depth + 1) orelse return null
+        else
+            replacement;
+        out.writer.writeAll(substituted) catch return null;
+        i = j;
+    }
+    return out.written();
+}
+
+fn freshComputedMemo(self: *StyleManager) !*Generic {
+    const generic = &self.generic;
+    const arena = generic.memo_arena orelse blk: {
+        const arena = try self.frame.getArena(.medium, "StyleManager.computed");
+        generic.memo_arena = arena;
+        break :blk arena;
+    };
+    const style_version = self.frame.page.style_version;
+    // Never under a computation still using the memo
+    const stale = generic.memo_style_version != style_version or generic.memo_version != generic.version;
+    if (stale and generic.depth == 0) {
+        generic.memo = .empty;
+        generic.font_sizes = .empty;
+        arena.resetRetain();
+        generic.memo_style_version = style_version;
+        generic.memo_version = generic.version;
+    }
+    return generic;
+}
+
+/// The computed value of the longhand `name` (lowercase) on `el`, as the
+/// cascade, inheritance and initial values give it. Relative lengths are px,
+/// colors are rgb(), keywords Chrome computes are numbers. Valid until the
+/// next style change.
+pub fn computedValue(self: *StyleManager, el: *Element, name: []const u8) []const u8 {
+    const value = self.computedOwnValue(el, name);
+    if (std.ascii.eqlIgnoreCase(value, "currentcolor") and inheritsCurrentColor(computed.physical(name))) {
+        return self.computedValue(el, "color");
+    }
+    return value;
+}
+
+// An inherited color property inherits currentcolor as the keyword, not as
+// the parent's color: it follows each element's own color.
+fn inheritsCurrentColor(name: []const u8) bool {
+    if (!std.mem.endsWith(u8, name, "-color")) return false;
+    const property = properties.get(name) orelse return false;
+    return property.inherited;
+}
+
+fn computedOwnValue(self: *StyleManager, el: *Element, name: []const u8) []const u8 {
+    self.assertOwns(el);
+    if (self.generic.depth == 0) {
+        // Not under a computation, which holds rules of the arena it resets
+        self.rebuildIfDirty() catch {};
+    }
+    const phys = computed.physical(name);
+    const generic = self.freshComputedMemo() catch return initialComputed(phys);
+    if (generic.memo.get(.{ .el = el, .name = phys })) |value| {
+        return value;
+    }
+    if (generic.depth >= MAX_COMPUTE_DEPTH) {
+        return initialComputed(phys);
+    }
+    generic.depth += 1;
+    defer generic.depth -= 1;
+    return self.computeLonghand(el, phys) catch |err| {
+        log.err(.browser, "StyleManager computedValue", .{ .err = err });
+        return initialComputed(phys);
+    };
+}
+
+fn initialComputed(name: []const u8) []const u8 {
+    const property = properties.get(name) orelse return "";
+    return property.initial orelse "";
+}
+
+// Walks up while the value inherits, then sets the computed value of each
+// element on the way back down.
+fn computeLonghand(self: *StyleManager, el: *Element, name: []const u8) ![]const u8 {
+    const arena = self.generic.memo_arena.?.allocator();
+    if (std.mem.eql(u8, name, "font-size")) {
+        // It inherits a keyword, not a size: see fontSizeOf.
+        const value = try writePx(arena, (try self.fontSizeOf(el)).px);
+        try self.generic.memo.put(arena, .{ .el = el, .name = try arena.dupe(u8, name) }, value);
+        return value;
+    }
+    const inherited = if (properties.get(name)) |p| p.inherited else false;
+    const key_name = try arena.dupe(u8, name);
+
+    var path: std.ArrayList(*Element) = .empty;
+    var above: ?[]const u8 = null;
+    var current: ?*Element = el;
+    while (current) |c| {
+        if (self.generic.memo.get(.{ .el = c, .name = name })) |value| {
+            above = value;
+            break;
+        }
+        const own: ?[]const u8 = switch (self.cascadedValue(c, name, arena)) {
+            .value => |v| v,
+            .initial => null,
+            .inherit => {
+                try path.append(arena, c);
+                current = c.asNode().flatTreeParentElement(self.frame);
+                continue;
+            },
+            .unset, .none => if (inherited) {
+                try path.append(arena, c);
+                current = c.asNode().flatTreeParentElement(self.frame);
+                continue;
+            } else null,
+            .revert => blk: {
+                if (CSSStyleDeclaration.uaDefaultValue(c, .wrap(name)) orelse computed.uaValue(uaElement(c), name)) |ua| {
+                    break :blk ua;
+                }
+                if (inherited) {
+                    try path.append(arena, c);
+                    current = c.asNode().flatTreeParentElement(self.frame);
+                    continue;
+                }
+                break :blk null;
+            },
+        };
+        const specified = own orelse computed.specifiedInitial(name) orelse initialComputed(name);
+        const value = try arena.dupe(u8, try self.computeSpecified(c, name, specified, arena));
+        try self.generic.memo.put(arena, .{ .el = c, .name = key_name }, value);
+        above = value;
+        break;
+    }
+
+    // The root inherits the initial value
+    const top = above orelse blk: {
+        const root = if (path.items.len > 0) path.items[path.items.len - 1] else el;
+        const specified = computed.specifiedInitial(name) orelse initialComputed(name);
+        break :blk try arena.dupe(u8, try self.computeSpecified(root, name, specified, arena));
+    };
+    for (path.items) |c| {
+        try self.generic.memo.put(arena, .{ .el = c, .name = key_name }, top);
+    }
+    return self.generic.memo.get(.{ .el = el, .name = name }) orelse top;
+}
+
+fn lengthsFor(self: *StyleManager, el: *Element, font_size: f64) computed.Lengths {
+    const viewport = self.frame.page.getViewport();
+    const root = self.frame.document.getDocumentElement();
+    return .{
+        .font_size = font_size,
+        .root_font_size = if (root == null or root.? == el) DEFAULT_FONT_SIZE else self.computedFontSize(root),
+        .viewport_width = @floatFromInt(viewport.width),
+        .viewport_height = @floatFromInt(viewport.height),
+    };
+}
+
+// The longhands whose width is 0 while their style is none or hidden. Not
+// column-rule-width: Chrome 155 keeps it whatever the style.
+const zeroed_widths: std.StaticStringMap([]const u8) = .initComptime(.{
+    .{ "border-top-width", "border-top-style" },
+    .{ "border-right-width", "border-right-style" },
+    .{ "border-bottom-width", "border-bottom-style" },
+    .{ "border-left-width", "border-left-style" },
+});
+
+/// A specified value (no keyword left) in computed form.
+fn computeSpecified(self: *StyleManager, el: *Element, name: []const u8, value: []const u8, arena: Allocator) ![]const u8 {
+    if ((std.mem.eql(u8, name, "min-width") or std.mem.eql(u8, name, "min-height")) and std.ascii.eqlIgnoreCase(value, "auto")) {
+        // Only a flex or grid item has an automatic minimum; elsewhere it's 0.
+        return if (self.isFlexOrGridItem(el)) "auto" else "0px";
+    }
+    if (std.mem.eql(u8, name, "color") or std.mem.endsWith(u8, name, "-color")) {
+        if (std.ascii.eqlIgnoreCase(value, "currentcolor")) {
+            if (inheritsCurrentColor(name)) {
+                // resolved where it is read
+                return "currentcolor";
+            }
+            if (std.mem.eql(u8, name, "color")) {
+                const p = el.asNode().flatTreeParentElement(self.frame) orelse return initialComputed(name);
+                return self.computedValue(p, "color");
+            }
+            return self.computedValue(el, "color");
+        }
+        const parsed = switch (color.parse(value)) {
+            .value => |v| v,
+            .invalid, .unsupported => return value,
+        };
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        parsed.writeComputed(&buf.writer) catch return error.OutOfMemory;
+        return buf.written();
+    }
+    if (zeroed_widths.get(name)) |style_name| {
+        const style = self.computedValue(el, style_name);
+        if (std.mem.eql(u8, style, "none") or std.mem.eql(u8, style, "hidden")) {
+            return "0px";
+        }
+    }
+    if (zeroed_widths.has(name) or std.mem.eql(u8, name, "outline-width") or std.mem.eql(u8, name, "column-rule-width") or std.mem.eql(u8, name, "row-rule-width")) {
+        if (computed.lineWidthKeyword(value)) |px| {
+            return px;
+        }
+    }
+    if (std.mem.eql(u8, name, "font-weight")) {
+        const parent = el.asNode().flatTreeParentElement(self.frame);
+        const parent_weight: f64 = if (parent) |p| std.fmt.parseFloat(f64, self.computedValue(p, "font-weight")) catch 400 else 400;
+        const weight = computed.fontWeight(value, parent_weight) orelse parent_weight;
+        var buf: std.Io.Writer.Allocating = .init(arena);
+        shorthands.writeNumber(&buf.writer, weight) catch return error.OutOfMemory;
+        return buf.written();
+    }
+    if (std.mem.eql(u8, name, "font-family")) {
+        return computed.fontFamily(arena, value);
+    }
+    if (std.mem.eql(u8, name, "word-spacing") and std.ascii.eqlIgnoreCase(value, "normal")) {
+        return "0px";
+    }
+    if (std.mem.eql(u8, name, "font-stretch")) {
+        if (computed.fontStretch(value)) |percent| return percent;
+    }
+    if (std.mem.eql(u8, name, "background-image")) {
+        return self.absoluteUrls(arena, value);
+    }
+    if (std.mem.eql(u8, name, "line-height")) {
+        if (std.mem.endsWith(u8, value, "%")) {
+            const percent = std.fmt.parseFloat(f64, value[0 .. value.len - 1]) catch return value;
+            return writePx(arena, percent / 100 * self.computedFontSize(el));
+        }
+    }
+    // Without a number or a function there is no length to resolve.
+    const absolute = if (std.mem.indexOfAny(u8, value, "0123456789(") == null)
+        value
+    else
+        try computed.absolutizeAs(arena, value, self.lengthsFor(el, self.computedFontSize(el)), if (std.mem.eql(u8, name, "transform")) .exact else .serialized);
+    if (computed.isIdent(absolute) and !computed.keepsCase(name)) {
+        for (absolute) |c| {
+            if (std.ascii.isUpper(c)) return std.ascii.allocLowerString(arena, absolute);
+        }
+    }
+    return absolute;
+}
+
+/// Whether `el` lays out in a flex or grid container: in flow, and its box
+/// parent (past display:contents ancestors) is one.
+fn isFlexOrGridItem(self: *StyleManager, el: *Element) bool {
+    const pos = self.computedValue(el, "position");
+    if (std.mem.eql(u8, pos, "absolute") or std.mem.eql(u8, pos, "fixed")) return false;
+    // display:contents makes no box of its own.
+    if (std.mem.eql(u8, self.computedValue(el, "display"), "contents")) return false;
+    var parent = el.asNode().flatTreeParentElement(self.frame);
+    while (parent) |p| {
+        const d = self.computedValue(p, "display");
+        if (std.mem.eql(u8, d, "contents")) {
+            parent = p.asNode().flatTreeParentElement(self.frame);
+            continue;
+        }
+        return std.mem.indexOf(u8, d, "flex") != null or std.mem.indexOf(u8, d, "grid") != null;
+    }
+    return false;
+}
+
+// Each url() as Chrome computes it: absolute, and quoted
+fn absoluteUrls(self: *StyleManager, arena: Allocator, value: []const u8) ![]const u8 {
+    if (std.ascii.findIgnoreCase(value, "url(") == null) {
+        return value;
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var i: usize = 0;
+    while (std.ascii.findIgnoreCasePos(value, i, "url(")) |start| {
+        const end = std.mem.indexOfScalarPos(u8, value, start, ')') orelse break;
+        out.writer.writeAll(value[i..start]) catch return error.OutOfMemory;
+        const inner = std.mem.trim(u8, value[start + 4 .. end], &std.ascii.whitespace);
+        const unquoted = if (inner.len >= 2 and (inner[0] == '"' or inner[0] == '\'') and inner[inner.len - 1] == inner[0]) inner[1 .. inner.len - 1] else inner;
+        const absolute = URL.resolve(arena, self.frame.base(), unquoted, .{}) catch unquoted;
+        out.writer.print("url(\"{s}\")", .{absolute}) catch return error.OutOfMemory;
+        i = end + 1;
+    }
+    out.writer.writeAll(value[i..]) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn writePx(arena: Allocator, px: f64) ![]const u8 {
+    var buf: std.Io.Writer.Allocating = .init(arena);
+    shorthands.writeNumber(&buf.writer, px) catch return error.OutOfMemory;
+    buf.writer.writeAll("px") catch return error.OutOfMemory;
+    return buf.written();
+}
+
+/// computed white-space, from its two longhands
+pub fn whiteSpaceKeyword(self: *StyleManager, el: *Element) []const u8 {
+    const ws = self.whiteSpace(el);
+    if (ws.collapse and !ws.newlines) return if (ws.wrap) "normal" else "nowrap";
+    if (ws.collapse and ws.newlines) return if (ws.wrap) "pre-line" else "preserve-breaks nowrap";
+    return if (ws.wrap) "pre-wrap" else "pre";
+}
 
 /// The font-size an element inherits when nothing declares one and when an
 /// element is part of a frameless document.
 pub const DEFAULT_FONT_SIZE = 16;
 
-/// Computed font-size in CSS pixels. We do what we can, namely inline styles
-/// font-related attributes, up the parent chain.
+/// Computed font-size in CSS pixels, from the cascade: rules, inline styles,
+/// the UA defaults and the font-size presentation attribute, up the parent
+/// chain.
 pub fn computedFontSize(self: *StyleManager, element: ?*Element) f64 {
     self.assertOwns(element);
-    return self.computedFontSizeAt(element, 0);
+    const el = element orelse return DEFAULT_FONT_SIZE;
+    if (self.generic.depth == 0) {
+        self.rebuildIfDirty() catch {};
+    }
+    _ = self.freshComputedMemo() catch return DEFAULT_FONT_SIZE;
+    const size = self.fontSizeOf(el) catch return DEFAULT_FONT_SIZE;
+    return size.px;
 }
 
-fn computedFontSizeAt(self: *StyleManager, element: ?*Element, depth: u8) f64 {
-    if (depth >= MAX_FONT_ANCESTOR_DEPTH) {
-        return DEFAULT_FONT_SIZE;
-    }
-    const current = element orelse return DEFAULT_FONT_SIZE;
-    const parent = current.asNode().flatTreeParentElement(self.frame);
+/// A computed font-size. Chrome keeps the keyword a size derives from (with
+/// the em, % or smaller/larger factors applied since), and resolves it for
+/// each element's own family: a lone `monospace` makes medium 13px.
+const FontSize = struct {
+    px: f64,
+    keyword: ?u3 = null,
+    factor: f64 = 1,
+};
 
-    if (self.inlineStyleValue(current, comptime .wrap("font-size"))) |raw| {
-        if (self.parseFontSize(raw, parent, depth + 1)) |size| {
-            return size;
+const font_size_keyword_names = [_][]const u8{ "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large" };
+// Chrome's keyword sizes for a 16px medium, and for monospace's 13px.
+const font_size_keyword_px = [2][8]f64{
+    .{ 9, 10, 13, 16, 18, 24, 32, 48 },
+    .{ 9, 10, 12, 13, 16, 20, 26, 39 },
+};
+const MEDIUM: u3 = 3;
+
+fn fontSizeOf(self: *StyleManager, el: *Element) !FontSize {
+    const generic = &self.generic;
+    if (generic.font_sizes.get(el)) |size| return size;
+    const arena = generic.memo_arena.?.allocator();
+    // Up to the first element already known, then back down.
+    var path: std.ArrayList(*Element) = .empty;
+    var above: FontSize = .{ .px = DEFAULT_FONT_SIZE, .keyword = MEDIUM };
+    var current: ?*Element = el;
+    while (current) |c| {
+        if (generic.font_sizes.get(c)) |size| {
+            above = size;
+            break;
         }
+        if (path.items.len >= MAX_COMPUTE_DEPTH) break;
+        try path.append(arena, c);
+        current = c.asNode().flatTreeParentElement(self.frame);
     }
-    if (current.getAttributeSafe(comptime .wrap("font-size"))) |raw| {
-        if (self.parseFontSize(raw, parent, depth + 1)) |size| {
-            return size;
-        }
+    var i = path.items.len;
+    while (i > 0) {
+        i -= 1;
+        const c = path.items[i];
+        above = self.ownFontSize(c, above, arena);
+        try generic.font_sizes.put(arena, c, above);
     }
-    return self.computedFontSizeAt(parent, depth + 1);
+    return above;
+}
+
+fn ownFontSize(self: *StyleManager, el: *Element, parent: FontSize, arena: Allocator) FontSize {
+    const declared: ?[]const u8 = switch (self.cascadedValue(el, "font-size", arena)) {
+        .value => |v| v,
+        .initial => "medium",
+        .inherit, .unset, .none => null,
+        .revert => CSSStyleDeclaration.uaDefaultValue(el, comptime .wrap("font-size")) orelse computed.uaValue(uaElement(el), "font-size"),
+    };
+    var size = if (declared) |v| self.declaredFontSize(el, v, parent) else parent;
+    if (size.keyword) |k| {
+        const family = std.mem.trim(u8, self.computedValue(el, "font-family"), " ");
+        const mono = std.ascii.eqlIgnoreCase(family, "monospace");
+        size.px = font_size_keyword_px[@intFromBool(mono)][k] * size.factor;
+    }
+    return size;
+}
+
+fn declaredFontSize(self: *StyleManager, el: *Element, raw: []const u8, parent: FontSize) FontSize {
+    const value = std.mem.trim(u8, raw, " \t\r\n\x0c");
+    for (font_size_keyword_names, 0..) |name, k| {
+        if (std.ascii.eqlIgnoreCase(value, name)) return .{ .px = 0, .keyword = @intCast(k) };
+    }
+    const factor: ?f64 = if (std.ascii.eqlIgnoreCase(value, "smaller"))
+        1.0 / 1.2
+    else if (std.ascii.eqlIgnoreCase(value, "larger"))
+        1.2
+    else if (units.parse(value)) |parsed| switch (parsed.unit) {
+        .em => parsed.value,
+        .percentage => parsed.value / 100,
+        else => null,
+    } else |_| null;
+    if (factor) |f| {
+        if (f < 0) return parent;
+        if (parent.keyword) |k| return .{ .px = 0, .keyword = k, .factor = parent.factor * f };
+        return .{ .px = parent.px * f };
+    }
+    return .{ .px = self.parseFontSize(value, el) orelse parent.px };
 }
 
 /// `inherit`, or `unset` on an inherited property.
@@ -2896,31 +3810,35 @@ const font_size_keywords = std.StaticStringMapWithEql(f64, std.static_string_map
     .{ "xxx-large", 48 },
 });
 
-fn parseFontSize(self: *StyleManager, raw: []const u8, parent: ?*Element, depth: u8) ?f64 {
+/// A declared font-size in px; null for a value that doesn't parse, which
+/// the cascade drops.
+fn parseFontSize(self: *StyleManager, raw: []const u8, el: *Element) ?f64 {
     const value = std.mem.trim(u8, raw, " \t\r\n\x0c");
-    if (inheritsKeyword(value)) {
-        return self.computedFontSizeAt(parent, depth);
-    }
-    if (std.ascii.eqlIgnoreCase(value, "initial")) {
-        return DEFAULT_FONT_SIZE;
-    }
+    const parent = el.asNode().flatTreeParentElement(self.frame);
     if (font_size_keywords.get(value)) |size| {
         return size;
     }
     if (std.ascii.eqlIgnoreCase(value, "smaller")) {
-        return self.computedFontSizeAt(parent, depth) / 1.2;
+        return self.computedFontSize(parent) / 1.2;
     }
     if (std.ascii.eqlIgnoreCase(value, "larger")) {
-        return self.computedFontSizeAt(parent, depth) * 1.2;
+        return self.computedFontSize(parent) * 1.2;
+    }
+    const parent_size = self.computedFontSize(parent);
+    const lengths = self.lengthsFor(el, parent_size);
+    if (computed.evalMath(value, lengths)) |q| {
+        return if (q.px and q.value >= 0) q.value else null;
     }
 
     const parsed = units.parse(value) catch return null;
     const factor = units.absoluteLengthFactor(parsed.unit) orelse switch (parsed.unit) {
-        .percentage => self.computedFontSizeAt(parent, depth) / 100.0,
-        .em => self.computedFontSizeAt(parent, depth),
-        .ex => self.computedFontSizeAt(parent, depth) / 2.0,
+        .percentage => parent_size / 100.0,
+        .em => parent_size,
+        .ex => parent_size / 2.0,
         // The root's own `rem` resolves against the initial size.
-        .rem => if (parent == null) DEFAULT_FONT_SIZE else self.computedFontSizeAt(self.frame.document.getDocumentElement(), depth),
+        .rem => lengths.root_font_size,
+        .vw => lengths.viewport_width / 100.0,
+        .vh => lengths.viewport_height / 100.0,
         else => return null,
     };
     const size = parsed.value * factor;

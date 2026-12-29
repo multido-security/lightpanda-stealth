@@ -39,8 +39,8 @@ pub fn fromError(err: anyerror) ?DOMException {
     return switch (err) {
         error.SyntaxError => .{ ._code = .syntax_error },
         error.InvalidCharacterError => .{ ._code = .invalid_character_error },
-        error.NotFound => .{ ._code = .not_found },
-        error.NotSupported => .{ ._code = .not_supported },
+        error.NotFound, error.NotFoundError => .{ ._code = .not_found },
+        error.NotSupported, error.NotSupportedError => .{ ._code = .not_supported },
         error.HierarchyError => .{ ._code = .hierarchy_error },
         error.IndexSizeError => .{ ._code = .index_size_error },
         error.InvalidStateError => .{ ._code = .invalid_state_error },
@@ -122,37 +122,39 @@ pub fn getMessage(self: *const DOMException) []const u8 {
     if (self._custom_message) |msg| {
         return msg;
     }
+    // Blink's defaults (dom_exception.cc), each found verbatim in the
+    // Chrome 155 binary.
     return switch (self._code) {
         .none => "",
-        .index_size_error => "Index or size is negative or greater than the allowed amount",
-        .hierarchy_error => "The operation would yield an incorrect node tree",
-        .wrong_document_error => "The object is in the wrong document",
-        .invalid_character_error => "The string contains invalid characters",
-        .no_modification_allowed_error => "The object can not be modified",
-        .not_found => "The object can not be found here",
-        .not_supported => "The operation is not supported",
-        .inuse_attribute_error => "The attribute already in use",
-        .invalid_state_error => "The object is in an invalid state",
-        .syntax_error => "The string did not match the expected pattern",
-        .invalid_modification_error => "The object can not be modified in this way",
-        .namespace_error => "The operation is not allowed by Namespaces in XML",
-        .invalid_access_error => "The object does not support the operation or argument",
-        .type_mismatch_error => "The type of an object was incompatible with the expected type of the parameter associated to the object",
-        .security_error => "The operation is insecure",
-        .network_error => "A network error occurred",
-        .abort_error => "The operation was aborted",
-        .url_mismatch_error => "The given URL does not match another URL",
-        .quota_exceeded_error => "The quota has been exceeded",
-        .timeout_error => "The operation timed out",
-        .invalid_node_type_error => "The supplied node is incorrect or has an incorrect ancestor for this operation",
-        .data_clone_error => "The object can not be cloned",
+        .index_size_error => "Index or size was negative, or greater than the allowed value.",
+        .hierarchy_error => "A Node was inserted somewhere it doesn't belong.",
+        .wrong_document_error => "A Node was used in a different document than the one that created it (that doesn't support it).",
+        .invalid_character_error => "The string contains invalid characters.",
+        .no_modification_allowed_error => "An attempt was made to modify an object where modifications are not allowed.",
+        .not_found => "An attempt was made to reference a Node in a context where it does not exist.",
+        .not_supported => "The implementation did not support the requested type of object or operation.",
+        .inuse_attribute_error => "An attempt was made to add an attribute that is already in use elsewhere.",
+        .invalid_state_error => "An attempt was made to use an object that is not, or is no longer, usable.",
+        .syntax_error => "An invalid or illegal string was specified.",
+        .invalid_modification_error => "The object can not be modified in this way.",
+        .namespace_error => "An attempt was made to create or change an object in a way which is incorrect with regard to namespaces.",
+        .invalid_access_error => "A parameter or an operation was not supported by the underlying object.",
+        .type_mismatch_error => "The type of an object was incompatible with the expected type of the parameter associated to the object.",
+        .security_error => "An attempt was made to break through the security policy of the user agent.",
+        .network_error => "A network error occurred.",
+        .abort_error => "The user aborted a request.",
+        .url_mismatch_error => "A worker global scope represented an absolute URL that is not equal to the resulting absolute URL.",
+        .quota_exceeded_error => "An attempt was made to add something to storage that exceeded the quota.",
+        .timeout_error => "A timeout occurred.",
+        .invalid_node_type_error => "The supplied node is invalid or has an invalid ancestor for this operation.",
+        .data_clone_error => "An object could not be cloned.",
         .operation_error => "The operation failed for an operation-specific reason",
-        .data_error => "Data provided to an operation does not meet requirements",
-        .constraint_error => "A mutation operation in the transaction failed because a constraint was not satisfied",
-        .version_error => "An attempt was made to open a database using a lower version than the existing version",
-        .transaction_inactive_error => "A request was placed against a transaction which is currently not active, or which is finished",
-        .read_only_error => "A mutation operation was attempted in a read-only transaction",
-        .not_allowed_error => "Permission denied",
+        .data_error => "The data provided does not meet requirements.",
+        .constraint_error => "A mutation operation in the transaction failed because a constraint was not satisfied.",
+        .version_error => "An attempt was made to open a database using a lower version than the existing version.",
+        .transaction_inactive_error => "A request was placed against a transaction which is either currently not active, or which is finished.",
+        .read_only_error => "A write operation was attempted in a read-only transaction.",
+        .not_allowed_error => "The request is not allowed by the user agent or the platform in the current context.",
     };
 }
 
@@ -278,7 +280,8 @@ pub const JsApi = struct {
     pub const code = bridge.accessor(DOMException.getCode, null, .{});
     pub const name = bridge.accessor(DOMException.getName, null, .{});
     pub const message = bridge.accessor(DOMException.getMessage, null, .{});
-    pub const toString = bridge.function(DOMException.toString, .{});
+    // No toString of its own: Error.prototype's, which it inherits, gives the
+    // same "name: message".
 
     // Legacy error code constants (on both prototype and constructor)
     pub const INDEX_SIZE_ERR = bridge.property(1, .{ .template = true });
@@ -311,4 +314,5 @@ pub const JsApi = struct {
 const testing = @import("../../testing.zig");
 test "WebApi: DOMException" {
     try testing.htmlRunner("domexception.html", .{});
+    try testing.htmlRunner("binding_errors.html", .{});
 }

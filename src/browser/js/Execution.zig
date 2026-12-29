@@ -70,6 +70,10 @@ url: *[:0]const u8,
 // Pointer to the charset field of the global (Page or WorkerGlobalScope).
 charset: *[]const u8,
 
+// The mDNS name WebRTC gives this machine's address in this document's
+// candidates, made on first use.
+webrtc_mdns_host: ?[36 + ".local".len]u8 = null,
+
 pub fn dupeString(self: *const Execution, value: []const u8) ![]const u8 {
     if (String.intern(value)) |v| {
         return v;

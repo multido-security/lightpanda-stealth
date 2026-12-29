@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><head><style>
+body { margin: 0 }
+#plain { margin: 37px 0 0 53px; width: 200px; height: 40px }
+#rel { position: relative; left: 11px; top: 7px; width: 300px; height: 120px; padding: 13px 0 0 17px }
+#inner { width: 150px; height: 50px; margin-left: 5px }
+#op { opacity: .5; width: 120px; height: 30px; margin: 9px 0 0 3px }
+</style></head><body>
+<div id="plain"></div>
+<div id="rel"><div id="inner"></div><div id="op"></div></div>
+<script>
+  // The event coordinates a press at each point gets, as Chrome 155 gives
+  // them: see user_input's test.
+  var seen = [];
+  var moves = [];
+  document.addEventListener('mousemove', (e) => moves.push(e.which + ':' + e.button));
+  for (const type of ['pointerdown', 'mousedown', 'click']) {
+    document.addEventListener(type, (e) => {
+      seen.push([e.type, e.target.id, e.screenX - e.clientX, e.screenY - e.clientY, e.offsetX, e.offsetY, e.layerX, e.layerY, e.isPrimary].join(':'));
+    });
+  }
+</script>
+</body></html>

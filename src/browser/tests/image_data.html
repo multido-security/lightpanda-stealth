@@ -123,6 +123,50 @@
     // not an ImageDataArray: the (sw, sh) overload, with sw = 0
     expectError('IndexSizeError', () => new ImageData(new Uint8Array(4), 1));
     expectError('TypeError', () => new ImageData(arr, 3, 2, { colorSpace: "nope" }));
+    // a Float16Array needs the rgba-float16 pixel format, and Uint8ClampedArray data the default one
+    expectError('InvalidStateError', () => new ImageData(new Float16Array(4), 1));
+    expectError('InvalidStateError', () => new ImageData(arr, 3, 2, { pixelFormat: "rgba-float16" }));
     expectError('TypeError', () => new ImageData(10));
+  }
+</script>
+
+<script id=float16>
+  {
+    // Chrome 155 values.
+    const img = new ImageData(1, 2, { pixelFormat: "rgba-float16" });
+    testing.expectEqual("rgba-float16", img.pixelFormat);
+    testing.expectEqual(true, img.data instanceof Float16Array);
+    testing.expectEqual(8, img.data.length);
+
+    const data = new Float16Array([1, 0, 0.5, 1]);
+    const wrapped = new ImageData(data, 1, 1, { pixelFormat: "rgba-float16" });
+    testing.expectEqual(true, wrapped.data === data);
+    testing.expectEqual("rgba-float16", wrapped.pixelFormat);
+
+    const ctx = new OffscreenCanvas(2, 2).getContext("2d");
+    ctx.fillStyle = "rgb(255, 0, 0)";
+    ctx.fillRect(0, 0, 1, 1);
+    const read = ctx.getImageData(0, 0, 1, 1, { pixelFormat: "rgba-float16" });
+    testing.expectEqual("1,0,0,1", Array.from(read.data).join(","));
+
+    ctx.putImageData(wrapped, 1, 1);
+    testing.expectEqual("255,0,128,255", Array.from(ctx.getImageData(1, 1, 1, 1).data).join(","));
+  }
+</script>
+
+<script id=error_messages>
+  {
+    const message = (fn) => { try { fn(); } catch (e) { return e.name + ": " + e.message; } return "no error"; };
+    const ctx = new OffscreenCanvas(2, 2).getContext("2d");
+    const op = "Failed to execute 'getImageData' on 'OffscreenCanvasRenderingContext2D': ";
+    testing.expectEqual("IndexSizeError: " + op + "The source width is 0.", message(() => ctx.getImageData(0, 0, 0, 1)));
+    testing.expectEqual("IndexSizeError: " + op + "The source height is 0.", message(() => ctx.getImageData(0, 0, 1, 0)));
+    testing.expectEqual("TypeError: " + op + "Failed to read the 'pixelFormat' property from 'ImageDataSettings': The provided value 'bogus' is not a valid enum value of type ImageDataPixelFormat.", message(() => ctx.getImageData(0, 0, 1, 1, { pixelFormat: "bogus" })));
+    testing.expectEqual("TypeError: " + op + "Failed to read the 'colorSpace' property from 'ImageDataSettings': The provided value 'bogus' is not a valid enum value of type PredefinedColorSpace.", message(() => ctx.getImageData(0, 0, 1, 1, { colorSpace: "bogus" })));
+    testing.expectEqual("TypeError: " + op + "Value is not of type 'long'.", message(() => ctx.getImageData(NaN, 0, 1, 1)));
+    testing.expectEqual("TypeError: " + op + "Value is infinite and not of type 'long'.", message(() => ctx.getImageData(Infinity, 0, 1, 1)));
+    testing.expectEqual("RangeError: " + op + "Out of memory at ImageData creation", message(() => ctx.getImageData(0, 0, 1e9, 1e9)));
+    testing.expectEqual("IndexSizeError: Failed to construct 'ImageData': The source width is zero or not a number.", message(() => new ImageData(0, 1)));
+    testing.expectEqual("InvalidStateError: Failed to construct 'ImageData': The input data length is not a multiple of 4.", message(() => new ImageData(new Uint8ClampedArray(3), 1)));
   }
 </script>

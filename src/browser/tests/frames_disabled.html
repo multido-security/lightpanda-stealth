@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<script src="testing.js"></script>
+<body>
+<iframe id=src src="/xhr"></iframe>
+<iframe id=srcdoc srcdoc="<p id=p>hi</p>"></iframe>
+</body>
+
+<!-- With iframe loading off, an iframe still has its about:blank window -->
+<script id=frames_disabled_window>
+  for (const id of ['src', 'srcdoc']) {
+    const iframe = document.getElementById(id);
+    testing.expectEqual(3, iframe.contentWindow.eval('1 + 2'));
+    testing.expectEqual('about:blank', iframe.contentWindow.location.href);
+    testing.expectEqual('', iframe.contentDocument.body.innerHTML);
+  }
+  testing.expectEqual(2, window.length);
+</script>
+
+<script id=frames_disabled_created>
+  const created = document.createElement('iframe');
+  testing.expectEqual(null, created.contentWindow);
+  document.body.appendChild(created);
+  created.contentDocument.body.textContent = 'mine';
+  testing.expectEqual('mine', created.contentDocument.body.textContent);
+  const win = created.contentWindow;
+  testing.expectEqual(true, win.parent === window);
+  created.remove();
+  testing.expectEqual(null, created.contentWindow);
+</script>
+
+<!-- and nothing can be loaded in it later on -->
+<script id=frames_disabled_navigate type=module>
+  const state = await testing.async();
+  const frame = document.getElementById('src');
+  frame.contentWindow.location.href = 'http://127.0.0.1:9582/xhr';
+  document.getElementById('srcdoc').src = '/xhr';
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const requested = performance.getEntriesByType('resource').filter((e) => e.name.endsWith('/xhr'));
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('about:blank', frame.contentWindow.location.href);
+    testing.expectEqual(0, frame.contentDocument.body.childNodes.length);
+    testing.expectEqual(0, requested.length);
+  });
+</script>

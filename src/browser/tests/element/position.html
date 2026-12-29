@@ -51,22 +51,21 @@
   testing.expectEqual(document.body.clientWidth, block.clientWidth);
   testing.expectEqual(block.clientWidth, block.scrollWidth);
 
-  // A shrink-to-fit box follows its content: each added child strictly
-  // increases scrollWidth, and clientWidth tracks the same sum.
+  // A shrink-to-fit box follows its content: each added word strictly
+  // increases scrollWidth, and clientWidth tracks the same sum. (An empty span
+  // has no width at all.)
   const box = document.createElement('div');
   box.style.display = 'inline-block';
   document.body.appendChild(box);
-  box.appendChild(document.createElement('span'));
+  box.appendChild(document.createElement('span')).textContent = 'one';
   const oneChild = box.scrollWidth;
   testing.expectTrue(oneChild >= box.clientWidth);
 
-  box.appendChild(document.createElement('span'));
+  box.appendChild(document.createElement('span')).textContent = 'two';
   testing.expectTrue(box.scrollWidth > oneChild);
   testing.expectEqual(box.scrollWidth, box.clientWidth);
 
-  // Text contributes nothing, however long. Estimating a run from its length
-  // would need a per-character advance that tracks font-size, and would report
-  // overflow for practically every element containing text.
+  // Text that fits its line doesn't overflow a block, however long it is.
   const short = document.createElement('div');
   const long = document.createElement('div');
   short.textContent = 'ab';
@@ -102,15 +101,14 @@
   // hidden: its content still overflows it.
   const zeroWidth = document.createElement('div');
   zeroWidth.style.width = '0';
-  zeroWidth.appendChild(document.createElement('span'));
+  zeroWidth.appendChild(document.createElement('span')).textContent = 'overflowing';
   document.body.appendChild(zeroWidth);
   testing.expectEqual(0, zeroWidth.clientWidth);
   testing.expectTrue(zeroWidth.scrollWidth > 0);
 
-  // The root containers keep their synthetic size rather than summing
-  // children, so horizontal page-overflow checks stay stable. In standards
-  // mode the root element's clientWidth is the viewport (CSSOM View), not
-  // its box; offsetWidth and scrollWidth still report the box.
+  // Nothing here is wider than the page, so the root boxes don't overflow
+  // it. In standards mode the root element's clientWidth is the viewport
+  // (CSSOM View), not its box; offsetWidth and scrollWidth report the box.
   testing.expectEqual(document.body.clientWidth, document.body.scrollWidth);
   testing.expectEqual(window.innerWidth, document.documentElement.clientWidth);
   testing.expectEqual(
@@ -134,10 +132,11 @@
   track.appendChild(lane);
   document.body.appendChild(track);
 
-  // Doubling the markup doubles the measured content width.
+  // Doubling the markup doubles the measured content width (each a rounded
+  // pixel count).
   const before = lane.scrollWidth;
   lane.innerHTML += lane.innerHTML;
-  testing.expectEqual(before * 2, lane.scrollWidth);
+  testing.expectTrue(Math.abs(before * 2 - lane.scrollWidth) <= 1);
 
   let guard = 0;
   while (lane.scrollWidth < track.offsetWidth * 2 && guard < 50) {
@@ -145,6 +144,8 @@
     guard++;
   }
   testing.expectTrue(guard < 50);
+  // Twice the page wide: it would give the page a horizontal scrollbar.
+  track.remove();
 }
 </script>
 
@@ -155,12 +156,13 @@
   // clientWidth of the wrap has to respond to the insertion, while the
   // container — whose direct child is the wrap, not the items — must not
   // grow in lockstep or the loop still never terminates. The container is
-  // narrow so the guard stays small: an item without text measures 5px.
+  // narrow so the guard stays small.
   const container = document.createElement('div');
   container.style.width = '100px';
   const wrap = document.createElement('div');
   wrap.style.display = 'inline-block';
   const item = document.createElement('span');
+  item.textContent = 'item';
   wrap.appendChild(item);
   container.appendChild(wrap);
   document.body.appendChild(container);
@@ -238,7 +240,9 @@
 {
   const shell = document.createElement('div');
   const track = document.createElement('div');
+  track.style.width = '200px';
   const card = document.createElement('div');
+  card.style.cssText = 'width: 20px; height: 20px';
   track.appendChild(card);
   shell.appendChild(track);
   document.body.appendChild(shell);
@@ -248,31 +252,34 @@
   testing.expectEqual(base, card.getBoundingClientRect().x);
   testing.expectEqual(base, card.offsetLeft);
 
-  // The X translation of the element and of its ancestors moves it.
+  // The X translation of the element and of its ancestors moves its box on
+  // screen. Layout doesn't move: offsetLeft ignores transforms, and a
+  // transformed ancestor becomes the offsetParent.
   track.style.transform = 'translateX(-12.5px)';
   testing.expectEqual(base - 12.5, card.getBoundingClientRect().x);
-  testing.expectEqual(base - 12.5, card.offsetLeft);
-  card.style.transform = 'translate3d(2px, 100px, 0) rotate(45deg) matrix(1, 0, 0, 1, 3, 9)';
+  testing.expectEqual(track, card.offsetParent);
+  testing.expectEqual(0, card.offsetLeft);
+  card.style.transform = 'translate3d(2px, 100px, 0) matrix(1, 0, 0, 1, 3, 9)';
   testing.expectEqual(base - 7.5, card.getBoundingClientRect().x);
-  testing.expectEqual(base - 7.5, card.offsetLeft);
+  testing.expectEqual(0, card.offsetLeft);
 
-  // Percentages and other units are not resolved.
-  track.style.transform = 'translateX(-100%)';
-  testing.expectEqual(base + 5, card.getBoundingClientRect().x);
+  // A percentage is of the box's own size.
+  track.style.transform = 'translateX(-50%)';
+  testing.expectEqual(base - 100 + 5, card.getBoundingClientRect().x);
 }
 </script>
 
 <script id="computedWidthMarqueeLoop">
 {
   // The getComputedStyle variant of the marquee idiom (inchurch.com.br's
-  // dynamic-marquee-widget via jQuery .width()): the computed value must
-  // carry the same content fallback as clientWidth or the loop never
-  // terminates.
+  // dynamic-marquee-widget via jQuery .width()): the computed width is the
+  // used one, which grows with the items, or the loop never terminates.
   const container = document.createElement('div');
   container.style.width = '100px';
   const wrap = document.createElement('div');
   wrap.style.display = 'inline-block';
   const item = document.createElement('span');
+  item.textContent = 'item';
   wrap.appendChild(item);
   container.appendChild(wrap);
   document.body.appendChild(container);
@@ -338,7 +345,8 @@
   track.className = 'flex-row';
   for (let i = 0; i < 24; i++) {
     const slide = document.createElement('div');
-    slide.style.cssText = 'width: 300px; flex-shrink: 0';
+    // An empty box (no height) adds nothing to an overflow.
+    slide.style.cssText = 'width: 300px; height: 10px; flex-shrink: 0';
     track.appendChild(slide);
   }
   shell.appendChild(track);
@@ -353,9 +361,10 @@
   track.style.overflowX = 'auto';
   testing.expectEqual(shell.offsetWidth, shell.scrollWidth);
 
+  // Five 320px slots across the 1904px page.
   const perPage = Math.floor(shell.offsetWidth / 320);
-  testing.expectTrue(perPage >= 1);
-  testing.expectEqual(Math.ceil(24 / perPage), 4);
+  testing.expectEqual(5, perPage);
+  testing.expectEqual(5, Math.ceil(24 / perPage));
 
   // Percentages and intermediate auto blocks resolve against the ancestor
   section.style.width = '700px';
@@ -384,10 +393,11 @@
     testing.expectEqual(40, box.offsetWidth, css);
     box.remove();
   }
-  // Custom elements are inline by default; a declared display: block fills
+  // Custom elements are inline by default (an empty one has no width); a
+  // declared display: block fills
   const custom = document.createElement('my-widget');
   section.appendChild(custom);
-  testing.expectEqual(5, custom.offsetWidth);
+  testing.expectEqual(0, custom.offsetWidth);
   custom.style.display = 'block';
   testing.expectEqual(700, custom.offsetWidth);
   section.remove();
@@ -416,10 +426,11 @@
   testing.expectEqual(380, pane.offsetWidth);
   testing.expectEqual(380, second.offsetWidth);
 
+  // One that doesn't grow is as wide as its content.
   const fixedItem = document.createElement('div');
-  fixedItem.appendChild(document.createElement('span'));
+  fixedItem.innerHTML = '<span style="display: inline-block; width: 25px"></span>';
   row.appendChild(fixedItem);
-  testing.expectEqual(5, fixedItem.offsetWidth);
+  testing.expectEqual(25, fixedItem.offsetWidth);
   row.remove();
 
   // A growing item keeps its content's width when there's no space left to
@@ -606,9 +617,10 @@
     testing.expectEqual(200, second.offsetWidth, css);
     row.remove();
   }
-  for (const css of ['flex: 1', 'flex: 0 1 auto', 'flex: auto', 'flex-shrink: 2']) {
+  // flex: 1 grows from a 0 basis; flex-shrink: 2 gives twice the share
+  for (const [css, width] of [['flex: 1', 200], ['flex: 0 1 auto', 300], ['flex: auto', 300], ['flex-shrink: 2', 267]]) {
     const { row, first } = pair(css, '');
-    testing.expectEqual(300, first.offsetWidth, css);
+    testing.expectEqual(width, first.offsetWidth, css);
     row.remove();
   }
 
@@ -633,9 +645,8 @@
   }
 
   // A content-sized item counts content a descendant clips (rc-menu's
-  // overflow: hidden list), and can shrink as far as the content left
-  // unclipped. Chrome stops at the widest unbreakable child instead (no
-  // min-content model here); this overflow lands on it either way.
+  // overflow: hidden list), and shrinks no further than its min-content:
+  // the widest unbreakable item, plus the list's 40px padding.
   {
     const row = document.createElement('div');
     row.style.cssText = 'display: flex; width: 600px';
@@ -650,14 +661,14 @@
     wrapper.appendChild(list);
     row.appendChild(wrapper);
     document.body.appendChild(row);
-    testing.expectEqual(300, wrapper.offsetWidth);
-    testing.expectEqual(300, list.offsetWidth);
+    testing.expectEqual(340, wrapper.offsetWidth);
+    testing.expectEqual(340, list.offsetWidth);
 
     const filler = document.createElement('div');
     filler.style.cssText = 'width: 500px; flex-shrink: 0';
     row.appendChild(filler);
-    testing.expectEqual(100, wrapper.offsetWidth);
-    testing.expectEqual(100, list.offsetWidth);
+    testing.expectEqual(140, wrapper.offsetWidth);
+    testing.expectEqual(140, list.offsetWidth);
     row.remove();
   }
 
@@ -838,19 +849,20 @@
 
 <script id="boxesSizedByTheirItems">
 {
+  const word = () => Object.assign(document.createElement('span'), { textContent: 'word' });
   const grows = (setup) => {
     const box = document.createElement('div');
-    box.appendChild(document.createElement('span'));
+    box.appendChild(word());
     (setup(box) ?? document.body).appendChild(box);
     const before = box.clientWidth;
-    box.appendChild(document.createElement('span'));
-    box.appendChild(document.createElement('span'));
+    box.appendChild(word());
+    box.appendChild(word());
     return box.clientWidth > before;
   };
 
   testing.expectTrue(grows((box) => { box.style.display = 'inline-flex'; }));
   testing.expectTrue(grows((box) => { box.style.cssText = 'display: flex; width: max-content'; }));
-  testing.expectTrue(grows((box) => { box.style.cssText = 'display: grid; position: absolute'; }));
+  testing.expectTrue(grows((box) => { box.style.cssText = 'display: grid; grid-auto-flow: column; position: absolute'; }));
   testing.expectTrue(grows((box) => { box.style.cssText = 'display: flex; float: left'; }));
   testing.expectTrue(grows((box) => {
     box.style.display = 'flex';
@@ -869,20 +881,20 @@
   document.body.appendChild(empty);
   testing.expectEqual(empty.clientHeight, empty.scrollHeight);
 
-  // Children stack, so each one strictly increases scrollHeight.
+  // Lines stack, so each one strictly increases scrollHeight.
+  const line = () => Object.assign(document.createElement('div'), { textContent: 'line' });
   const box = document.createElement('div');
   document.body.appendChild(box);
-  box.appendChild(document.createElement('div'));
+  box.appendChild(line());
   const oneChild = box.scrollHeight;
   testing.expectTrue(oneChild >= box.clientHeight);
 
-  box.appendChild(document.createElement('div'));
+  box.appendChild(line());
   testing.expectTrue(box.scrollHeight > oneChild);
   // An unsized box shrink-wraps: clientHeight tracks the same content sum.
   testing.expectEqual(box.scrollHeight, box.clientHeight);
 
-  // Text contributes no height, as it contributes no width: a text child's
-  // line box is what the element's own size already stands in for.
+  // A line of text is as tall however long it is, while it fits.
   const short = document.createElement('div');
   const long = document.createElement('div');
   short.textContent = 'ab';
@@ -913,15 +925,14 @@
   // not hidden; its content is still measured.
   const panel = document.createElement('div');
   panel.style.height = '0';
-  panel.appendChild(document.createElement('div'));
-  panel.appendChild(document.createElement('div'));
+  panel.appendChild(line());
+  panel.appendChild(line());
   document.body.appendChild(panel);
   testing.expectEqual(0, panel.clientHeight);
   testing.expectTrue(panel.scrollHeight > 0);
 
   // The root element's clientHeight is the viewport (CSSOM View); jstracker
   // tiles it with elementFromPoint calls.
-  testing.expectEqual(document.body.clientHeight, document.body.scrollHeight);
   testing.expectEqual(window.innerHeight, document.documentElement.clientHeight);
   testing.expectEqual(
     Math.max(document.documentElement.offsetHeight, document.documentElement.clientHeight),
@@ -934,16 +945,20 @@
 {
   // The vertical counterpart of scrollWidthMarqueeLoop: a ticker that grows
   // its lane until it is twice the height of its container.
+  // The track is sized and clips, as on the sites: an auto-height one grows
+  // with its lane, so the lane never gets to twice it.
   const track = document.createElement('div');
+  track.style.cssText = 'height: 50px; overflow: hidden';
   const lane = document.createElement('div');
   lane.innerHTML = '<div>item</div>';
   track.appendChild(lane);
   document.body.appendChild(track);
 
-  // Doubling the markup doubles the measured content height.
+  // Doubling the markup doubles the measured content height (each a rounded
+  // pixel count).
   const before = lane.scrollHeight;
   lane.innerHTML += lane.innerHTML;
-  testing.expectEqual(before * 2, lane.scrollHeight);
+  testing.expectTrue(Math.abs(before * 2 - lane.scrollHeight) <= 1);
 
   let guard = 0;
   while (lane.scrollHeight < track.offsetHeight * 2 && guard < 50) {
@@ -951,11 +966,27 @@
     guard++;
   }
   testing.expectTrue(guard < 50);
+  track.remove();
 }
 </script>
+<script>
+  // A 100px box over 500px of content: room to scroll on both axes.
+  function scroller() {
+    const el = document.createElement('div');
+    el.style.cssText = 'width: 100px; height: 100px; overflow: auto';
+    el.innerHTML = '<div style="width: 500px; height: 500px"></div>';
+    return document.body.appendChild(el);
+  }
+</script>
+
 <script id="scrollPosition">
 {
-  const test1 = $('#test1');
+  // A box that doesn't scroll stays at 0.
+  const plain = $('#test1');
+  plain.scrollTop = 50;
+  testing.expectEqual(0, plain.scrollTop);
+
+  const test1 = scroller();
 
   // Initial scroll position should be 0
   testing.expectEqual(0, test1.scrollTop);
@@ -976,21 +1007,21 @@
   testing.expectEqual(0, test1.scrollLeft);
 
   // Each element has independent scroll position
-  const test2 = $('#test2');
+  const test2 = scroller();
   testing.expectEqual(0, test2.scrollTop);
   testing.expectEqual(0, test2.scrollLeft);
 
   test2.scrollTop = 100;
   testing.expectEqual(100, test2.scrollTop);
   testing.expectEqual(0, test1.scrollTop); // test1 should still be 0
+  test1.remove();
+  test2.remove();
 }
 </script>
 
 <script id="scrollMethods">
 {
-  const test3 = $('#test2');
-  test3.scrollTop = 0;
-  test3.scrollLeft = 0;
+  const test3 = scroller();
 
   // scroll()/scrollTo() with (x, y) positional args
   test3.scrollTo(30, 40);
@@ -1029,6 +1060,7 @@
   test3.scrollBy(-1000, -1000);
   testing.expectEqual(0, test3.scrollLeft);
   testing.expectEqual(0, test3.scrollTop);
+  test3.remove();
 }
 </script>
 
@@ -1179,10 +1211,11 @@
   deep.scrollIntoViewIfNeeded();
   testing.expectEqual(inView, window.scrollY);
 
-  // ...but it does scroll when the element is outside the band.
+  // ...but it does scroll when the element is outside the band, centering
+  // it (centerIfNeeded defaults to true).
   window.scrollTo(0, targetY + window.innerHeight + 100);
   deep.scrollIntoViewIfNeeded();
-  testing.expectEqual(targetY, window.scrollY);
+  testing.expectEqual(Math.max(0, targetY - window.innerHeight / 2), window.scrollY);
 }
 </script>
 
@@ -1236,12 +1269,12 @@
   box.scrollTop = 9999;
   testing.expectEqual(400, box.scrollTop);
 
-  // A stronger rule's `auto` wins, leaving no size to clamp to. Chrome
-  // clamps to 0; we can't tell auto from max-height, so we don't clamp.
+  // A stronger rule's `auto` wins: the box holds its content, with nothing
+  // left to scroll.
   const auto = $('#sheetAuto');
   testing.expectEqual(500, auto.clientHeight);
   auto.scrollTop = 9999;
-  testing.expectEqual(9999, auto.scrollTop);
+  testing.expectEqual(0, auto.scrollTop);
 
   // So does an unresolvable inline value
   testing.expectEqual(500, $('#inlineAuto').clientHeight);
@@ -1263,15 +1296,16 @@
   // Text wraps at an explicit width
   const box = $('#textBox');
   testing.expectEqual(100, box.clientHeight);
-  testing.expectEqual(200, box.scrollWidth);
+  // Less the 15px of its vertical scrollbar
+  testing.expectEqual(185, box.scrollWidth);
   testing.expectTrue(box.scrollHeight > box.clientHeight);
 
   box.scrollTop = 9999;
   testing.expectTrue(box.scrollTop > 0);
   testing.expectEqual(box.scrollHeight - box.clientHeight, box.scrollTop);
 
-  // Without one, it isn't measured
-  testing.expectEqual(5, $('#textFree').scrollHeight);
+  // Without one, it fits on one line
+  testing.expectEqual(18, $('#textFree').scrollHeight);
 
   const small = $('#textSmall');
   const before = small.clientHeight;

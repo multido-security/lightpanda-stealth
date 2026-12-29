@@ -27,6 +27,8 @@ const IdMap = @import("../IdMap.zig");
 const Node = @import("Node.zig");
 const Element = @import("Element.zig");
 const Sanitizer = @import("Sanitizer.zig");
+const TreeWalker = @import("TreeWalker.zig");
+const StyleSheetList = @import("css/StyleSheetList.zig");
 const DocumentFragment = @import("DocumentFragment.zig");
 
 const ShadowRoot = @This();
@@ -63,6 +65,8 @@ _declarative: bool,
 _available_to_internals: bool = false,
 _ids: IdMap = .{},
 _adopted_style_sheets: ?js.Object.Global = null,
+_style_sheets: ?*StyleSheetList = null,
+_reference_target: ?[]const u8 = null,
 
 pub fn init(host: *Element, opts: AttachOptions, frame: *Frame) !*ShadowRoot {
     return frame._factory.documentFragment(host.getDocument(frame), ShadowRoot{
@@ -163,6 +167,62 @@ fn setAdoptedStyleSheets(self: *ShadowRoot, sheets: js.Object) !void {
     self._adopted_style_sheets = try sheets.persist();
 }
 
+fn getInnerHTML(self: *ShadowRoot, frame: *Frame) ![]const u8 {
+    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+    try self.getHTML(.{}, &buf.writer, frame);
+    return buf.written();
+}
+
+fn setInnerHTML(self: *ShadowRoot, html: []const u8, frame: *Frame) !void {
+    return Sanitizer.setAndFilterHTML(self.asNode(), self._host, html, null, false, frame);
+}
+
+// The style sheets of the shadow tree's own <style> elements, gathered on
+// each read.
+fn getStyleSheets(self: *ShadowRoot, frame: *Frame) !*StyleSheetList {
+    const sheets = self._style_sheets orelse blk: {
+        const list = try StyleSheetList.init(frame);
+        self._style_sheets = list;
+        break :blk list;
+    };
+    sheets._sheets.clearRetainingCapacity();
+    var tw = TreeWalker.FullExcludeSelf.init(self.asNode(), .{});
+    while (tw.next()) |node| {
+        const el = node.is(Element) orelse continue;
+        const style = el.is(Element.Html.Style) orelse continue;
+        if (try style.getSheet(frame)) |sheet| try sheets.add(sheet, frame);
+    }
+    return sheets;
+}
+
+// Nothing in a shadow tree is ever locked, fullscreen or picture-in-picture.
+fn getNullElement(_: *const ShadowRoot) ?*Element {
+    return null;
+}
+
+// fullscreenElement is [LegacyLenientSetter]: assigning it does nothing.
+fn ignoreElement(_: *ShadowRoot, _: js.Value) void {}
+
+fn getCustomElementRegistry(_: *const ShadowRoot, frame: *Frame) *@import("CustomElementRegistry.zig") {
+    return frame.window.getCustomElements();
+}
+
+fn getAnimations(_: *const ShadowRoot, frame: *Frame) js.Array {
+    return frame.js.local.?.newArray(0);
+}
+
+fn getSelection(_: *const ShadowRoot, frame: *Frame) *@import("Selection.zig") {
+    return &frame.window._document._selection;
+}
+
+fn getReferenceTarget(self: *const ShadowRoot) ?[]const u8 {
+    return self._reference_target;
+}
+
+fn setReferenceTarget(self: *ShadowRoot, value: ?[]const u8, frame: *Frame) !void {
+    self._reference_target = if (value) |v| try frame.dupeString(v) else null;
+}
+
 fn elementFromPoint(self: *ShadowRoot, x: f64, y: f64, frame: *Frame) !?*Element {
     const node = self.asNode();
     return node.getDocument(frame).elementFromPointIn(node, x, y, frame);
@@ -179,31 +239,31 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "ShadowRoot";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "setHTML";
     };
 
-    pub const activeElement = bridge.accessor(ShadowRoot.getActiveElement, null, .{});
     pub const mode = bridge.accessor(ShadowRoot.getMode, null, .{});
     pub const host = bridge.accessor(ShadowRoot.getHost, null, .{});
+    pub const onslotchange = EventTarget.handlerAccessor(ShadowRoot, "slotchange");
+    pub const innerHTML = bridge.accessor(ShadowRoot.getInnerHTML, ShadowRoot.setInnerHTML, .{ .ce_reactions = true });
     pub const delegatesFocus = bridge.accessor(ShadowRoot.getDelegatesFocus, null, .{});
     pub const slotAssignment = bridge.accessor(ShadowRoot.getSlotAssignment, null, .{});
-    pub const clonable = bridge.accessor(ShadowRoot.getClonable, null, .{});
     pub const serializable = bridge.accessor(ShadowRoot.getSerializable, null, .{});
-    pub const getElementById = bridge.function(_getElementById, .{});
-    fn _getElementById(self: *ShadowRoot, value_: ?js.Value) !?*Element {
-        const value = value_ orelse return null;
-        if (value.isNull()) {
-            return self.getElementById("null");
-        }
-        if (value.isUndefined()) {
-            return self.getElementById("undefined");
-        }
-        return self.getElementById(try value.toZig([]const u8));
-    }
+
+    // getElementById is DocumentFragment's, which looks it up in _ids.
+
+    pub const clonable = bridge.accessor(ShadowRoot.getClonable, null, .{});
+    pub const activeElement = bridge.accessor(ShadowRoot.getActiveElement, null, .{});
+    pub const styleSheets = bridge.accessor(ShadowRoot.getStyleSheets, null, .{});
+    pub const pointerLockElement = bridge.accessor(ShadowRoot.getNullElement, null, .{});
+    pub const fullscreenElement = bridge.accessor(ShadowRoot.getNullElement, ShadowRoot.ignoreElement, .{});
     pub const adoptedStyleSheets = bridge.accessor(ShadowRoot.getAdoptedStyleSheets, ShadowRoot.setAdoptedStyleSheets, .{});
+    pub const pictureInPictureElement = bridge.accessor(ShadowRoot.getNullElement, null, .{});
+    pub const customElementRegistry = bridge.accessor(ShadowRoot.getCustomElementRegistry, null, .{});
     pub const elementFromPoint = bridge.function(ShadowRoot.elementFromPoint, .{});
     pub const elementsFromPoint = bridge.function(ShadowRoot.elementsFromPoint, .{});
-    pub const setHTML = bridge.function(ShadowRoot.setHTML, .{ .ce_reactions = true });
-    pub const setHTMLUnsafe = bridge.function(ShadowRoot.setHTMLUnsafe, .{ .ce_reactions = true });
+    pub const getAnimations = bridge.function(ShadowRoot.getAnimations, .{});
+
     pub const getHTML = bridge.function(_getHTML, .{});
     const GetHTMLOpts = struct {
         serializableShadowRoots: bool = false,
@@ -218,7 +278,11 @@ pub const JsApi = struct {
         }, &buf.writer, frame);
         return buf.written();
     }
-    pub const onslotchange = EventTarget.handlerAccessor(ShadowRoot, "slotchange");
+
+    pub const getSelection = bridge.function(ShadowRoot.getSelection, .{});
+    pub const setHTMLUnsafe = bridge.function(ShadowRoot.setHTMLUnsafe, .{ .ce_reactions = true });
+    pub const setHTML = bridge.function(ShadowRoot.setHTML, .{ .ce_reactions = true });
+    pub const referenceTarget = bridge.accessor(ShadowRoot.getReferenceTarget, ShadowRoot.setReferenceTarget, .{});
 };
 
 const testing = @import("../../testing.zig");

@@ -52,7 +52,7 @@
 <script id=stealth_userAgentData_highEntropy type=module>
   {
     const state = await testing.async();
-    const v = await navigator.userAgentData.getHighEntropyValues(['fullVersionList']);
+    const v = await navigator.userAgentData.getHighEntropyValues(['fullVersionList', 'platformVersion', 'uaFullVersion']);
     state.resolve();
 
     await state.done(() => {
@@ -60,7 +60,8 @@
       const chrome = v.fullVersionList.find((b) => b.brand === 'Google Chrome');
       testing.expectEqual(true, chrome.version.startsWith(major + '.'));
       testing.expectEqual(chrome.version, v.uaFullVersion);
-      testing.expectEqual(true, v.platformVersion.length > 0);
+      // Chrome has none on Linux.
+      testing.expectEqual(v.platform !== 'Linux', v.platformVersion.length > 0);
     });
   }
 </script>
@@ -105,18 +106,193 @@
 
 <script id=stealth_hardware>
   testing.expectEqual(true, [4, 8, 12, 16].includes(navigator.hardwareConcurrency));
-  testing.expectEqual(true, [4, 8].includes(navigator.deviceMemory));
+  testing.expectEqual(true, [4, 8, 16].includes(navigator.deviceMemory));
 </script>
 
 <script id=stealth_window_geometry>
-  // A headful window: the toolbar makes it taller than its viewport, and the
-  // screen holds it.
-  testing.expectEqual(innerWidth, outerWidth);
-  testing.expectEqual(true, outerHeight > innerHeight);
+  // A headful, restored window on Linux: the toolbar and the frame's shadow
+  // make it larger than its viewport, and the screen holds it. Wayland
+  // reports the whole screen as available.
+  testing.expectEqual(innerWidth + 24, outerWidth);
+  testing.expectEqual(innerHeight + 112, outerHeight);
   testing.expectEqual(true, screen.width >= outerWidth);
   testing.expectEqual(true, screen.availHeight >= outerHeight);
-  testing.expectEqual(true, screen.height > screen.availHeight);
+  testing.expectEqual(screen.height, screen.availHeight);
+  testing.expectEqual(screen.width, screen.availWidth);
+  testing.expectEqual([0, 0], [screen.availLeft, screen.availTop]);
   testing.expectEqual(true, matchMedia('(device-width: ' + screen.width + 'px)').matches);
   testing.expectEqual(true, matchMedia('(device-height: ' + screen.height + 'px)').matches);
 </script>
 
+
+<!-- Interfaces every Chrome of this version has. Pages feature-detect them to
+     check that the user agent tells the truth. -->
+<script id=stealth_chrome_interfaces>
+  for (const name of ['HighlightRegistry', 'ImageBitmap', 'MathMLElement', 'NavigationPrecommitController', 'NetworkInformation', 'SpeechSynthesis', 'SpeechSynthesisUtterance']) {
+    testing.expectEqual('function', typeof window[name]);
+    testing.expectEqual(name, window[name].name);
+  }
+  testing.expectEqual('function', typeof createImageBitmap);
+
+  // [SecureContext]
+  const secure = isSecureContext ? 'function' : 'undefined';
+  for (const name of ['XRWebGLBinding', 'FetchLaterResult', 'fetchLater']) {
+    testing.expectEqual(secure, typeof window[name]);
+  }
+  if (isSecureContext) {
+    testing.expectEqual(false, fetchLater('/later', { activateAfter: 1000 }).activated);
+    testing.expectError('RangeError', () => fetchLater('/later', { activateAfter: -1 }));
+    testing.expectError('TypeError', () => new XRWebGLBinding({}, {}));
+  }
+</script>
+
+<script id=stealth_connection>
+  const connection = navigator.connection;
+  testing.expectEqual(connection, navigator.connection);
+  testing.expectEqual('4g', connection.effectiveType);
+  testing.expectEqual(50, connection.rtt);
+  testing.expectEqual(10, connection.downlink);
+  testing.expectEqual(false, connection.saveData);
+  testing.expectEqual(null, connection.onchange);
+</script>
+
+<script id=stealth_memory>
+  const memory = performance.memory;
+  testing.expectEqual('[object MemoryInfo]', Object.prototype.toString.call(memory));
+  testing.expectEqual(undefined, window.MemoryInfo);
+  testing.expectEqual(true, memory.usedJSHeapSize >= 10000000);
+  testing.expectEqual(true, memory.usedJSHeapSize <= memory.totalJSHeapSize);
+  testing.expectEqual(true, memory.totalJSHeapSize < memory.jsHeapSizeLimit);
+</script>
+
+<script id=stealth_screen>
+  testing.expectEqual(0, screen.availLeft);
+  testing.expectEqual(0, screen.availTop);
+  testing.expectEqual(false, screen.isExtended);
+  testing.expectEqual(null, screen.onchange);
+  testing.expectEqual(false, screen.hasOwnProperty('colorDepth'));
+  testing.expectEqual(24, screen.colorDepth);
+</script>
+
+<script id=stealth_speech type=module>
+  testing.expectEqual(speechSynthesis, window.speechSynthesis);
+  // As in Chrome, the list loads asynchronously.
+  testing.expectEqual(0, speechSynthesis.getVoices().length);
+  testing.expectEqual(false, speechSynthesis.speaking);
+  const utterance = new SpeechSynthesisUtterance('hi');
+  testing.expectEqual('hi', utterance.text);
+  utterance.rate = 50;
+  testing.expectEqual(10, utterance.rate);
+  speechSynthesis.speak(utterance);
+
+  const state = await testing.async();
+  let changed = 0;
+  speechSynthesis.onvoiceschanged = () => {
+    changed++;
+    state.resolve();
+  };
+  await state.done(() => {
+    testing.expectEqual(1, changed);
+    const voices = speechSynthesis.getVoices();
+    testing.expectEqual(19, voices.length);
+    testing.expectEqual(voices[0], speechSynthesis.getVoices()[0]);
+    testing.expectEqual(['Google Deutsch', 'de-DE', false, true, 'Google Deutsch'],
+      [voices[0].name, voices[0].lang, voices[0].localService, voices[0].default, voices[0].voiceURI]);
+    testing.expectEqual(['Google US English', 'en-US', false], [voices[1].name, voices[1].lang, voices[1].default]);
+    testing.expectEqual('Google\u{a0}\u{666e}\u{901a}\u{8bdd}\u{ff08}\u{4e2d}\u{56fd}\u{5927}\u{9646}\u{ff09}', voices[16].name);
+    testing.expectEqual('zh-TW', voices[18].lang);
+    testing.expectEqual(1, voices.filter((v) => v.default).length);
+  });
+</script>
+
+<script id=stealth_navigator_shape>
+  {
+    // Chrome's Navigator.prototype keys, in its order.
+    testing.expectEqual("vendorSub,productSub,vendor,maxTouchPoints,scheduling,userActivation,geolocation,doNotTrack,webkitTemporaryStorage,webkitPersistentStorage,windowControlsOverlay,hardwareConcurrency,cookieEnabled,appCodeName,appName,appVersion,platform,product,userAgent,language,languages,onLine,webdriver,plugins,mimeTypes,pdfViewerEnabled,connection,getGamepads,javaEnabled,sendBeacon,vibrate,constructor,cpuPerformance,clipboard,credentials,keyboard,managed,mediaDevices,serviceWorker,virtualKeyboard,wakeLock,deviceMemory,userAgentData,locks,storage,gpu,login,ink,mediaCapabilities,permissions,devicePosture,hid,mediaSession,presentation,serial,usb,xr,storageBuckets,clearAppBadge,getBattery,getUserMedia,requestMIDIAccess,requestMediaKeySystemAccess,setAppBadge,webkitGetUserMedia,getInstalledRelatedApps,registerProtocolHandler,unregisterProtocolHandler",
+      Object.getOwnPropertyNames(Navigator.prototype).join(','));
+    testing.expectEqual('0,0,1,1,0,3,0,2,0,3,0', [navigator.getGamepads, navigator.javaEnabled, navigator.sendBeacon, navigator.vibrate, navigator.clearAppBadge, navigator.getUserMedia, navigator.requestMIDIAccess, navigator.requestMediaKeySystemAccess, navigator.setAppBadge, navigator.webkitGetUserMedia, navigator.getInstalledRelatedApps].map((f) => f.length).join(','));
+
+    // Each object is created once.
+    for (const name of ['scheduling', 'userActivation', 'webkitTemporaryStorage', 'clipboard', 'credentials', 'keyboard', 'gpu', 'hid', 'usb', 'serial', 'xr', 'mediaSession']) {
+      testing.expectTrue(navigator[name] === navigator[name]);
+    }
+    testing.expectTrue(navigator.webkitTemporaryStorage !== navigator.webkitPersistentStorage);
+    testing.expectTrue(navigator.gpu.wgslLanguageFeatures === navigator.gpu.wgslLanguageFeatures);
+
+    testing.expectEqual('[object Clipboard]', Object.prototype.toString.call(navigator.clipboard));
+    testing.expectTrue(navigator.clipboard instanceof EventTarget);
+    testing.expectTrue(navigator.hid instanceof EventTarget);
+    testing.expectEqual(['onconnect', 'ondisconnect', 'getDevices', 'constructor', 'requestDevice'], Object.getOwnPropertyNames(HID.prototype));
+    testing.expectEqual(['onconnect', 'ondisconnect', 'getPorts', 'constructor', 'requestPort'], Object.getOwnPropertyNames(Serial.prototype));
+
+    const gamepads = navigator.getGamepads();
+    testing.expectEqual(8, gamepads.length);
+    testing.expectTrue(gamepads.every((g) => g === null));
+    testing.expectEqual(false, navigator.vibrate(100));
+    testing.expectEqual(4, navigator.cpuPerformance);
+    testing.expectEqual(false, navigator.scheduling.isInputPending());
+    testing.expectEqual(false, navigator.userActivation.hasBeenActive);
+    testing.expectEqual(false, navigator.windowControlsOverlay.visible);
+    testing.expectEqual('continuous', navigator.devicePosture.type);
+    testing.expectEqual(null, navigator.mediaSession.metadata);
+    testing.expectEqual('none', navigator.mediaSession.playbackState);
+    testing.expectEqual('rgba8unorm', navigator.gpu.getPreferredCanvasFormat());
+
+    testing.expectEqual("TypeError: Failed to construct 'Clipboard': Illegal constructor", (() => { try { new Clipboard(); } catch (e) { return e.name + ': ' + e.message; } })());
+    testing.expectEqual("TypeError: Failed to execute 'setActionHandler' on 'MediaSession': The provided value 'bogus' is not a valid enum value of type MediaSessionAction.",
+      (() => { try { navigator.mediaSession.setActionHandler('bogus', null); } catch (e) { return e.name + ': ' + e.message; } })());
+  }
+</script>
+
+<script id=stealth_navigator_promises type=module>
+  {
+    const settle = async (p) => {
+      try {
+        return ['ok', await p];
+      } catch (e) {
+        return ['rej', e.name + ': ' + e.message];
+      }
+    };
+    const pending = (p) => Promise.race([p.then(() => 'settled', () => 'settled'), new Promise((r) => setTimeout(() => r('pending'), 50))]);
+
+    const state = await testing.async();
+    const r = {};
+    r.quota = await new Promise((resolve) => navigator.webkitTemporaryStorage.queryUsageAndQuota((usage, quota) => resolve([usage, quota > 0])));
+    r.writeText = await settle(navigator.clipboard.writeText('x'));
+    r.readText = await pending(navigator.clipboard.readText());
+    r.credGet = await settle(navigator.credentials.get());
+    r.credPassword = await settle(navigator.credentials.get({password: true, mediation: 'silent'}));
+    r.hidDevices = await settle(navigator.hid.getDevices());
+    r.hidRequest = await settle(navigator.hid.requestDevice({filters: []}));
+    r.serialPorts = await settle(navigator.serial.getPorts());
+    r.xrInline = await settle(navigator.xr.isSessionSupported('inline'));
+    r.xrVr = await settle(navigator.xr.isSessionSupported('immersive-vr'));
+    r.managed = await settle(navigator.managed.getManagedConfiguration([]));
+    r.adapter = await settle(navigator.gpu.requestAdapter());
+    r.badge = await settle(navigator.setAppBadge());
+    r.related = await settle(navigator.getInstalledRelatedApps());
+    r.midi = await pending(navigator.requestMIDIAccess());
+    r.keySystem = await settle(navigator.requestMediaKeySystemAccess('org.w3.clearkey', [{initDataTypes: ['cenc'], videoCapabilities: [{contentType: 'video/mp4; codecs="avc1.42E01E"'}]}]));
+    state.resolve();
+
+    await state.done(() => {
+      testing.expectEqual([0, true], r.quota);
+      testing.expectEqual(['rej', "NotAllowedError: Failed to execute 'writeText' on 'Clipboard': Document is not focused."], r.writeText);
+      testing.expectEqual('pending', r.readText);
+      testing.expectEqual(['rej', 'NotSupportedError: No credential type was specified in the request.'], r.credGet);
+      testing.expectEqual(['ok', null], r.credPassword);
+      testing.expectEqual(0, r.hidDevices[1].length);
+      testing.expectEqual(['rej', "SecurityError: Failed to execute 'requestDevice' on 'HID': Must be handling a user gesture to show a permission request."], r.hidRequest);
+      testing.expectEqual(0, r.serialPorts[1].length);
+      testing.expectEqual(['ok', true], r.xrInline);
+      testing.expectEqual(['ok', false], r.xrVr);
+      testing.expectEqual(['rej', 'NotAllowedError: Managed configuration is empty. This API is available only for managed apps.'], r.managed);
+      testing.expectEqual(['ok', null], r.adapter);
+      testing.expectEqual(['ok', undefined], r.badge);
+      testing.expectEqual(0, r.related[1].length);
+      testing.expectEqual('pending', r.midi);
+      testing.expectEqual('ok', r.keySystem[0]);
+      testing.expectEqual('org.w3.clearkey', r.keySystem[1].keySystem);
+    });
+  }
+</script>

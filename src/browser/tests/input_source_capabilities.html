@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<button id=b style="position:absolute; left:10px; top:10px; width:100px; height:40px">b</button>
+<script>
+  const seen = [];
+  for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click', 'keydown']) {
+    document.addEventListener(type, (e) => {
+      const caps = e.sourceCapabilities;
+      seen.push(type + ':' + e.isTrusted + ':' + (caps ? String(caps.firesTouchEvents) : 'null'));
+      if (caps) window.lastCaps = caps;
+    });
+  }
+</script>

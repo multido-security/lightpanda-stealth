@@ -30,6 +30,7 @@ const DOMMatrixReadOnly = @import("../../DOMMatrixReadOnly.zig");
 const SvgElement = @import("../Svg.zig");
 const AnimatedTransformList = @import("../../svg/AnimatedTransformList.zig");
 const PathData = @import("../../svg/PathData.zig");
+const FloatRect = PathData.FloatRect;
 const StringList = @import("../../svg/StringList.zig");
 
 pub const Svg = @import("Svg.zig");
@@ -134,87 +135,82 @@ pub const JsApi = struct {
 
 // SVGBoundingBoxOptions is not modelled: Chrome declares no parameter at all
 // and Firefox's flags degenerate to the fill geometry, so both engines answer
-// every call with the fill box.
+// every call with the fill box. Its numbers are floats, gfx::RectF's.
 fn getBBox(self: *Graphics, frame: *Frame) !*DOMRect {
-    var bounds: PathData.Bounds = .{};
-    switch (self._type) {
-        .geometry => {
-            var path = try self.subtype(Geometry).buildPath(frame);
-            defer path.deinit(frame.local_arena);
-            bounds = path.bounds(.{});
-        },
-        .foreign_object => bounds = try self.subtype(ForeignObject).getBounds(frame),
-        .text_content => bounds = self.subtype(TextContent).getBounds(frame),
-        .g, .a, .svg => try accumulateChildren(self, .{}, &bounds, frame),
-        .defs, .symbol, .switch_element, .use, .image => {},
-    }
-    if (bounds.isEmpty()) {
-        return DOMRect.create(.{}, frame._factory);
-    }
-
-    return DOMRect.create(.{
-        .x = bounds.min_x,
-        .y = bounds.min_y,
-        .width = bounds.width(),
-        .height = bounds.height(),
-    }, frame._factory);
+    const box: ?FloatRect = switch (self._type) {
+        .g, .a, .svg => try containerBox(self, frame),
+        .defs, .symbol, .switch_element, .use, .image => null,
+        else => try self.ownBox(frame),
+    };
+    const b = box orelse return DOMRect.create(.{}, frame._factory);
+    return DOMRect.create(.{ .x = b.x, .y = b.y, .width = b.width, .height = b.height }, frame._factory);
 }
 
-fn accumulateChildren(parent: *Graphics, matrix: PathData.Matrix, bounds: *PathData.Bounds, frame: *Frame) !void {
-    const Cursor = struct {
-        next: ?*Node,
-        matrix: PathData.Matrix,
+/// A shape's, text's or foreignObject's box in its user space; null when it
+/// has none (an empty path, text that isn't laid out).
+fn ownBox(self: *Graphics, frame: *Frame) !?FloatRect {
+    return switch (self._type) {
+        .geometry => blk: {
+            var path = try self.subtype(Geometry).buildPath(frame);
+            defer path.deinit(frame.local_arena);
+            break :blk FloatRect.fromBounds(path.bounds(.{}));
+        },
+        .foreign_object => FloatRect.fromBounds(try self.subtype(ForeignObject).getBounds(frame)),
+        .text_content => self.subtype(TextContent).objectBoundingBox(frame),
+        else => null,
     };
-    var cursors: std.ArrayList(Cursor) = .empty;
-    try cursors.append(frame.local_arena, .{
-        .next = parent.asNode().firstChild(),
-        .matrix = matrix,
+}
+
+/// A container's box, as Blink unites it: each child's box mapped by the
+/// child's transform, a nested container's after its own children's.
+fn containerBox(container: *Graphics, frame: *Frame) !?FloatRect {
+    const Level = struct {
+        next: ?*Node,
+        // The container's transform, which maps its box into its parent's.
+        transform: PathData.Matrix,
+        box: ?FloatRect = null,
+    };
+    var levels: std.ArrayList(Level) = .empty;
+    try levels.append(frame.local_arena, .{
+        .next = container.asNode().firstChild(),
+        .transform = .{},
     });
 
-    while (cursors.items.len != 0) {
-        const top = cursors.items.len - 1;
-        const node = cursors.items[top].next orelse {
-            _ = cursors.pop();
+    while (true) {
+        const top = levels.items.len - 1;
+        const node = levels.items[top].next orelse {
+            const done = levels.pop().?;
+            if (levels.items.len == 0) return done.box;
+            if (done.box) |b| uniteChildBox(&levels.items[levels.items.len - 1].box, b.mapped(done.transform));
             continue;
         };
-        cursors.items[top].next = node.nextSibling();
-        const parent_matrix = cursors.items[top].matrix;
+        levels.items[top].next = node.nextSibling();
 
         const element = node.is(Element) orelse continue;
         if (element._namespace != .svg) continue;
-        const svg = element.as(SvgElement);
-        const graphics = svg.is(Graphics) orelse continue;
-        const child_matrix = parent_matrix.multiply(transformMatrix(element));
-
+        const graphics = element.as(SvgElement).is(Graphics) orelse continue;
+        const transform = transformMatrix(element, frame);
         switch (graphics._type) {
-            .geometry => {
-                var path = try graphics.subtype(Geometry).buildPath(frame);
-                defer path.deinit(frame.local_arena);
-                bounds.merge(path.bounds(child_matrix));
-            },
-            .foreign_object => mergeTransformed(bounds, try graphics.subtype(ForeignObject).getBounds(frame), child_matrix),
-            // The text box covers its <tspan>s, so they aren't visited.
-            .text_content => mergeTransformed(bounds, graphics.subtype(TextContent).getBounds(frame), child_matrix),
-            .g, .a => try cursors.append(frame.local_arena, .{
+            .g, .a => try levels.append(frame.local_arena, .{
                 .next = graphics.asNode().firstChild(),
-                .matrix = child_matrix,
+                .transform = transform,
             }),
             // <defs> and <symbol> never render. Nested viewports, <switch>,
             // <use> and <image> have geometry we cannot resolve yet, so they
             // contribute nothing rather than making the whole box unavailable.
             .defs, .symbol, .svg, .switch_element, .use, .image => {},
+            // The text box covers its <tspan>s, so they aren't visited.
+            .geometry, .foreign_object, .text_content => if (try graphics.ownBox(frame)) |b| {
+                uniteChildBox(&levels.items[top].box, b.mapped(transform));
+            },
         }
     }
 }
 
-fn mergeTransformed(bounds: *PathData.Bounds, rect: PathData.Bounds, matrix: PathData.Matrix) void {
-    if (rect.isEmpty()) {
-        return;
-    }
-    bounds.include(matrix.apply(.{ .x = rect.min_x, .y = rect.min_y }));
-    bounds.include(matrix.apply(.{ .x = rect.max_x, .y = rect.min_y }));
-    bounds.include(matrix.apply(.{ .x = rect.max_x, .y = rect.max_y }));
-    bounds.include(matrix.apply(.{ .x = rect.min_x, .y = rect.max_y }));
+// SVGContentContainer: the first child's box, then every other united with
+// it, an empty one included.
+fn uniteChildBox(box: *?FloatRect, child: FloatRect) void {
+    if (box.*) |*b| b.uniteEvenIfEmpty(child) else box.* = child;
 }
 
 /// Composes `transform` attributes from the element up to, excluding, its
@@ -229,27 +225,17 @@ fn getScreenCTM(self: *Graphics, frame: *Frame) !?*DOMMatrix {
     return currentTransformMatrix(self, .screen, frame);
 }
 
-fn currentTransformMatrix(self: *Graphics, space: enum { viewport, screen }, frame: *Frame) !?*DOMMatrix {
+const Space = enum { viewport, screen };
+
+fn currentTransformMatrix(self: *Graphics, space: Space, frame: *Frame) !?*DOMMatrix {
     if (!self.asNode().isConnected()) {
         return null;
     }
 
-    var matrix = transformMatrix(self.asElement());
-    var outermost: ?*Element = if (self._type == .svg) self.asElement() else null;
-    var node = self.asNode().parentNode();
-    while (node) |n| : (node = n.parentNode()) {
-        const element = n.is(Element) orelse break;
-        if (element._namespace != .svg) break;
-        const graphics = element.as(SvgElement).is(Graphics) orelse continue;
-        if (graphics._type == .svg) {
-            if (space == .viewport) break;
-            outermost = element;
-        }
-        matrix = transformMatrix(element).multiply(matrix);
-    }
-
+    const chain = self.ancestorTransform(space, frame);
+    var matrix = chain.matrix;
     if (space == .screen) {
-        if (outermost) |svg| {
+        if (chain.outermost) |svg| {
             const rect = svg.boundingClientRectValues(frame);
             matrix = (PathData.Matrix{ .e = rect.x, .f = rect.y }).multiply(matrix);
         }
@@ -263,7 +249,49 @@ fn currentTransformMatrix(self: *Graphics, space: enum { viewport, screen }, fra
     }, true, frame.page);
 }
 
-fn transformMatrix(element: *Element) PathData.Matrix {
+/// The element's transform composed with its SVG ancestors', up to (for
+/// .viewport, excluding) the nearest <svg> or through every enclosing one.
+fn ancestorTransform(self: *Graphics, space: Space, frame: *Frame) struct { matrix: PathData.Matrix, outermost: ?*Element } {
+    var matrix = transformMatrix(self.asElement(), frame);
+    var outermost: ?*Element = if (self._type == .svg) self.asElement() else null;
+    var node = self.asNode().parentNode();
+    while (node) |n| : (node = n.parentNode()) {
+        const element = n.is(Element) orelse break;
+        if (element._namespace != .svg) break;
+        const graphics = element.as(SvgElement).is(Graphics) orelse continue;
+        if (graphics._type == .svg) {
+            if (space == .viewport) break;
+            outermost = element;
+        }
+        matrix = transformMatrix(element, frame).multiply(matrix);
+    }
+    return .{ .matrix = matrix, .outermost = outermost };
+}
+
+/// Blink's screen font scaling factor for SVG text: the scale of the
+/// element's transform to the screen (device pixels), as a float. Blink lays
+/// SVG text out in a font that much bigger and divides its metrics back, so
+/// a transform changes the rounding of what getComputedTextLength() and
+/// getBBox() report. A viewBox's scale is not modelled.
+pub fn screenFontScale(self: *Graphics, frame: *Frame) f32 {
+    const m = self.ancestorTransform(.screen, frame).matrix;
+    const x_scale = std.math.hypot(m.a, m.b);
+    const y_scale = std.math.hypot(m.c, m.d);
+    const dpr: f64 = frame.page.getViewport().scale;
+    const scale: f32 = @floatCast(@sqrt((x_scale * x_scale + y_scale * y_scale) / 2) * dpr);
+    // Blink lays the text out unscaled when the factor is 0.
+    if (!(scale > 0) or !std.math.isFinite(scale)) return 1;
+    return scale;
+}
+
+/// The element's own transform: its CSS transform when its style gives one
+/// (author style beats the transform attribute, which presents it), else
+/// the attribute. transform-origin is taken as 0 0, SVG's default (its
+/// transform-box is view-box).
+fn transformMatrix(element: *Element, frame: *Frame) PathData.Matrix {
+    if (element.ownerFrame(frame)) |owner| {
+        if (cssTransformMatrix(owner._style_manager.computedValue(element, "transform"))) |m| return m;
+    }
     const raw = element.getAttributeSafe(comptime .wrap("transform")) orelse return .{};
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "none")) {
@@ -284,6 +312,15 @@ fn transformMatrix(element: *Element) PathData.Matrix {
         .e = matrix[12],
         .f = matrix[13],
     };
+}
+
+fn cssTransformMatrix(value: []const u8) ?PathData.Matrix {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "none")) return null;
+    var m = DOMMatrixReadOnly.identity();
+    var is_2d = true;
+    DOMMatrixReadOnly.parseTransformList(trimmed, &m, &is_2d) catch return null;
+    return .{ .a = m[0], .b = m[1], .c = m[4], .d = m[5], .e = m[12], .f = m[13] };
 }
 
 fn getTransform(self: *Graphics, frame: *Frame) !*AnimatedTransformList {

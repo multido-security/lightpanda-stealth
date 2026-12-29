@@ -390,8 +390,10 @@ fn httpErrorCallback(ctx: *anyopaque, err: anyerror) void {
         } else |_| {}
     }
 
-    // fetch() must reject with a TypeError on network errors per spec
-    ls.toLocal(resolver).rejectError("fetch error", .{ .type_error = "fetch error" });
+    // fetch() must reject with a TypeError on network errors per spec, worded
+    // as Chrome's. Scripts read it: Cloudflare's challenge probes an
+    // IPv6-only host and reports how the fetch failed.
+    ls.toLocal(resolver).rejectError("fetch error", .{ .type_error = "Failed to fetch" });
 }
 
 // Called by _signal when it aborts. Synchronously fires httpErrorCallback

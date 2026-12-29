@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+
+<script id=draw>
+{
+  const canvas = new OffscreenCanvas(3, 2);
+  const ctx = canvas.getContext('2d');
+  testing.expectEqual(true, ctx instanceof OffscreenCanvasRenderingContext2D);
+  testing.expectEqual(canvas, ctx.canvas);
+  ctx.fillStyle = '#ff0000';
+  ctx.fillRect(0, 0, 2, 2);
+  testing.expectEqual([255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0], Array.from(ctx.getImageData(0, 0, 3, 1).data));
+
+  // Transferring takes the pixels and leaves the canvas blank.
+  const bitmap = canvas.transferToImageBitmap();
+  const other = new OffscreenCanvas(3, 2).getContext('2d');
+  other.drawImage(bitmap, 0, 0);
+  testing.expectEqual([3, 2, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0]], [bitmap.width, bitmap.height, Array.from(ctx.getImageData(0, 0, 3, 1).data), Array.from(other.getImageData(0, 0, 3, 1).data)]);
+
+  // Resizing clears.
+  other.canvas.width = 3;
+  testing.expectEqual(0, other.getImageData(0, 0, 1, 1).data[3]);
+}
+</script>
+
+<script id=createImageBitmap type=module>
+  const state = await testing.async();
+  const src = new OffscreenCanvas(2, 2);
+  const sctx = src.getContext('2d');
+  sctx.fillStyle = '#f00';
+  sctx.fillRect(0, 0, 1, 1);
+  const bitmap = await createImageBitmap(src, 0, 0, 2, 1, {resizeWidth: 4, resizeHeight: 1, resizeQuality: 'pixelated'});
+  const target = new OffscreenCanvas(4, 1).getContext('2d');
+  target.drawImage(bitmap, 0, 0);
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual([4, 1, [255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0]], [bitmap.width, bitmap.height, Array.from(target.getImageData(0, 0, 4, 1).data)]);
+  });
+</script>
+
+<script id=convertToBlob type=module>
+  const state = await testing.async();
+  const canvas = new OffscreenCanvas(4, 4);
+  const ctx = canvas.getContext('2d');
+  ctx.fillRect(1, 1, 2, 2);
+  const blob = await canvas.convertToBlob();
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('image/png', blob.type);
+    testing.expectEqual([137, 80, 78, 71, 13, 10, 26, 10], Array.from(bytes.slice(0, 8)));
+    // IHDR: 4 x 4, 8-bit RGBA.
+    testing.expectEqual([0, 0, 0, 4, 0, 0, 0, 4, 8, 6], Array.from(bytes.slice(16, 26)));
+  });
+</script>

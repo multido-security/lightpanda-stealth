@@ -103,8 +103,8 @@ pub const JsApi = struct {
 
     pub const latitude = bridge.accessor(GeolocationCoordinates.getLatitude, null, .{});
     pub const longitude = bridge.accessor(GeolocationCoordinates.getLongitude, null, .{});
-    pub const accuracy = bridge.accessor(GeolocationCoordinates.getAccuracy, null, .{});
     pub const altitude = bridge.accessor(GeolocationCoordinates.getAltitude, null, .{});
+    pub const accuracy = bridge.accessor(GeolocationCoordinates.getAccuracy, null, .{});
     pub const altitudeAccuracy = bridge.accessor(GeolocationCoordinates.getAltitudeAccuracy, null, .{});
     pub const heading = bridge.accessor(GeolocationCoordinates.getHeading, null, .{});
     pub const speed = bridge.accessor(GeolocationCoordinates.getSpeed, null, .{});

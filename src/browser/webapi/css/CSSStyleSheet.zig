@@ -9,6 +9,8 @@ const StyleManager = @import("../../StyleManager.zig");
 const Element = @import("../Element.zig");
 
 const CSSRuleList = @import("CSSRuleList.zig");
+const MediaList = @import("MediaList.zig");
+const StyleSheet = @import("StyleSheet.zig");
 const CSSRule = @import("CSSRule.zig");
 const CSSStyleRule = @import("CSSStyleRule.zig");
 
@@ -16,7 +18,7 @@ const log = lp.log;
 
 const CSSStyleSheet = @This();
 
-const CSSError = error{
+pub const CSSError = error{
     OutOfMemory,
     IndexSizeError,
     WriteFailed,
@@ -24,23 +26,66 @@ const CSSError = error{
     SyntaxError,
 };
 
+pub const Proto = StyleSheet;
+
+_proto: *StyleSheet,
 _href: ?[]const u8 = null,
-_title: []const u8 = "",
 _disabled: bool = false,
 _css_rules: ?*CSSRuleList = null,
 _owner_rule: ?*CSSRule = null,
 _owner_node: ?*Element = null,
+// [SameObject], made when first read
+_media: ?*MediaList = null,
+// A constructed sheet's media, from its options
+_init_media: []const u8 = "",
 
-pub fn init(frame: *Frame) !*CSSStyleSheet {
-    return frame._factory.create(CSSStyleSheet{});
+/// CSSStyleSheetInit
+pub const Init = struct {
+    baseURL: ?[]const u8 = null,
+    disabled: bool = false,
+    // (MediaList or DOMString): a MediaList converts to its mediaText
+    media: ?[]const u8 = null,
+};
+
+fn create(sheet: CSSStyleSheet, frame: *Frame) !*CSSStyleSheet {
+    const self = try frame._factory.chained(.{
+        StyleSheet{ ._type = undefined },
+        sheet,
+    });
+    self._proto._type = .{ .css = self };
+    return self;
+}
+
+pub fn init(options_: ?Init, frame: *Frame) !*CSSStyleSheet {
+    const options = options_ orelse Init{};
+    return create(.{
+        ._proto = undefined,
+        ._disabled = options.disabled,
+        ._init_media = if (options.media) |m| try frame.dupeString(m) else "",
+    }, frame);
 }
 
 pub fn initWithOwner(owner: *Element, frame: *Frame) !*CSSStyleSheet {
-    return frame._factory.create(CSSStyleSheet{ ._owner_node = owner });
+    return create(.{ ._proto = undefined, ._owner_node = owner }, frame);
+}
+
+pub fn asStyleSheet(self: *CSSStyleSheet) *StyleSheet {
+    return self._proto;
 }
 
 pub fn getOwnerNode(self: *const CSSStyleSheet) ?*Element {
     return self._owner_node;
+}
+
+/// An element's sheet has its `media` attribute's queries; a constructed
+/// one, those of its options.
+pub fn getMedia(self: *CSSStyleSheet, frame: *Frame) !*MediaList {
+    if (self._media) |media| return media;
+    const owner = self._owner_node;
+    const text = if (owner) |element| element.getAttributeSafe(comptime .wrap("media")) orelse "" else self._init_media;
+    const media = try MediaList.init(text, owner, frame);
+    self._media = media;
+    return media;
 }
 
 fn ownerStyleManager(self: *const CSSStyleSheet, frame: *Frame) ?*StyleManager {
@@ -52,16 +97,11 @@ pub fn getHref(self: *const CSSStyleSheet) ?[]const u8 {
     return self._href;
 }
 
-pub fn getTitle(self: *const CSSStyleSheet) []const u8 {
-    return self._title;
-}
-
-fn getDisabled(self: *const CSSStyleSheet) bool {
-    return self._disabled;
-}
-
-fn setDisabled(self: *CSSStyleSheet, disabled: bool) void {
-    self._disabled = disabled;
+/// The owner element's title, or null when it has none (or an empty one).
+pub fn getTitle(self: *const CSSStyleSheet) ?[]const u8 {
+    const owner = self._owner_node orelse return null;
+    const title = owner.getAttributeSafe(comptime .wrap("title")) orelse return null;
+    return if (title.len == 0) null else title;
 }
 
 fn getCssRules(self: *CSSStyleSheet, frame: *Frame) !*CSSRuleList {
@@ -85,14 +125,18 @@ fn getOwnerRule(self: *const CSSStyleSheet) ?*CSSRule {
     return self._owner_rule;
 }
 
-pub fn insertRule(self: *CSSStyleSheet, rule: []const u8, maybe_index: ?u32, frame: *Frame) !u32 {
-    const requested_index = maybe_index orelse 0;
+fn failedToParse(rule: []const u8, frame: *Frame) error{SyntaxError} {
+    return frame.js.fail(error.SyntaxError, "Failed to parse the rule '{s}'.", .{rule});
+}
+
+// The one rule in `rule`'s text, for insertRule.
+pub fn parseRule(rule: []const u8, frame: *Frame) !*CSSRule {
     var it = Parser.parseStylesheet(rule);
-    const parsed_rule = it.next() orelse return error.SyntaxError;
+    const parsed_rule = it.next() orelse return failedToParse(rule, frame);
 
-    if (it.next() != null) return error.SyntaxError;
+    if (it.next() != null) return failedToParse(rule, frame);
 
-    const inserted: *CSSRule = switch (parsed_rule) {
+    return switch (parsed_rule) {
         .style => |s| try initStyleRule(s.selector, s.block, 0, frame),
         // Opaque placeholder for at-rules. The CSS engine doesn't apply
         // these (`@keyframes`, `@media`, ...) but JS-side reads must see
@@ -100,6 +144,11 @@ pub fn insertRule(self: *CSSStyleSheet, rule: []const u8, maybe_index: ?u32, fra
         // per-render `<style>` injection. See #2459.
         .at_rule => |a| try CSSRule.initAtRule(atRuleTypeFor(a.keyword), a.text, frame),
     };
+}
+
+pub fn insertRule(self: *CSSStyleSheet, rule: []const u8, maybe_index: ?u32, frame: *Frame) !u32 {
+    const requested_index = maybe_index orelse 0;
+    const inserted = try parseRule(rule, frame);
 
     const rules = try self.getCssRules(frame);
 
@@ -123,7 +172,7 @@ pub fn insertRule(self: *CSSStyleSheet, rule: []const u8, maybe_index: ?u32, fra
 /// A style rule from source: its declarations, and the rules nested in its
 /// block (CSS Nesting) as child rules. `depth` caps the nesting like
 /// StyleManager's cap on the cascade side.
-fn initStyleRule(selector: []const u8, block: []const u8, depth: u8, frame: *Frame) CSSError!*CSSRule {
+pub fn initStyleRule(selector: []const u8, block: []const u8, depth: u8, frame: *Frame) CSSError!*CSSRule {
     const style_rule = try CSSStyleRule.init(frame);
     try style_rule.setSelectorText(selector, frame);
 
@@ -152,7 +201,7 @@ fn initStyleRule(selector: []const u8, block: []const u8, depth: u8, frame: *Fra
 /// variant. Vendor prefixes are stripped before matching
 /// (`-webkit-keyframes` -> `keyframes`). Unrecognized keywords fall back
 /// to `.unknown`: which maps to 0 for rule.type.
-fn atRuleTypeFor(keyword_with_prefix: []const u8) CSSRule.Type {
+pub fn atRuleTypeFor(keyword_with_prefix: []const u8) CSSRule.Type {
     var keyword = keyword_with_prefix;
     inline for (.{ "-webkit-", "-moz-", "-ms-", "-o-" }) |prefix| {
         if (std.ascii.startsWithIgnoreCase(keyword, prefix)) {
@@ -180,6 +229,13 @@ fn atRuleTypeFor(keyword_with_prefix: []const u8) CSSRule.Type {
 
 fn deleteRule(self: *CSSStyleSheet, index: u32, frame: *Frame) !void {
     const rules = try self.getCssRules(frame);
+    if (index >= rules.length()) {
+        if (rules.length() == 0) {
+            return frame.js.fail(error.IndexSizeError, "Style sheet is empty (length 0).", .{});
+        }
+        const max = @as(i64, rules.length()) - 1;
+        return frame.js.fail(error.IndexSizeError, "The index provided ({d}) is larger than the maximum index ({d}).", .{ index, max });
+    }
     try rules.remove(index);
 
     // Notify StyleManager that rules have changed
@@ -217,6 +273,19 @@ fn parseInto(self: *CSSStyleSheet, text: []const u8, frame: *Frame) CSSError!voi
     }
 }
 
+// The legacy addRule(selector, style, index): "selector { style }" appended
+// unless an index is given. It always returns -1.
+fn addRule(self: *CSSStyleSheet, selector: ?[]const u8, style: ?[]const u8, index: ?u32, frame: *Frame) !i32 {
+    const rule = try std.fmt.allocPrint(frame.local_arena, "{s} {{ {s} }}", .{ selector orelse "undefined", style orelse "undefined" });
+    const at = index orelse (try self.getCssRules(frame)).length();
+    _ = try self.insertRule(rule, at, frame);
+    return -1;
+}
+
+fn removeRule(self: *CSSStyleSheet, index: ?u32, frame: *Frame) !void {
+    return self.deleteRule(index orelse 0, frame);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(CSSStyleSheet);
 
@@ -226,14 +295,14 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(CSSStyleSheet.init, .{});
-    pub const ownerNode = bridge.accessor(CSSStyleSheet.getOwnerNode, null, .{ .null_as_undefined = true });
-    pub const href = bridge.accessor(CSSStyleSheet.getHref, null, .{ .null_as_undefined = true });
-    pub const title = bridge.accessor(CSSStyleSheet.getTitle, null, .{});
-    pub const disabled = bridge.accessor(CSSStyleSheet.getDisabled, CSSStyleSheet.setDisabled, .{});
-    pub const cssRules = bridge.accessor(CSSStyleSheet.getCssRules, null, .{});
+
     pub const ownerRule = bridge.accessor(CSSStyleSheet.getOwnerRule, null, .{});
-    pub const insertRule = bridge.function(CSSStyleSheet.insertRule, .{});
+    pub const cssRules = bridge.accessor(CSSStyleSheet.getCssRules, null, .{});
+    pub const rules = bridge.accessor(CSSStyleSheet.getCssRules, null, .{});
+    pub const addRule = bridge.function(CSSStyleSheet.addRule, .{ .length = 0 });
     pub const deleteRule = bridge.function(CSSStyleSheet.deleteRule, .{});
+    pub const insertRule = bridge.function(CSSStyleSheet.insertRule, .{});
+    pub const removeRule = bridge.function(CSSStyleSheet.removeRule, .{ .length = 0 });
     pub const replace = bridge.function(CSSStyleSheet.replace, .{});
     pub const replaceSync = bridge.function(CSSStyleSheet.replaceSync, .{});
 };

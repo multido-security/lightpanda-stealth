@@ -698,18 +698,22 @@ const LogFormatWriter = struct {
 
 var first_log: std.atomic.Value(u64) = .init(0);
 fn elapsed() struct { time: f64, unit: []const u8 } {
+    const e = elapsedMs();
+    if (e < 10_000) {
+        return .{ .time = @floatFromInt(e), .unit = "ms" };
+    }
+    return .{ .time = @as(f64, @floatFromInt(e)) / @as(f64, 1000), .unit = "s" };
+}
+
+/// Milliseconds since the first log line, the clock of the `[+…]` column.
+pub fn elapsedMs() u64 {
     const now = timestamp(.boot);
 
     var first = first_log.load(.monotonic);
     if (first == 0) {
         first = first_log.cmpxchgStrong(0, now, .monotonic, .monotonic) orelse now;
     }
-
-    const e = now - first;
-    if (e < 10_000) {
-        return .{ .time = @floatFromInt(e), .unit = "ms" };
-    }
-    return .{ .time = @as(f64, @floatFromInt(e)) / @as(f64, 1000), .unit = "s" };
+    return now - first;
 }
 
 const datetime = @import("datetime.zig");

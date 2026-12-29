@@ -44,5 +44,7 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "SVGGenericElement";
         pub var class_id: bridge.ClassId = undefined;
+        // Lightpanda's own: Chrome gives these elements SVGElement's interface.
+        pub const no_interface_object = true;
     };
 };

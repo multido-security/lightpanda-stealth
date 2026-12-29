@@ -46,12 +46,17 @@ pub fn asNode(self: *Style) *Node {
 // Attribute-backed properties
 
 const CSSStyleSheet = @import("../../css/CSSStyleSheet.zig");
-fn getSheet(self: *Style, frame: *Frame) !?*CSSStyleSheet {
+pub fn getSheet(self: *Style, frame: *Frame) !?*CSSStyleSheet {
     // Per spec, sheet is null for disconnected elements or non-CSS types.
     // Valid types: absent (defaults to "text/css"), empty string, or
     // case-insensitive match for "text/css".
     if (!self.asNode().isConnected()) {
-        self._sheet = null;
+        // Disconnected without its sheet dropped: the cascade lets it go too.
+        if (self._sheet) |sheet| {
+            const owner = self.asNode().ownerDocument(frame) orelse frame.document;
+            if (owner._style_sheets) |sheets| sheets.remove(sheet);
+            self._sheet = null;
+        }
         return null;
     }
     const t = self.getType();
@@ -99,13 +104,12 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Style);
-    pub const nonce = reflect.string("nonce");
 
-    pub const blocking = reflect.string("blocking");
+    pub const disabled = reflect.boolean("disabled");
     pub const media = reflect.string("media");
     pub const @"type" = reflect.string("type");
-    pub const disabled = reflect.boolean("disabled");
     pub const sheet = bridge.accessor(Style.getSheet, null, .{});
+    pub const blocking = reflect.string("blocking");
 };
 
 const testing = @import("../../../../testing.zig");

@@ -23,7 +23,8 @@ const Execution = js.Execution;
 // https://w3c.github.io/webrtc-pc/#rtcsessiondescription-class
 const RTCSessionDescription = @This();
 
-_type: SdpType,
+// null for one a script made without a type
+_type: ?SdpType,
 _sdp: []const u8,
 
 pub const SdpType = enum {
@@ -36,29 +37,42 @@ pub const SdpType = enum {
 
 pub const Init = struct {
     sdp: []const u8 = "",
-    type: SdpType,
+    type: ?SdpType = null,
 };
 
-fn init(desc: Init, exec: *const Execution) !*RTCSessionDescription {
-    return create(desc.type, desc.sdp, exec);
+// The dictionary is optional, as in Chrome: `new RTCSessionDescription()` has
+// no type and an empty sdp.
+fn init(desc: ?Init, exec: *const Execution) !*RTCSessionDescription {
+    const d = desc orelse Init{};
+    return create(d.type, d.sdp, exec);
 }
 
-pub fn create(typ: SdpType, sdp: []const u8, exec: *const Execution) !*RTCSessionDescription {
+pub fn create(typ: ?SdpType, sdp: []const u8, exec: *const Execution) !*RTCSessionDescription {
     return exec._factory.create(RTCSessionDescription{
         ._type = typ,
         ._sdp = try exec.page_arena.dupe(u8, sdp),
     });
 }
 
-pub fn getType(self: *const RTCSessionDescription) []const u8 {
-    return @tagName(self._type);
+pub fn getType(self: *const RTCSessionDescription) ?[]const u8 {
+    const typ = self._type orelse return null;
+    return @tagName(typ);
 }
 
 pub fn getSdp(self: *const RTCSessionDescription) []const u8 {
     return self._sdp;
 }
 
-fn toJSON(self: *const RTCSessionDescription) struct { type: []const u8, sdp: []const u8 } {
+// Both attributes are still writable in Chrome.
+fn setType(self: *RTCSessionDescription, value: ?SdpType) void {
+    self._type = value;
+}
+
+fn setSdp(self: *RTCSessionDescription, value: []const u8, exec: *const Execution) !void {
+    self._sdp = try exec.page_arena.dupe(u8, value);
+}
+
+fn toJSON(self: *const RTCSessionDescription) struct { type: ?[]const u8, sdp: []const u8 } {
     return .{ .type = self.getType(), .sdp = self._sdp };
 }
 
@@ -71,7 +85,7 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(RTCSessionDescription.init, .{});
-    pub const @"type" = bridge.accessor(RTCSessionDescription.getType, null, .{});
-    pub const sdp = bridge.accessor(RTCSessionDescription.getSdp, null, .{});
+    pub const @"type" = bridge.accessor(RTCSessionDescription.getType, RTCSessionDescription.setType, .{});
+    pub const sdp = bridge.accessor(RTCSessionDescription.getSdp, RTCSessionDescription.setSdp, .{});
     pub const toJSON = bridge.function(RTCSessionDescription.toJSON, .{});
 };

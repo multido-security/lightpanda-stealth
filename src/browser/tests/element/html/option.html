@@ -334,3 +334,19 @@
   testing.expectEqual(false, Object.keys(window).includes('Option'))
   testing.expectEqual(false, Object.keys(window).includes('HTMLOptionElement'))
 </script>
+
+<script id=option_form>
+{
+  // The form owner of the option's select.
+  const form = document.createElement('form');
+  form.id = 'opt_form';
+  const select = document.createElement('select');
+  const inside = document.createElement('option');
+  select.append(inside);
+  form.append(select);
+  document.body.append(form);
+  testing.expectEqual(form, inside.form);
+  testing.expectEqual(null, new Option('a').form);
+  form.remove();
+}
+</script>

@@ -27,7 +27,9 @@ const Node = @import("../Node.zig");
 const ChildNodes = @import("ChildNodes.zig");
 const RadioNodeList = @import("RadioNodeList.zig");
 const SelectorList = @import("../selector/List.zig");
+const Element = @import("../Element.zig");
 const NodeLive = @import("node_live.zig").NodeLive;
+const Label = @import("../element/html/Label.zig");
 
 const log = lp.log;
 
@@ -38,6 +40,8 @@ _data: union(enum) {
     selector_list: *SelectorList,
     radio_node_list: *RadioNodeList,
     name: NodeLive(.name),
+    // a control's labels, found again on each read
+    labels: *Element,
 },
 _rc: lp.RC = .{},
 
@@ -46,7 +50,7 @@ pub fn deinit(self: *NodeList, page: *Page) void {
         .child_nodes => |cn| cn.deinit(page),
         .selector_list => |list| list.deinit(page),
         .radio_node_list => |rnl| rnl._form_collection.releaseRef(page),
-        .name => {},
+        .name, .labels => {},
     }
 }
 
@@ -64,6 +68,7 @@ pub fn length(self: *NodeList, frame: *Frame) !u32 {
         .selector_list => |impl| @intCast(impl.getLength()),
         .radio_node_list => |impl| impl.getLength(),
         .name => |*impl| impl.length(frame),
+        .labels => |control| @intCast((try Label.controlLabels(control, frame.call_arena)).len),
     };
 }
 
@@ -77,6 +82,10 @@ pub fn getAtIndex(self: *NodeList, index: usize, frame: *Frame) !?*Node {
         .selector_list => |impl| impl.getAtIndex(index),
         .radio_node_list => |impl| impl.getAtIndex(index),
         .name => |*impl| if (impl.getAtIndex(index, frame)) |el| el.asNode() else null,
+        .labels => |control| blk: {
+            const labels = try Label.controlLabels(control, frame.call_arena);
+            break :blk if (index < labels.len) labels[index].asNode() else null;
+        },
     };
 }
 
@@ -145,13 +154,11 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const length = bridge.accessor(NodeList.length, null, .{});
-    pub const @"[]" = bridge.indexed(NodeList.indexedGet, getIndexes, .{ .null_as_undefined = true });
-    pub const item = bridge.function(NodeList.getAtIndex, .{});
+    pub const entries = bridge.function(NodeList.entries, .{});
     pub const keys = bridge.function(NodeList.keys, .{});
     pub const values = bridge.function(NodeList.values, .{});
-    pub const entries = bridge.function(NodeList.entries, .{});
     pub const forEach = bridge.function(NodeList.forEach, .{});
+
     pub const symbol_iterator = bridge.iterator(NodeList.values, .{});
 
     fn getIndexes(self: *NodeList, frame: *Frame) !js.Array {
@@ -162,4 +169,8 @@ pub const JsApi = struct {
         }
         return arr;
     }
+
+    pub const length = bridge.accessor(NodeList.length, null, .{});
+    pub const @"[]" = bridge.indexed(NodeList.indexedGet, getIndexes, .{ .null_as_undefined = true });
+    pub const item = bridge.function(NodeList.getAtIndex, .{});
 };

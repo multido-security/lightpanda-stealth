@@ -703,7 +703,7 @@
         await res[method]();
         errors.push(null);
       } catch (e) {
-        errors.push([e instanceof TypeError, res.bodyUsed]);
+        errors.push([e instanceof TypeError, res.bodyUsed, e.message]);
       }
     }
     let stream_error = null;
@@ -717,9 +717,29 @@
     await state.done(() => {
       testing.expectEqual(200, response.status);
       for (const err of errors) {
-        testing.expectEqual([true, true], err);
+        testing.expectEqual([true, true, 'network error'], err);
       }
-      testing.expectEqual(true, stream_error !== null);
+      testing.expectEqual(true, stream_error instanceof TypeError);
+      testing.expectEqual('network error', stream_error.message);
+    });
+  }
+</script>
+
+<script id=fetch_network_error type=module>
+  {
+    const state = await testing.async();
+    let error = null;
+    try {
+      // Nothing listens on port 1: a network error, not an HTTP one.
+      await fetch('http://127.0.0.1:1/');
+    } catch (e) {
+      error = e;
+    }
+    state.resolve();
+
+    await state.done(() => {
+      testing.expectEqual(true, error instanceof TypeError);
+      testing.expectEqual('Failed to fetch', error.message);
     });
   }
 </script>

@@ -95,6 +95,7 @@ pub const JsApi = struct {
         pub const name = "NodeFilter";
         pub var class_id: bridge.ClassId = undefined;
         pub const empty_with_no_proto = true;
+        pub const callback_interface = true;
     };
 
     pub const FILTER_ACCEPT = bridge.property(NodeFilter.FILTER_ACCEPT, .{ .template = true });

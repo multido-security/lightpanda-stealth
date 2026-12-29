@@ -36,6 +36,7 @@ const ScriptManagerBase = @import("../ScriptManagerBase.zig");
 
 const Event = @import("Event.zig");
 const Crypto = @import("Crypto.zig");
+const TrustedTypes = @import("TrustedTypes.zig");
 const Console = @import("Console.zig");
 const WorkerNavigator = @import("WorkerNavigator.zig");
 const Timers = @import("Timers.zig");
@@ -45,6 +46,7 @@ const Performance = @import("Performance.zig");
 const WorkerLocation = @import("WorkerLocation.zig");
 const ErrorEvent = @import("event/ErrorEvent.zig");
 const Fetch = @import("net/Fetch.zig");
+const ImageBitmap = @import("canvas/ImageBitmap.zig");
 const idb = @import("storage/idb/idb.zig");
 const CacheStorage = @import("cache/CacheStorage.zig");
 const MessagePort = @import("MessagePort.zig");
@@ -56,6 +58,10 @@ const log = lp.log;
 const Allocator = std.mem.Allocator;
 
 const WorkerGlobalScope = @This();
+
+comptime {
+    std.debug.assert(@offsetOf(WorkerGlobalScope, "_proto") == 0);
+}
 
 pub const Proto = EventTarget;
 
@@ -84,6 +90,9 @@ origin: ?[]const u8 = null,
 // can outlive it. Always true for a service worker: only a secure context can
 // register one.
 _secure_context: bool,
+// A dedicated worker shares its owner's cross-origin isolation (HTML's
+// "run a worker"); shared and service workers aren't isolated here.
+_cross_origin_isolated: bool = false,
 // Document charset (matches Page.charset). Workers default to UTF-8.
 charset: []const u8 = "UTF-8",
 js: *JS.Context,
@@ -110,9 +119,11 @@ _broadcast_channels: std.DoublyLinkedList = .{},
 _message_ports: std.DoublyLinkedList = .{},
 
 // These fields represent the "Window"-like component of the WGS
-_proto: *EventTarget,
+// At offset 0, for the same reason as Window._proto.
+_proto: *EventTarget align(16),
 _console: Console = .init,
 _crypto: Crypto = .init,
+_trusted_types: TrustedTypes.TrustedTypePolicyFactory = .{},
 _navigator: WorkerNavigator = .init,
 _performance: *Performance,
 _idb_factory: ?*idb.IDBFactory = null,
@@ -156,6 +167,7 @@ pub fn init(
             .arena = arena,
             .origin = frame.origin,
             ._secure_context = tag == .service or frame.isSecureContext(),
+            ._cross_origin_isolated = tag == .dedicated and frame.isCrossOriginIsolated() and !std.mem.startsWith(u8, url, "data:"),
             .js = undefined,
             ._call_arena = call_arena,
             ._local_arena = local_arena,
@@ -197,12 +209,28 @@ pub fn init(
         .identity = &self._identity,
     });
     self._performance.attach(self.js);
+    try self.js.installConsole();
 
     // A dedicated worker is in the same agent cluster and inherits its creator's
     // origin. Adopt the parent frame's origin (shared *Origin + v8 security
     // token) in place of the context's initial opaque one, so same-origin
     // features like BroadcastChannel can reach across the page/worker boundary.
     try self.js.setOrigin(self.origin);
+
+    if (self._cross_origin_isolated) {
+        self._performance._cross_origin_isolated = true;
+        var ls: JS.Local.Scope = undefined;
+        self.js.localScope(&ls);
+        defer ls.deinit();
+        ls.local.eval(
+            \\Object.defineProperty(globalThis, 'SharedArrayBuffer', {
+            \\  value: new WebAssembly.Memory({ initial: 0, maximum: 0, shared: true }).buffer.constructor,
+            \\  writable: true, enumerable: false, configurable: true,
+            \\});
+        , null) catch |err| {
+            log.debug(.frame, "SharedArrayBuffer global", .{ .err = err });
+        };
+    }
 
     self.page.worker_scopes.append(&self._page_node);
     return leaf;
@@ -292,12 +320,12 @@ pub fn getConsole(self: *WorkerGlobalScope) *Console {
     return &self._console;
 }
 
-fn setConsole(self: *WorkerGlobalScope, value: JS.Value) void {
-    self.replaceGlobalProperty(value, "console");
-}
-
 fn getCrypto(self: *WorkerGlobalScope) *Crypto {
     return &self._crypto;
+}
+
+fn getTrustedTypes(self: *WorkerGlobalScope) *TrustedTypes.TrustedTypePolicyFactory {
+    return &self._trusted_types;
 }
 
 fn getNavigator(self: *WorkerGlobalScope) *WorkerNavigator {
@@ -316,18 +344,34 @@ fn getIsSecureContext(self: *const WorkerGlobalScope) bool {
     return self._secure_context;
 }
 
+fn getCrossOriginIsolated(self: *const WorkerGlobalScope) bool {
+    return self._cross_origin_isolated;
+}
+
 pub fn getLocation(self: *WorkerGlobalScope) *WorkerLocation {
     return &self._location;
 }
 
 const base64 = @import("encoding/base64.zig");
-fn btoa(_: *const WorkerGlobalScope, input: base64.BinInput, exec: *JS.Execution) ![]const u8 {
-    return base64.encode(exec.local_arena, input);
+fn btoa(_: *const WorkerGlobalScope, input: JS.Value, exec: *JS.Execution) ![]const u8 {
+    return base64.btoa(exec.js, exec.local_arena, input);
 }
 
-fn atob(_: *const WorkerGlobalScope, input: base64.BinInput, exec: *JS.Execution) !JS.String.OneByte {
-    const bytes = try base64.decode(exec.local_arena, input);
-    return .{ .bytes = bytes };
+fn atob(_: *const WorkerGlobalScope, input: JS.Value, exec: *JS.Execution) !JS.String.OneByte {
+    return base64.atob(exec.js, exec.local_arena, input);
+}
+
+fn createImageBitmap(
+    _: *const WorkerGlobalScope,
+    source: ImageBitmap.Source,
+    sx_or_options: ?JS.Value,
+    sy: ?JS.Value,
+    sw: ?JS.Value,
+    sh: ?JS.Value,
+    options: ?JS.Value,
+    exec: *JS.Execution,
+) !JS.Promise {
+    return ImageBitmap.createImageBitmap(source, sx_or_options, sy, sw, sh, options, exec);
 }
 
 pub fn structuredClone(_: *const WorkerGlobalScope, value: JS.Value) !JS.Value {
@@ -343,7 +387,7 @@ pub fn unhandledPromiseRejection(self: *WorkerGlobalScope, no_handler: bool, pro
         return false;
     }
 
-    const event = (try @import("event/PromiseRejectionEvent.zig").init(event_name, .{
+    const event = (try @import("event/PromiseRejectionEvent.zig").initTrusted(event_name, .{
         .reason = if (reason) |r| try r.persist() else null,
         .promise = try promise.persist(),
         .cancelable = no_handler,
@@ -491,8 +535,9 @@ pub fn setTimeout(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay
     });
 }
 
-fn clearTimeout(self: *WorkerGlobalScope, id: u32) void {
-    self._timers.clear(id);
+// `optional long id = 0`, as on Window.
+fn clearTimeout(self: *WorkerGlobalScope, id: ?i32) void {
+    self._timers.clear(@bitCast(id orelse 0));
 }
 
 pub fn setInterval(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, delay_ms: ?i32, params: JS.Variadic(JS.Value.Global), exec: *JS.Execution) !u32 {
@@ -504,8 +549,8 @@ pub fn setInterval(self: *WorkerGlobalScope, handler: Timers.LegacyHandler, dela
     });
 }
 
-fn clearInterval(self: *WorkerGlobalScope, id: u32) void {
-    self._timers.clear(id);
+fn clearInterval(self: *WorkerGlobalScope, id: ?i32) void {
+    self._timers.clear(@bitCast(id orelse 0));
 }
 
 fn getCaches(self: *WorkerGlobalScope, exec: *JS.Execution) !*CacheStorage {
@@ -542,8 +587,9 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const console = bridge.accessor(WorkerGlobalScope.getConsole, WorkerGlobalScope.setConsole, .{});
     pub const crypto = bridge.accessor(WorkerGlobalScope.getCrypto, null, .{});
+    // See TrustedTypes.exposed.
+    pub const trustedTypes = bridge.accessor(WorkerGlobalScope.getTrustedTypes, null, .{ .when = TrustedTypes.exposed });
     pub const navigator = bridge.accessor(WorkerGlobalScope.getNavigator, null, .{});
     pub const scheduler = bridge.accessor(WorkerGlobalScope.getScheduler, null, .{});
     pub const performance = bridge.accessor(struct {
@@ -566,6 +612,7 @@ pub const JsApi = struct {
 
     pub const btoa = bridge.function(WorkerGlobalScope.btoa, .{});
     pub const atob = bridge.function(WorkerGlobalScope.atob, .{});
+    pub const createImageBitmap = bridge.function(WorkerGlobalScope.createImageBitmap, .{ .overloaded = true });
     pub const structuredClone = bridge.function(WorkerGlobalScope.structuredClone, .{});
     pub const reportError = bridge.function(WorkerGlobalScope.reportError, .{});
     pub const fetch = bridge.function(WorkerGlobalScope.fetch, .{});
@@ -577,4 +624,5 @@ pub const JsApi = struct {
     pub const clearInterval = bridge.function(WorkerGlobalScope.clearInterval, .{});
 
     pub const isSecureContext = bridge.accessor(WorkerGlobalScope.getIsSecureContext, null, .{});
+    pub const crossOriginIsolated = bridge.accessor(WorkerGlobalScope.getCrossOriginIsolated, null, .{});
 };

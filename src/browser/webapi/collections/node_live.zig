@@ -47,6 +47,7 @@ const Mode = enum {
     selected_options,
     links,
     anchors,
+    listed,
     form,
     document_named,
 };
@@ -78,6 +79,7 @@ const Filters = union(Mode) {
     selected_options,
     links,
     anchors,
+    listed,
     form: struct { form: *Form, form_id: ?[]const u8, image_buttons: bool, outputs: bool, listed: bool },
     document_named: []const u8,
 
@@ -109,7 +111,7 @@ const Filters = union(Mode) {
 pub fn NodeLive(comptime mode: Mode) type {
     const Filter = Filters.TypeOf(mode);
     const TW = switch (mode) {
-        .tag, .tag_name, .tag_name_ns, .class_name, .name, .all_elements, .links, .anchors, .form, .document_named => TreeWalker.FullExcludeSelf,
+        .tag, .tag_name, .tag_name_ns, .class_name, .name, .all_elements, .links, .anchors, .listed, .form, .document_named => TreeWalker.FullExcludeSelf,
         .child_elements, .child_tag, .cells => TreeWalker.Children,
         .table_rows => Table.RowWalker,
         // A select's options can sit one level down, inside an <optgroup>, so
@@ -140,7 +142,7 @@ pub fn NodeLive(comptime mode: Mode) type {
                 ._last_length = null,
                 ._filter = filter,
                 ._tw = TW.init(root, .{}),
-                ._cached_version = frame.page.dom_version,
+                ._cached_version = frame.page.treeVersion(),
             };
         }
 
@@ -361,6 +363,15 @@ pub fn NodeLive(comptime mode: Mode) type {
                     if (el.is(Anchor) == null) return false;
                     return el.hasAttributeInterned("href");
                 },
+                .listed => {
+                    // fieldset.elements: the listed elements below it
+                    const el = node.is(Element) orelse return false;
+                    if (el._type != .html) return false;
+                    return isFormControl(el) or switch (el.getTag()) {
+                        .output, .fieldset, .object => true,
+                        else => false,
+                    };
+                },
                 .anchors => {
                     // Anchors are <a> elements with name attribute
                     const el = node.is(Element) orelse return false;
@@ -432,12 +443,21 @@ pub fn NodeLive(comptime mode: Mode) type {
         }
 
         fn versionCheck(self: *Self, frame: *const Frame) bool {
-            const current = frame.page.dom_version;
+            const current = frame.page.treeVersion();
             if (current == self._cached_version) {
                 return true;
             }
 
-            self._tw.reset();
+            if (comptime mode == .form) {
+                // The form's id and place decide what the walk covers, and
+                // either may have changed since the collection was made.
+                const form = self._filter.form;
+                const form_id = form.asElement().getId();
+                self._filter.form_id = form_id;
+                self._tw = TW.init(if (form_id != null) form.asNode().getRootNode(.{}) else form.asNode(), .{});
+            } else {
+                self._tw.reset();
+            }
             self._cursor = null;
             self._last_length = null;
             self._cached_version = current;
@@ -470,6 +490,7 @@ pub fn NodeLive(comptime mode: Mode) type {
                 .selected_options => .{ ._data = .{ .selected_options = self } },
                 .links => .{ ._data = .{ .links = self } },
                 .anchors => .{ ._data = .{ .anchors = self } },
+                .listed => .{ ._data = .{ .listed = self } },
                 .form => .{ ._data = .{ .form = self } },
                 .document_named => .{ ._data = .{ .document_named = self } },
             };

@@ -1408,18 +1408,19 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(Sanitizer.init, .{});
-    pub const get = bridge.function(Sanitizer.get, .{});
-    pub const allowElement = bridge.function(Sanitizer.allowElement, .{});
-    pub const removeElement = bridge.function(Sanitizer.removeElement, .{});
-    pub const replaceElementWithChildren = bridge.function(Sanitizer.replaceElementWithChildren, .{});
+
     pub const allowAttribute = bridge.function(Sanitizer.allowAttribute, .{});
+    pub const allowElement = bridge.function(Sanitizer.allowElement, .{});
+    pub const get = bridge.function(Sanitizer.get, .{});
     pub const removeAttribute = bridge.function(Sanitizer.removeAttribute, .{});
-    pub const allowProcessingInstruction = bridge.function(Sanitizer.allowProcessingInstruction, .{});
-    pub const removeProcessingInstruction = bridge.function(Sanitizer.removeProcessingInstruction, .{});
+    pub const removeElement = bridge.function(Sanitizer.removeElement, .{});
+    pub const removeUnsafe = bridge.function(Sanitizer.removeUnsafe, .{});
+    pub const replaceElementWithChildren = bridge.function(Sanitizer.replaceElementWithChildren, .{});
     pub const setComments = bridge.function(Sanitizer.setComments, .{});
     pub const setDataAttributes = bridge.function(Sanitizer.setDataAttributes, .{});
     pub const setJavascriptURLs = bridge.function(Sanitizer.setJavascriptURLs, .{});
-    pub const removeUnsafe = bridge.function(Sanitizer.removeUnsafe, .{});
+    pub const allowProcessingInstruction = bridge.function(Sanitizer.allowProcessingInstruction, .{});
+    pub const removeProcessingInstruction = bridge.function(Sanitizer.removeProcessingInstruction, .{});
 };
 
 const testing = @import("../../testing.zig");

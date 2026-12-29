@@ -16,26 +16,28 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Build-time patch of libcurl's lib/http2.c so the HTTP/2 connection looks
-//! like Chrome's (the "Akamai" HTTP/2 fingerprint
+//! Build-time patch of libcurl's lib/http2.c and nghttp2's nghttp2_submit.c so
+//! the HTTP/2 connection looks like Chrome's (the "Akamai" HTTP/2 fingerprint
 //! `1:65536;2:0;4:6291456;6:262144|15663105|0|m,a,s,p`):
 //! - SETTINGS: HEADER_TABLE_SIZE 65536, ENABLE_PUSH 0, INITIAL_WINDOW_SIZE
 //!   6291456, MAX_HEADER_LIST_SIZE 262144 (libcurl sends
 //!   MAX_CONCURRENT_STREAMS, a 64KiB window and ENABLE_PUSH);
 //! - a connection window of 15MiB, i.e. a WINDOW_UPDATE of 15663105;
 //! - pseudo-headers in Chrome's :method, :authority, :scheme, :path order;
-//! - HEADERS carrying Chrome's priority (exclusive, weight 256).
+//! - HEADERS carrying Chrome's priority: exclusive, with the weight Chrome maps
+//!   the request's urgency to (256 for a document). nghttp2 ignores the
+//!   priority it is given (RFC 9113 deprecates it), hence its own patch.
 //!
-//! Each replacement must match exactly once, so a libcurl upgrade that moves
-//! the code fails the build here instead of silently dropping a change.
+//! Each replacement must match exactly once, so an upgrade that moves the
+//! code fails the build here instead of silently dropping a change.
 //!
-//! Usage: patch_curl_http2 <in http2.c> <out http2.c>
+//! Usage: patch_http2 curl|nghttp2 <in.c> <out.c>
 
 const std = @import("std");
 
 const Replacement = struct { old: []const u8, new: []const u8 };
 
-const replacements = [_]Replacement{
+const curl = [_]Replacement{
     .{
         .old = "#define H2_STREAM_WINDOW_SIZE_INITIAL  (64 * 1024)",
         .new = "#define H2_STREAM_WINDOW_SIZE_INITIAL  (6 * 1024 * 1024) /* lightpanda: Chrome */",
@@ -106,8 +108,40 @@ const replacements = [_]Replacement{
         \\  }
         \\
         \\  h2_pri_spec(data, &pri_spec);
-        \\  /* lightpanda: Chrome's HEADERS priority */
-        \\  nghttp2_priority_spec_init(&pri_spec, 0, 256, 1);
+        ,
+    },
+};
+
+const nghttp2 = [_]Replacement{
+    .{
+        .old =
+        \\  nghttp2_frame_headers_init(&frame->headers, flags_copy, stream_id, hcat, NULL,
+        \\                             nva_copy, nvlen);
+        ,
+        .new =
+        \\  /* lightpanda: Chrome's HEADERS priority, from the priority header's
+        \\   * urgency (3 without one). */
+        \\  nghttp2_priority_spec pri_spec;
+        \\  if (hcat == NGHTTP2_HCAT_REQUEST) {
+        \\    static const int32_t weights[] = {256, 220, 183, 147, 110, 74, 37, 1};
+        \\    size_t urgency = 3;
+        \\    size_t i;
+        \\    for (i = 0; i < nvlen; ++i) {
+        \\      const nghttp2_nv *nv = &nva_copy[i];
+        \\      if (nv->namelen == 8 && memcmp(nv->name, "priority", 8) == 0 &&
+        \\          nv->valuelen >= 3 && memcmp(nv->value, "u=", 2) == 0 &&
+        \\          nv->value[2] >= '0' && nv->value[2] <= '7') {
+        \\        urgency = (size_t)(nv->value[2] - '0');
+        \\      }
+        \\    }
+        \\    nghttp2_priority_spec_init(&pri_spec, 0, weights[urgency], 1);
+        \\    flags_copy |= NGHTTP2_FLAG_PRIORITY;
+        \\  } else {
+        \\    nghttp2_priority_spec_default_init(&pri_spec);
+        \\  }
+        \\
+        \\  nghttp2_frame_headers_init(&frame->headers, flags_copy, stream_id, hcat,
+        \\                             &pri_spec, nva_copy, nvlen);
         ,
     },
 };
@@ -118,16 +152,21 @@ pub fn main(init: std.process.Init) !void {
 
     var args = std.process.Args.Iterator.init(init.minimal.args);
     _ = args.next();
+    const library = std.meta.stringToEnum(enum { curl, nghttp2 }, args.next() orelse return error.Usage) orelse return error.Usage;
     const in_path = args.next() orelse return error.Usage;
     const out_path = args.next() orelse return error.Usage;
 
     const cwd = std.Io.Dir.cwd();
     var source: []const u8 = try cwd.readFileAlloc(io, in_path, gpa, .unlimited);
 
+    const replacements: []const Replacement = switch (library) {
+        .curl => &curl,
+        .nghttp2 => &nghttp2,
+    };
     for (replacements) |r| {
         const count = std.mem.count(u8, source, r.old);
         if (count != 1) {
-            std.debug.print("patch_curl_http2: expected 1 match, found {d}:\n{s}\n", .{ count, r.old });
+            std.debug.print("patch_http2: {t}: expected 1 match, found {d}:\n{s}\n", .{ library, count, r.old });
             return error.PatchMismatch;
         }
         source = try std.mem.replaceOwned(u8, gpa, source, r.old, r.new);

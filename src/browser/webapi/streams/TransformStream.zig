@@ -243,7 +243,7 @@ pub const TransformStreamDefaultController = struct {
             pub var class_id: bridge.ClassId = undefined;
         };
 
-        pub const enqueue = bridge.function(TransformStreamDefaultController.enqueueValue, .{});
+        pub const enqueue = bridge.function(TransformStreamDefaultController.enqueueValue, .{ .length = 0 });
         pub const @"error" = bridge.function(TransformStreamDefaultController.doError, .{});
         pub const terminate = bridge.function(TransformStreamDefaultController.terminate, .{});
     };

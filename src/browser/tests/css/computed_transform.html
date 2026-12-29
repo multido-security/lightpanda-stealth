@@ -21,7 +21,7 @@
   const t = (id) => getComputedStyle(document.getElementById(id)).transform;
   testing.expectEqual('matrix(2, 0, 0, 2, 10, 0)', t('translate_scale'));
   testing.expectEqual('matrix(0.707107, 0.707107, -0.707107, 0.707107, 0, 0)', t('rotate'));
-  testing.expectEqual('matrix(6.12323e-17, 1, -1, 6.12323e-17, 0, 0)', t('rotate90'));
+  testing.expectEqual('matrix(0, 1, -1, 0, 0, 0)', t('rotate90'));
   testing.expectEqual('matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1)', t('three_d'));
   testing.expectEqual('matrix(1, 0, 0, 1, 0, 0)', t('identity'));
   testing.expectEqual('none', t('explicit_none'));

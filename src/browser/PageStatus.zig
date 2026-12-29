@@ -60,19 +60,12 @@ blocked: Counts(Loaded) = .{},
 resource_challenge: ?HttpClient.BotChallenge = null,
 // Globals that uncaught ReferenceErrors named. Most of what a page needs and
 // we lack shows up here first, before any call we could count: a page that
-// dies at `createImageBitmap()` never reaches getContext. Deduped and capped;
+// dies at `Temporal.Now` never gets any further. Deduped and capped;
 // the names are whatever V8 put in the message, site bugs included.
 missing_globals: MissingGlobals = .{},
 
-// Missing globals that stand for a feature we already count, so the common
-// cases stay a one-field check. Only globals we don't register.
-const global_features = std.StaticStringMap(Unsupported).initComptime(.{
-    .{ "ImageBitmap", .canvas2d },
-    .{ "createImageBitmap", .canvas2d },
-});
-
-// A bit of a hack. Say we want to report that canvas was used, but some sites
-// will try to create an ImageBitmap first and fail there. We do have a
+// A bit of a hack. Say we want to report that Temporal was used, but the site
+// fails at its first mention. We do have a
 // unknownObjectPropertyCallback in bridge, but that gets called on the global
 // before v8 tries to resolve it itself, so it's very noisy and full of site
 // and framework-specific globals. Instead, we try to parse an uncaught error.
@@ -99,9 +92,6 @@ pub fn noteException(self: *PageStatus, message: []const u8) void {
     if (self.missing_globals.add(name) == false) return;
 
     log.info(.not_implemented, "missing global", .{ .name = name });
-    if (global_features.get(name)) |feature| {
-        self.noteUnsupported(feature);
-    }
 }
 
 pub fn noteUnsupported(self: *PageStatus, what: Unsupported) void {
@@ -249,12 +239,12 @@ test "PageStatus: missing globals from uncaught ReferenceErrors" {
 
     const status = &page.frame().?.page.status;
     try testing.expectEqual(5, status.js_errors);
-    try testing.expectEqual(2, status.unsupported.get(.canvas2d));
+    try testing.expectEqual(0, status.unsupported.get(.canvas2d));
     try testing.expectEqual(0, status.unsupported.get(.webgl));
 
     const json = try std.json.Stringify.valueAlloc(testing.allocator, status.missing_globals, .{});
     defer testing.allocator.free(json);
-    try testing.expectEqual("[\"createImageBitmap\",\"someUndefinedThing\",\"ImageBitmap\"]", json);
+    try testing.expectEqual("[\"Components\",\"someUndefinedThing\",\"InstallTrigger\"]", json);
 }
 
 test "PageStatus: failed and blocked sub-resources" {

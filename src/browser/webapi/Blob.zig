@@ -427,14 +427,15 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(Blob.init, .{});
-    pub const text = bridge.function(Blob.text, .{});
-    pub const bytes = bridge.function(Blob.bytes, .{});
-    pub const slice = bridge.function(Blob.slice, .{});
+
     pub const size = bridge.accessor(Blob.getSize, null, .{});
     pub const @"type" = bridge.accessor(Blob.getType, null, .{});
-    pub const stream = bridge.function(Blob.stream, .{});
-    pub const textStream = bridge.function(Blob.textStream, .{});
     pub const arrayBuffer = bridge.function(Blob.arrayBuffer, .{});
+    pub const slice = bridge.function(Blob.slice, .{});
+    pub const stream = bridge.function(Blob.stream, .{});
+    pub const text = bridge.function(Blob.text, .{});
+    pub const bytes = bridge.function(Blob.bytes, .{});
+    pub const textStream = bridge.function(Blob.textStream, .{});
 };
 
 const testing = @import("../../testing.zig");

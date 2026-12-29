@@ -33,15 +33,26 @@ const CustomElementRegistry = @This();
 
 _definitions: std.StringHashMapUnmanaged(*CustomElementDefinition) = .{},
 _when_defined: std.StringHashMapUnmanaged(js.PromiseResolver.Global) = .{},
+// made by `new CustomElementRegistry()`: a scoped registry, whose definitions
+// don't upgrade the document's elements
+_scoped: bool = false,
 
 const DefineOptions = struct {
     extends: ?[]const u8 = null,
 };
 
+fn construct(frame: *Frame) !*CustomElementRegistry {
+    return frame._factory.create(CustomElementRegistry{ ._scoped = true });
+}
+
+// Ties a scoped registry to a root's elements: nothing here uses a scoped
+// registry for parsing, so there is nothing to tie.
+fn initialize(_: *CustomElementRegistry, _: *Node) void {}
+
 pub fn define(self: *CustomElementRegistry, name: []const u8, constructor: js.Function, options_: ?DefineOptions, frame: *Frame) !void {
     const options = options_ orelse DefineOptions{};
 
-    try validateName(name);
+    validateName(name) catch |err| return frame.js.fail(err, "\"{s}\" is not a valid custom element name", .{name});
 
     // Parse and validate extends option
     const extends_tag: ?Element.Tag = if (options.extends) |extends_name| blk: {
@@ -105,6 +116,17 @@ pub fn define(self: *CustomElementRegistry, name: []const u8, constructor: js.Fu
     }
     gop.key_ptr.* = owned_name;
     gop.value_ptr.* = definition;
+
+    if (!self._scoped) {
+        try self.upgradeUndefined(name, definition, frame);
+    }
+
+    if (self._when_defined.fetchRemove(name)) |entry| {
+        frame.js.toLocal(entry.value).resolve("whenDefined", constructor);
+    }
+}
+
+fn upgradeUndefined(_: *CustomElementRegistry, name: []const u8, definition: *CustomElementDefinition, frame: *Frame) !void {
     frame.styleChanged();
 
     // Upgrade any undefined custom elements with this name
@@ -127,10 +149,6 @@ pub fn define(self: *CustomElementRegistry, name: []const u8, constructor: js.Fu
         };
 
         _ = frame._undefined_custom_elements.swapRemove(idx);
-    }
-
-    if (self._when_defined.fetchRemove(name)) |entry| {
-        frame.js.toLocal(entry.value).resolve("whenDefined", constructor);
     }
 }
 
@@ -341,9 +359,12 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const constructor = bridge.constructor(CustomElementRegistry.construct, .{});
+
     pub const define = bridge.function(CustomElementRegistry.define, .{ .ce_reactions = true });
     pub const get = bridge.function(CustomElementRegistry.get, .{ .null_as_undefined = true });
     pub const getName = bridge.function(CustomElementRegistry.getName, .{});
+    pub const initialize = bridge.function(CustomElementRegistry.initialize, .{});
     pub const upgrade = bridge.function(CustomElementRegistry.upgrade, .{ .ce_reactions = true });
     pub const whenDefined = bridge.function(CustomElementRegistry.whenDefined, .{});
 };

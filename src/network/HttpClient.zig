@@ -36,6 +36,7 @@ const http = @import("http.zig");
 const Network = @import("Network.zig");
 const Cache = @import("cache/Cache.zig");
 const RobotsGate = @import("RobotsGate.zig");
+const ClientHints = @import("ClientHints.zig");
 const CorsGate = @import("CorsGate.zig");
 const UrlBlocklist = @import("UrlBlocklist.zig");
 const repeat = @import("../string.zig").repeat;
@@ -518,8 +519,30 @@ pub const ChromeHeaderOrder = struct {
     pub const Entry = struct { name: []const u8, value: []const u8 };
 
     const order = [_][]const u8{
-        "content-length",     "cache-control", "sec-ch-ua",    "sec-ch-ua-mobile",
-        "sec-ch-ua-platform", "origin",        "content-type",
+        "content-length",
+        "cache-control",
+        "device-memory",
+        "dpr",
+        "viewport-width",
+        "sec-ch-viewport-height",
+        "rtt",
+        "downlink",
+        "ect",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-full-version",
+        "sec-ch-ua-arch",
+        "sec-ch-ua-platform",
+        "sec-ch-ua-platform-version",
+        "sec-ch-ua-model",
+        "sec-ch-ua-bitness",
+        "sec-ch-ua-wow64",
+        "sec-ch-ua-full-version-list",
+        "sec-ch-ua-form-factors",
+        "sec-ch-prefers-color-scheme",
+        "sec-ch-prefers-reduced-motion",
+        "origin",
+        "content-type",
     };
     const tail = [_][]const u8{
         "upgrade-insecure-requests", "user-agent",      "accept",         "sec-fetch-site",
@@ -787,12 +810,14 @@ pub fn newRequest(self: *Client, req: Request, owner: ?*Owner) anyerror!*Transfe
         owned.url = try arena.dupeSentinel(u8, req.url, 0);
 
         var cookie_jar: ?*CookieJar = null;
+        var client_hints: ?*ClientHints = null;
         if (owner) |o| {
             if (owned.frame_id == 0) owned.frame_id = o.frame_id;
             if (owned.loader_id == 0) owned.loader_id = o.loader_id;
             if (owned.document_frame_id == null) owned.document_frame_id = o.document_frame_id;
             if (owned.notification == null) owned.notification = o.scope.notification();
             cookie_jar = o.scope.cookieJar();
+            client_hints = o.scope.clientHints();
         }
         // Resolved onto the transfer; the request's copy is left null so
         // nothing reads the caller's (possibly short-lived) url through it.
@@ -825,6 +850,7 @@ pub fn newRequest(self: *Client, req: Request, owner: ?*Owner) anyerror!*Transfe
         t.* = .{
             .req = owned,
             .cookie_jar = cookie_jar,
+            .client_hints = client_hints,
             .cookie_origin = cookie_origin,
             .client = self,
             .arena = arena,
@@ -1203,6 +1229,7 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
             if (transfer.req.internal == false) {
                 try setOriginHeader(transfer);
                 try setFetchMetadataHeaders(transfer, transfer.destination());
+                try setClientHintHeaders(transfer);
             }
 
             if (self.obey_cors and !transfer.req.internal) {
@@ -1333,6 +1360,39 @@ pub fn setFetchMetadataHeaders(transfer: *Transfer, dest: []const u8) !void {
         try transfer.setHeader("Sec-Fetch-User", "?1", .{});
     }
     try transfer.setHeader("Sec-Fetch-Dest", dest, .{});
+}
+
+// The hints the URL's origin asked for with Accept-CH. Runs again on each
+// redirect hop, which may go to another origin.
+fn setClientHintHeaders(transfer: *Transfer) !void {
+    const store = transfer.client_hints orelse return;
+    if (transfer.client.isStealth() == false) {
+        return;
+    }
+
+    const url = transfer.req.url;
+    const allowed: ClientHints.Set = blk: {
+        if (URL.isPotentiallyTrustworthy(url) == false) break :blk .empty;
+        if (transfer.isTopLevelNavigation() == false) {
+            // The hints' default permissions policy is `self`: only the
+            // top-level document's own origin gets them.
+            var top: *const Owner = transfer.owner orelse break :blk .empty;
+            while (top.parent) |parent| top = parent;
+            const top_url = top.documentUrl() orelse break :blk .empty;
+            if (URL.isSameOrigin(url, top_url) == false) break :blk .empty;
+        }
+        break :blk store.get(url);
+    };
+
+    for (std.enums.values(ClientHints.Hint)) |hint| {
+        if (allowed.contains(hint)) {
+            var buf: [32]u8 = undefined;
+            const value = try hint.value(transfer.owner.?.scope.viewport(), &buf);
+            try transfer.setHeader(@tagName(hint), value, .{ .source = .fixed });
+        } else if (transfer._redirect_count > 0) {
+            transfer.removeHeader(@tagName(hint));
+        }
+    }
 }
 
 // RobotsGate resumption.
@@ -2269,6 +2329,10 @@ pub const Request = struct {
     url: [:0]const u8,
     body: ?[]const u8 = null,
     resource_type: ResourceType,
+    // The resource timing entry's initiatorType when it isn't the one
+    // resource_type implies, such as "link" for a <link rel=preload> fetch.
+    // A static string.
+    initiator_type: ?[]const u8 = null,
     redirect: RedirectMode = .follow,
     referrer_policy: ?referrer.Policy = null,
     basic_auth_credentials: ?[:0]const u8 = null,
@@ -2720,6 +2784,7 @@ pub const Transfer = struct {
 
     // The owner's jar, unless the request opted out of cookies.
     cookie_jar: ?*CookieJar = null,
+    client_hints: ?*ClientHints = null,
     // The site for SameSite checks: Request.cookie_origin, else the owner's.
     cookie_origin: Cookie.SiteForCookies = .none,
 
@@ -3266,6 +3331,11 @@ pub const Transfer = struct {
         return transfer.req.origin orelse "null";
     }
 
+    fn isTopLevelNavigation(self: *const Transfer) bool {
+        const owner = self.owner orelse return false;
+        return self.req.resource_type == .document and owner.parent == null;
+    }
+
     /// How this request reaches its target, which is what a cross-site
     /// request's SameSite=Lax cookies hang on (RFC 6265bis 5.5).
     ///
@@ -3626,7 +3696,7 @@ pub const Transfer = struct {
 
         var info: Performance.ResourceInfo = .{
             .name = t.url,
-            .initiator = switch (self.req.resource_type) {
+            .initiator = self.req.initiator_type orelse switch (self.req.resource_type) {
                 // A document fetch only makes the timeline as a child frame.
                 .document => "iframe",
                 .xhr => "xmlhttprequest",
@@ -3662,6 +3732,7 @@ pub const Transfer = struct {
             .status = status,
             .content_type = content_type,
             .content_encoding = self.responseHeader("content-encoding") orelse "",
+            .headers = self.res.headers,
             .from_cache = t.cache != .none,
             .timing_allow = false,
             .redirect_count = t.redirect_count,
@@ -3890,6 +3961,19 @@ pub const Transfer = struct {
                             return err;
                         };
                     }
+                }
+            }
+        }
+        if (self.client_hints) |hints| {
+            if (self.isTopLevelNavigation() and URL.isPotentiallyTrustworthy(self.req.url)) {
+                var accepted: ?ClientHints.Set = null;
+                for (self.res.headers) |hdr| {
+                    if (std.mem.eql(u8, hdr.name, "accept-ch")) {
+                        accepted = (accepted orelse ClientHints.Set.empty).unionWith(ClientHints.parse(hdr.value));
+                    }
+                }
+                if (accepted) |set| {
+                    try hints.accept(self.req.url, set);
                 }
             }
         }

@@ -24,6 +24,10 @@ const Factory = @import("../../../Factory.zig");
 
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
+const DOMException = @import("../../DOMException.zig");
+const VideoPlaybackQuality = @import("../../media/VideoPlaybackQuality.zig");
+const EventTarget = @import("../../EventTarget.zig");
+const std = @import("std");
 
 const Media = @import("Media.zig");
 
@@ -33,6 +37,7 @@ pub const Proto = Media;
 
 _pad: bool = false,
 _proto_canary: if (lp.IS_DEBUG) *Media else void = undefined,
+_next_frame_callback: u32 = 0,
 
 pub fn asElement(self: *Video) *Element {
     return Factory.protoOf(self).asElement();
@@ -67,6 +72,30 @@ fn setPoster(self: *Video, value: []const u8, frame: *Frame) !void {
     try self.asElement().setAttributeSafe(comptime .wrap("poster"), .wrap(value), frame);
 }
 
+pub fn asEventTarget(self: *Video) *EventTarget {
+    return self.asElement().asEventTarget();
+}
+
+// No frame is ever presented, so a callback never runs; each request still
+// gets its own id.
+fn requestVideoFrameCallback(self: *Video, _: js.Function) u32 {
+    self._next_frame_callback +%= 1;
+    return self._next_frame_callback;
+}
+
+fn cancelVideoFrameCallback(_: *Video, _: u32) void {}
+
+fn requestPictureInPicture(_: *Video, frame: *Frame) !js.Promise {
+    const resolver = frame.js.local.?.createPromiseResolver();
+    resolver.reject("HTMLVideoElement.requestPictureInPicture", DOMException.init("Metadata for the video element are not loaded yet.", "InvalidStateError"));
+    return resolver.promise();
+}
+
+// A new object on each call, stamped with when it was made.
+fn getVideoPlaybackQuality(_: *Video, frame: *Frame) !*VideoPlaybackQuality {
+    return frame._factory.create(VideoPlaybackQuality{ ._creation_time = frame.window._performance.now() });
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(Video);
 
@@ -76,11 +105,20 @@ pub const JsApi = struct {
     };
 
     const reflect = Element.Reflect(Video);
+
     pub const width = reflect.unsignedLong("width", .{});
     pub const height = reflect.unsignedLong("height", .{});
-    pub const playsInline = reflect.boolean("playsinline");
-
-    pub const poster = bridge.accessor(Video.getPoster, Video.setPoster, .{ .ce_reactions = true });
     pub const videoWidth = bridge.accessor(Video.getVideoWidth, null, .{});
     pub const videoHeight = bridge.accessor(Video.getVideoHeight, null, .{});
+    pub const poster = bridge.accessor(Video.getPoster, Video.setPoster, .{ .ce_reactions = true });
+    pub const webkitDecodedFrameCount = bridge.fixed(0, .{});
+    pub const webkitDroppedFrameCount = bridge.fixed(0, .{});
+    pub const playsInline = reflect.boolean("playsinline");
+    pub const onenterpictureinpicture = EventTarget.handlerAccessor(Video, "enterpictureinpicture");
+    pub const onleavepictureinpicture = EventTarget.handlerAccessor(Video, "leavepictureinpicture");
+    pub const disablePictureInPicture = reflect.boolean("disablepictureinpicture");
+    pub const cancelVideoFrameCallback = bridge.function(Video.cancelVideoFrameCallback, .{});
+    pub const requestPictureInPicture = bridge.function(Video.requestPictureInPicture, .{});
+    pub const requestVideoFrameCallback = bridge.function(Video.requestVideoFrameCallback, .{});
+    pub const getVideoPlaybackQuality = bridge.function(Video.getVideoPlaybackQuality, .{});
 };

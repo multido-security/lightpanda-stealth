@@ -43,6 +43,9 @@ pub const Attribute = enum {
     sizes,
     sandbox,
     @"for",
+    focusgroup,
+    blocking,
+    controlslist,
 
     fn name(self: Attribute) String {
         return switch (self) {
@@ -100,8 +103,10 @@ pub fn supports(self: *const DOMTokenList, token: []const u8, frame: *Frame) !bo
             .link => &.{ "stylesheet", "preload", "modulepreload" },
             else => &.{ "noopener", "noreferrer", "opener" },
         },
+        .blocking => &.{"render"},
+        .controlslist => &.{ "nodownload", "nofullscreen", "noplaybackrate", "noremoteplayback" },
         // no supported tokens defined
-        .class, .part, .sizes, .@"for" => return error.TypeError,
+        .class, .part, .sizes, .@"for", .focusgroup => return error.TypeError,
     };
 
     for (supported) |s| {
@@ -122,7 +127,7 @@ pub fn contains(self: *const DOMTokenList, search: []const u8) !bool {
 
 pub fn add(self: *DOMTokenList, tokens: js.Variadic([]const u8), frame: *Frame) !void {
     for (tokens.values) |token| {
-        try validateToken(token);
+        try validateToken(token, frame);
     }
 
     const allocator = frame.local_arena;
@@ -138,7 +143,7 @@ pub fn add(self: *DOMTokenList, tokens: js.Variadic([]const u8), frame: *Frame) 
 
 pub fn remove(self: *DOMTokenList, tokens: js.Variadic([]const u8), frame: *Frame) !void {
     for (tokens.values) |token| {
-        try validateToken(token);
+        try validateToken(token, frame);
     }
 
     var lookup = try self.getTokens(frame.local_arena);
@@ -149,7 +154,7 @@ pub fn remove(self: *DOMTokenList, tokens: js.Variadic([]const u8), frame: *Fram
 }
 
 pub fn toggle(self: *DOMTokenList, token: []const u8, force: ?bool, frame: *Frame) !bool {
-    try validateToken(token);
+    try validateToken(token, frame);
 
     const has_token = try self.contains(token);
 
@@ -183,13 +188,13 @@ pub fn toggle(self: *DOMTokenList, token: []const u8, force: ?bool, frame: *Fram
 pub fn replace(self: *DOMTokenList, old_token: []const u8, new_token: []const u8, frame: *Frame) !bool {
     // Validate in spec order: both empty first, then both whitespace
     if (old_token.len == 0 or new_token.len == 0) {
-        return error.SyntaxError;
+        return frame.js.fail(error.SyntaxError, "The token provided must not be empty.", .{});
     }
     if (std.mem.findAny(u8, old_token, WHITESPACE) != null) {
-        return error.InvalidCharacterError;
+        return frame.js.fail(error.InvalidCharacterError, "The token provided ('{s}') contains HTML space characters, which are not valid in tokens.", .{old_token});
     }
     if (std.mem.findAny(u8, new_token, WHITESPACE) != null) {
-        return error.InvalidCharacterError;
+        return frame.js.fail(error.InvalidCharacterError, "The token provided ('{s}') contains HTML space characters, which are not valid in tokens.", .{new_token});
     }
 
     const allocator = frame.local_arena;
@@ -297,12 +302,12 @@ fn getTokens(self: *const DOMTokenList, allocator: std.mem.Allocator) !Lookup {
     return list;
 }
 
-fn validateToken(token: []const u8) !void {
+fn validateToken(token: []const u8, frame: *const Frame) !void {
     if (token.len == 0) {
-        return error.SyntaxError;
+        return frame.js.fail(error.SyntaxError, "The token provided must not be empty.", .{});
     }
     if (std.mem.findAny(u8, token, &std.ascii.whitespace) != null) {
-        return error.InvalidCharacterError;
+        return frame.js.fail(error.InvalidCharacterError, "The token provided ('{s}') contains HTML space characters, which are not valid in tokens.", .{token});
     }
 }
 
@@ -341,7 +346,17 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const entries = bridge.function(DOMTokenList.entries, .{});
+    pub const symbol_iterator = bridge.iterator(DOMTokenList.values, .{});
+    pub const keys = bridge.function(DOMTokenList.keys, .{});
+    pub const values = bridge.function(DOMTokenList.values, .{});
+    pub const forEach = bridge.function(DOMTokenList.forEach, .{});
+    pub const @"[]" = bridge.indexed(DOMTokenList.item, null, .{ .null_as_undefined = true });
     pub const length = bridge.accessor(DOMTokenList.length, null, .{});
+    pub const value = bridge.accessor(DOMTokenList.getValue, DOMTokenList.setValue, .{ .ce_reactions = true });
+    pub const add = bridge.function(DOMTokenList.add, .{ .ce_reactions = true });
+    pub const contains = bridge.function(DOMTokenList.contains, .{});
+
     pub const item = bridge.function(_item, .{});
     fn _item(self: *const DOMTokenList, index: i32, frame: *Frame) !?[]const u8 {
         if (index < 0) {
@@ -350,18 +365,9 @@ pub const JsApi = struct {
         return self.item(@intCast(index), frame);
     }
 
-    pub const contains = bridge.function(DOMTokenList.contains, .{});
-    pub const supports = bridge.function(DOMTokenList.supports, .{});
-    pub const add = bridge.function(DOMTokenList.add, .{ .ce_reactions = true });
     pub const remove = bridge.function(DOMTokenList.remove, .{ .ce_reactions = true });
-    pub const toggle = bridge.function(DOMTokenList.toggle, .{ .ce_reactions = true });
     pub const replace = bridge.function(DOMTokenList.replace, .{ .ce_reactions = true });
-    pub const value = bridge.accessor(DOMTokenList.getValue, DOMTokenList.setValue, .{ .ce_reactions = true });
+    pub const supports = bridge.function(DOMTokenList.supports, .{});
+    pub const toggle = bridge.function(DOMTokenList.toggle, .{ .ce_reactions = true });
     pub const toString = bridge.function(DOMTokenList.getValue, .{});
-    pub const keys = bridge.function(DOMTokenList.keys, .{});
-    pub const values = bridge.function(DOMTokenList.values, .{});
-    pub const entries = bridge.function(DOMTokenList.entries, .{});
-    pub const symbol_iterator = bridge.iterator(DOMTokenList.values, .{});
-    pub const forEach = bridge.function(DOMTokenList.forEach, .{});
-    pub const @"[]" = bridge.indexed(DOMTokenList.item, null, .{ .null_as_undefined = true });
 };

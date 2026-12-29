@@ -34,6 +34,7 @@ fn timeRemaining(_: *const IdleDeadline) f64 {
 
 pub const JsApi = struct {
     const js = @import("../js/js.zig");
+
     pub const bridge = js.Bridge(IdleDeadline);
 
     pub const Meta = struct {
@@ -42,6 +43,6 @@ pub const JsApi = struct {
         pub const empty_with_no_proto = true;
     };
 
+    pub const didTimeout = bridge.fixed(false, .{});
     pub const timeRemaining = bridge.function(IdleDeadline.timeRemaining, .{});
-    pub const didTimeout = bridge.property(false, .{ .template = false });
 };

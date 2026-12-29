@@ -145,11 +145,9 @@
   testing.expectEqual('caseForm', document.getElementById('caseCheckbox').closest('form[method="post"]')?.id);
   testing.expectEqual('caseLink', document.querySelector('a[target=_blank][rel~=nofollow][hreflang|=en]')?.id);
 
-  // An explicit `s` flag keeps them case-sensitive
-  testing.diverges("Chrome doesn't support the s flag", () => {
-    testing.expectEqual(null, document.querySelector('form[method=post s]'));
-    testing.expectEqual(null, document.querySelector('a[rel~=nofollow s]'));
-  });
+  // Chrome 155 has no `s` flag: a selector with one is invalid
+  testing.expectError('SyntaxError', () => document.querySelector('form[method=post s]'));
+  testing.expectError('SyntaxError', () => document.querySelector('a[rel~=nofollow s]'));
 
   // Other attributes and foreign elements stay case-sensitive
   testing.expectEqual(null, document.querySelector('[name=q]'));

@@ -316,16 +316,13 @@ fn releaseAll(entries: []const *IntersectionObserverEntry, page: *Page) void {
     }
 }
 
-fn calculateIntersection(
-    self: *IntersectionObserver,
-    target: *Element,
-    frame: *Frame,
-) !IntersectionData {
+/// The geometry of `target` against `root` (null: the viewport), as the
+/// layout holds it now.
+fn calculateIntersection(target: *Element, root: ?*Element, frame: *Frame) IntersectionData {
     const target_rect = target.boundingClientRectValues(frame);
 
-    // Use root element's rect or the faux-layout viewport.
-    const root_rect = if (self._root) |root|
-        root.boundingClientRectValues(frame)
+    const root_rect = if (root) |r|
+        r.boundingClientRectValues(frame)
     else blk: {
         const viewport = frame.page.getViewport();
         break :blk DOMRect.Data{
@@ -379,9 +376,6 @@ fn checkIntersection(self: *IntersectionObserver, target: *Element, frame: *Fram
         return;
     }
 
-    // Building the entry is the expensive part — getBoundingClientRect walks the
-    // document to fake a position (O(node count)) — so it only runs here.
-    const data = try self.calculateIntersection(target, frame);
     const arena = try frame.getArena(.tiny, "IntersectionObserverEntry");
     errdefer arena.release();
 
@@ -390,12 +384,10 @@ fn checkIntersection(self: *IntersectionObserver, target: *Element, frame: *Fram
         ._rc = .init(1),
         ._arena = arena,
         ._target = target,
+        ._root = self._root,
         ._time = frame.window._performance.now(),
         ._is_intersecting = is_now_intersecting,
-        ._root_bounds = try DOMRect.create(data.root_bounds, frame._factory),
-        ._intersection_rect = try DOMRect.create(data.intersection_rect, frame._factory),
-        ._bounding_client_rect = try DOMRect.create(data.bounding_client_rect, frame._factory),
-        ._intersection_ratio = data.intersection_ratio,
+        ._intersection_ratio = 1.0,
     };
     try self._pending_entries.append(self._arena.allocator(), entry);
     _ = self._tracked.removeByPtr(tracked.key_ptr);
@@ -439,11 +431,30 @@ pub const IntersectionObserverEntry = struct {
     _arena: *lp.Arena,
     _time: f64,
     _target: *Element,
-    _bounding_client_rect: *DOMRect,
-    _intersection_rect: *DOMRect,
-    _root_bounds: *DOMRect,
+    _root: ?*Element,
+    // Measured the first time script reads one: a callback that only checks
+    // isIntersecting must not cost a layout per delivery.
+    _rects: ?Rects = null,
     _intersection_ratio: f64,
     _is_intersecting: bool,
+
+    const Rects = struct {
+        bounding_client_rect: *DOMRect,
+        intersection_rect: *DOMRect,
+        root_bounds: *DOMRect,
+    };
+
+    fn rects(self: *IntersectionObserverEntry, frame: *Frame) !Rects {
+        if (self._rects) |r| return r;
+        const data = calculateIntersection(self._target, self._root, frame);
+        const r: Rects = .{
+            .bounding_client_rect = try DOMRect.create(data.bounding_client_rect, frame._factory),
+            .intersection_rect = try DOMRect.create(data.intersection_rect, frame._factory),
+            .root_bounds = try DOMRect.create(data.root_bounds, frame._factory),
+        };
+        self._rects = r;
+        return r;
+    }
 
     pub fn deinit(self: *IntersectionObserverEntry, _: *Page) void {
         self._arena.release();
@@ -465,16 +476,16 @@ pub const IntersectionObserverEntry = struct {
         return self._time;
     }
 
-    pub fn getBoundingClientRect(self: *const IntersectionObserverEntry) *DOMRect {
-        return self._bounding_client_rect;
+    pub fn getBoundingClientRect(self: *IntersectionObserverEntry, frame: *Frame) !*DOMRect {
+        return (try self.rects(frame)).bounding_client_rect;
     }
 
-    fn getIntersectionRect(self: *const IntersectionObserverEntry) *DOMRect {
-        return self._intersection_rect;
+    fn getIntersectionRect(self: *IntersectionObserverEntry, frame: *Frame) !*DOMRect {
+        return (try self.rects(frame)).intersection_rect;
     }
 
-    fn getRootBounds(self: *const IntersectionObserverEntry) ?*DOMRect {
-        return self._root_bounds;
+    fn getRootBounds(self: *IntersectionObserverEntry, frame: *Frame) !?*DOMRect {
+        return (try self.rects(frame)).root_bounds;
     }
 
     fn getIntersectionRatio(self: *const IntersectionObserverEntry) f64 {
@@ -493,13 +504,13 @@ pub const IntersectionObserverEntry = struct {
             pub var class_id: bridge.ClassId = undefined;
         };
 
-        pub const target = bridge.accessor(IntersectionObserverEntry.getTarget, null, .{});
         pub const time = bridge.accessor(IntersectionObserverEntry.getTime, null, .{});
+        pub const rootBounds = bridge.accessor(IntersectionObserverEntry.getRootBounds, null, .{});
         pub const boundingClientRect = bridge.accessor(IntersectionObserverEntry.getBoundingClientRect, null, .{});
         pub const intersectionRect = bridge.accessor(IntersectionObserverEntry.getIntersectionRect, null, .{});
-        pub const rootBounds = bridge.accessor(IntersectionObserverEntry.getRootBounds, null, .{});
-        pub const intersectionRatio = bridge.accessor(IntersectionObserverEntry.getIntersectionRatio, null, .{});
         pub const isIntersecting = bridge.accessor(IntersectionObserverEntry.getIsIntersecting, null, .{});
+        pub const intersectionRatio = bridge.accessor(IntersectionObserverEntry.getIntersectionRatio, null, .{});
+        pub const target = bridge.accessor(IntersectionObserverEntry.getTarget, null, .{});
     };
 };
 
@@ -519,11 +530,10 @@ pub const JsApi = struct {
     pub const thresholds = bridge.accessor(IntersectionObserver.getThresholds, null, .{});
     pub const delay = bridge.accessor(IntersectionObserver.getDelay, null, .{});
     pub const trackVisibility = bridge.accessor(IntersectionObserver.getTrackVisibility, null, .{});
-
-    pub const observe = bridge.function(IntersectionObserver.observe, .{});
-    pub const unobserve = bridge.function(IntersectionObserver.unobserve, .{});
     pub const disconnect = bridge.function(IntersectionObserver.disconnect, .{});
+    pub const observe = bridge.function(IntersectionObserver.observe, .{});
     pub const takeRecords = bridge.function(IntersectionObserver.takeRecords, .{});
+    pub const unobserve = bridge.function(IntersectionObserver.unobserve, .{});
 };
 
 const testing = @import("../../testing.zig");

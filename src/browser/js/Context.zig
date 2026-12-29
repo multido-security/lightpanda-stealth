@@ -105,6 +105,14 @@ identity_arena: Allocator,
 // across origins.
 global_modules: std.ArrayList(v8.Global) = .empty,
 
+// Native functions made once in this context and handed out again (see
+// Local.cachedFunction), by key.
+cached_functions: std.StringHashMapUnmanaged(v8.Global) = .empty,
+
+// Values handed out again for the same key (see Local.getCachedValue), such
+// as the collection getElementsByTagName() gives for one root and name.
+cached_values: std.StringHashMapUnmanaged(v8.Global) = .empty,
+
 // WebAssembly streaming compilations still waiting on their Response.
 wasm_streams: std.ArrayList(*WasmStreaming) = .empty,
 
@@ -222,6 +230,16 @@ pub fn deinit(self: *Context) void {
         v8.v8__Global__Reset(global);
     }
 
+    var cached_functions = self.cached_functions.valueIterator();
+    while (cached_functions.next()) |global| {
+        v8.v8__Global__Reset(global);
+    }
+
+    var cached_values = self.cached_values.valueIterator();
+    while (cached_values.next()) |global| {
+        v8.v8__Global__Reset(global);
+    }
+
     while (self.wasm_streams.pop()) |stream| {
         stream.abort(null);
     }
@@ -271,11 +289,8 @@ pub fn setOrigin(self: *Context, key: ?[]const u8) !void {
 
         if (self.global == .frame and self.execution.isSecureContext() == false) {
             const global_obj = v8.v8__Context__Global(ls.local.handle).?;
-            // navigator.serviceWorker is [SecureContext]. With the feature
-            // disabled, Env.createContext has already removed it.
-            if (self.page.session.experimental_features.serviceworker) {
-                env.hideServiceWorker(true, ls.local.handle, global_obj);
-            }
+            env.hideServiceWorker(ls.local.handle, global_obj);
+            env.hideCaches(true, ls.local.handle, global_obj);
             env.hideSecureContextInterfaces(ls.local.handle, global_obj);
         }
     }
@@ -295,6 +310,58 @@ pub fn addIdentity(self: *Context, ptr: usize) !IdentityResult {
 }
 
 // Any operation on the context have to be made from a local.
+/// Gives the global its console. V8 makes it a plain data property (writable,
+/// configurable, not enumerable) whose prototype is an empty object. Call it
+/// once the global's js points at this context: defining a property on a
+/// window runs its named-property interceptor.
+pub fn installConsole(self: *Context) !void {
+    var ls: js.Local.Scope = undefined;
+    self.localScope(&ls);
+    defer ls.deinit();
+
+    switch (self.global) {
+        .frame => |frame| {
+            _ = try ls.local.exec(late_globals_script, null);
+            try self.installNamespace(&ls.local, "console", &frame.window._console, v8.DontEnum);
+            // Like console, plain data properties of the global in Chrome:
+            // CSS is a namespace (not enumerable), window.chrome an ordinary
+            // enumerable one.
+            try self.installNamespace(&ls.local, "CSS", &frame.window._css, v8.DontEnum);
+            try self.installNamespace(&ls.local, "chrome", &frame.window._chrome, v8.None);
+        },
+        .worker => |worker| try self.installNamespace(&ls.local, "console", &worker._console, v8.DontEnum),
+    }
+}
+
+// V8 adds WebAssembly to each new context after the snapshot's properties.
+// Chrome installs the globals that follow it in its key order (window.chrome
+// on) only then, so they're moved after it, in that order. A window that
+// isn't a secure context has already lost some of them.
+const late_globals_script = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var names: []const u8 = "";
+    for (@import("../webapi/generated_interfaces.zig").late_window_globals) |name| {
+        names = names ++ (if (names.len == 0) "" else ",") ++ "\"" ++ name ++ "\"";
+    }
+    break :blk "(function (names) { const g = globalThis; for (const k of names) { " ++
+        "const d = Object.getOwnPropertyDescriptor(g, k); if (d === undefined || !d.configurable) continue; " ++
+        "delete g[k]; Object.defineProperty(g, k, d); } })([" ++ names ++ "])";
+};
+
+/// Defines `name` on the global as a data property holding `object`, whose
+/// prototype loses its `constructor` so that, as for an object literal,
+/// `object.constructor` is Object.
+fn installNamespace(self: *Context, local: *const js.Local, comptime name: []const u8, object: anytype, attributes: v8.PropertyAttribute) !void {
+    const value = try local.zigValueToJs(object, .{});
+    const handle: *const v8.Object = @ptrCast(value.handle);
+    if (v8.v8__Object__GetPrototype(handle)) |prototype| {
+        const key = v8.v8__String__NewFromUtf8(local.isolate.handle, "constructor", v8.kNormal, 11);
+        var deleted: v8.MaybeBool = undefined;
+        v8.v8__Object__Delete(@ptrCast(prototype), local.handle, @ptrCast(key), &deleted);
+    }
+    _ = self.globalObject(local).defineOwnProperty(name, value, attributes);
+}
+
 pub fn localScope(self: *Context, ls: *js.Local.Scope) void {
     const isolate = self.isolate;
     js.HandleScope.init(&ls.handle_scope, isolate);
@@ -1353,5 +1420,24 @@ const UnknownPropertyStat = struct {
 // see Local.typeError
 pub fn typeError(self: *const Context, message: []const u8) error{TypeError} {
     self.env.error_message = message;
+    self.env.error_message_is_reason = false;
     return error.TypeError;
+}
+
+// Returns `err` (a DOMException error, error.TypeError or error.RangeError)
+// with Blink's reason for it. Caller.handleError prefixes the reason with the
+// operation, as in "Failed to execute 'atob' on 'Window': <reason>", unless
+// it already names one.
+pub fn fail(self: *const Context, err: anytype, comptime fmt: []const u8, args: anytype) @TypeOf(err) {
+    self.env.error_message = std.fmt.allocPrint(self.call_arena, fmt, args) catch null;
+    self.env.error_message_is_reason = true;
+    return err;
+}
+
+// Like fail, but the message is the whole of it, with no operation: Blink's
+// crypto errors, raised after the call returned, have none.
+pub fn failBare(self: *const Context, err: anytype, comptime fmt: []const u8, args: anytype) @TypeOf(err) {
+    self.env.error_message = std.fmt.allocPrint(self.call_arena, fmt, args) catch null;
+    self.env.error_message_is_reason = false;
+    return err;
 }

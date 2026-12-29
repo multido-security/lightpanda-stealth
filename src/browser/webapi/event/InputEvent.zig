@@ -129,6 +129,11 @@ fn getIsComposing(self: *const InputEvent) bool {
     return self._is_composing;
 }
 
+// The static ranges an edit would change: none, as nothing is laid out.
+fn getTargetRanges(_: *const InputEvent, frame: *Frame) js.Array {
+    return frame.js.local.?.newArray(0);
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(InputEvent);
 
@@ -138,10 +143,12 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(InputEvent.init, .{});
+
     pub const data = bridge.accessor(InputEvent.getData, null, .{});
-    pub const dataTransfer = bridge.accessor(InputEvent.getDataTransfer, null, .{});
-    pub const inputType = bridge.accessor(InputEvent.getInputType, null, .{});
     pub const isComposing = bridge.accessor(InputEvent.getIsComposing, null, .{});
+    pub const inputType = bridge.accessor(InputEvent.getInputType, null, .{});
+    pub const dataTransfer = bridge.accessor(InputEvent.getDataTransfer, null, .{});
+    pub const getTargetRanges = bridge.function(InputEvent.getTargetRanges, .{});
 };
 
 const testing = @import("../../../testing.zig");

@@ -103,9 +103,16 @@
     testing.expectEqual('srflx', c.type);
     testing.expectEqual('0.0.0.0', c.relatedAddress);
     testing.expectEqual(0, c.relatedPort);
-    testing.expectEqual('abcd', c.usernameFragment);
+    // As in Chrome 155: usernameFragment isn't read from the candidate's ufrag.
+    testing.expectEqual(null, c.usernameFragment);
     testing.expectEqual(null, c.tcpType);
+    testing.expectEqual(null, c.relayProtocol);
+    testing.expectEqual(null, c.url);
     testing.expectEqual('0', c.toJSON().sdpMid);
+    // toJSON writes "" for a missing sdpMid or usernameFragment, and leaves
+    // out a missing sdpMLineIndex.
+    const bare = new RTCIceCandidate({ candidate: '', sdpMid: 'a' }).toJSON();
+    testing.expectEqual('{"candidate":"","sdpMid":"a","usernameFragment":""}', JSON.stringify(bare));
   }
   {
     const c = new RTCIceCandidate({ candidate: '', sdpMid: '0' });
@@ -172,8 +179,11 @@
 
 <script id=offer_and_ice type=module>
   {
+    // A STUN server that never answers (the discard port on loopback): the
+    // host candidate comes, no srflx one, and, as in Chrome, gathering stays
+    // open while STUN is still asking.
     const state = await testing.async();
-    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:127.0.0.1:9' }] });
     const events = [];
     const candidates = [];
     pc.onnegotiationneeded = () => events.push('negotiationneeded');
@@ -182,19 +192,27 @@
     pc.onicecandidate = (e) => {
       testing.expectTrue(e instanceof RTCPeerConnectionIceEvent);
       candidates.push(e.candidate);
-      if (e.candidate === null) state.resolve();
+      if (e.candidate) setTimeout(() => state.resolve(), 50);
     };
     pc.createDataChannel('');
 
+    // Chrome's createOffer resolves a task later, with a dictionary.
     const offer = await pc.createOffer();
-    testing.expectTrue(offer instanceof RTCSessionDescription);
+    testing.expectEqual('[object Object]', Object.prototype.toString.call(offer));
+    testing.expectEqual(['sdp', 'type'], Object.keys(offer));
     testing.expectEqual('offer', offer.type);
     testing.expectEqual('new', pc.iceGatheringState);
-    await pc.setLocalDescription(offer);
+
+    // The description and the state change a task later too.
+    const applied = pc.setLocalDescription(offer);
+    testing.expectEqual('stable', pc.signalingState);
+    testing.expectEqual(null, pc.localDescription);
+    await applied;
     testing.expectEqual('have-local-offer', pc.signalingState);
     testing.expectEqual('offer', pc.localDescription.type);
     testing.expectEqual(pc.localDescription, pc.pendingLocalDescription);
     testing.expectEqual(null, pc.currentLocalDescription);
+    testing.expectEqual('new', pc.iceGatheringState);
 
     await state.done(() => {
       testing.expectTrue(offer.sdp.startsWith('v=0\r\no=- '));
@@ -205,29 +223,70 @@
       testing.expectTrue(offer.sdp.includes('\r\na=setup:actpass\r\na=mid:0\r\n'));
       testing.expectTrue(offer.sdp.endsWith('\r\n'));
 
-      // createOffer resolves without a task hop, so the negotiationneeded
-      // task finds the connection no longer stable and is dropped.
-      testing.expectEqual(['signaling:have-local-offer', 'gathering:gathering', 'gathering:complete'], events);
-      testing.expectEqual('complete', pc.iceGatheringState);
-      testing.expectEqual(null, candidates[candidates.length - 1]);
+      testing.expectEqual(['negotiationneeded', 'signaling:have-local-offer', 'gathering:gathering'], events);
+      testing.expectEqual('gathering', pc.iceGatheringState);
 
-      const real = candidates.filter((c) => c !== null);
-      testing.expectEqual(1, real.length);
-      for (const c of real) {
+      testing.expectEqual(1, candidates.length);
+      for (const c of candidates) {
         testing.expectEqual('host', c.type);
-        testing.expectEqual('tcp', c.protocol);
+        testing.expectEqual('udp', c.protocol);
+        testing.expectEqual(2113937151, c.priority);
+        testing.expectEqual(null, c.tcpType);
+        testing.expectEqual('', c.url);
+        testing.expectTrue(c.port > 0);
+        testing.expectTrue(c.candidate.endsWith(' typ host generation 0 ufrag ' + c.usernameFragment + ' network-cost 999'));
         testing.expectTrue(MDNS.test(c.address));
         testing.expectEqual('0', c.sdpMid);
         testing.expectEqual(0, c.sdpMLineIndex);
         testing.expectEqual([], leakedAddresses(c.candidate));
       }
-      testing.expectEqual(0, candidates.filter((c) => c && (c.type === 'srflx' || c.type === 'relay' || c.type === 'prflx')).length);
 
       // the gathered candidate is in localDescription, and no IP is.
       const sdp = pc.localDescription.sdp;
-      testing.expectTrue(sdp.includes('a=' + real[0].candidate + '\r\n'));
+      // The SDP line leaves the ufrag out: the m-section's a=ice-ufrag has it.
+      testing.expectTrue(sdp.includes('\r\nc=IN IP4 0.0.0.0\r\na=' + candidates[0].candidate.replace(' ufrag ' + candidates[0].usernameFragment, '') + '\r\n'));
       testing.expectEqual([], leakedAddresses(sdp));
       pc.close();
+    });
+  }
+</script>
+
+<script id=transport_per_media_type type=module>
+  {
+    // Chrome 155: under the balanced policy, a transport (and a host
+    // candidate) per media type, each in its m-section after a=rtcp, all
+    // with the document's one mDNS name; without STUN, gathering completes
+    // a little later.
+    const state = await testing.async();
+    const pc = new RTCPeerConnection();
+    const other = new RTCPeerConnection();
+    const candidates = [];
+    const otherCandidates = [];
+    pc.onicecandidate = (e) => {
+      candidates.push(e.candidate);
+      if (e.candidate === null) state.resolve();
+    };
+    other.onicecandidate = (e) => otherCandidates.push(e.candidate);
+    pc.createDataChannel('');
+    other.createDataChannel('');
+    const started = performance.now();
+    await pc.setLocalDescription(await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true }));
+    await other.setLocalDescription(await other.createOffer());
+    await state.done(() => {
+      testing.expectEqual(4, candidates.length);
+      testing.expectEqual(null, candidates[3]);
+      testing.expectTrue(performance.now() - started >= 150);
+      testing.expectEqual(['0', '1', '2'], candidates.slice(0, 3).map((c) => c.sdpMid));
+      testing.expectEqual([0, 1, 2], candidates.slice(0, 3).map((c) => c.sdpMLineIndex));
+      testing.expectEqual(1, new Set(candidates.slice(0, 3).map((c) => c.foundation)).size);
+      testing.expectEqual(3, new Set(candidates.slice(0, 3).map((c) => c.port)).size);
+      testing.expectEqual(candidates[0].address, otherCandidates[0].address);
+      const sdp = pc.localDescription.sdp;
+      testing.expectTrue(sdp.includes('\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=candidate:'));
+      testing.expectEqual(3, sdp.split('\r\na=candidate:').length - 1);
+      testing.expectEqual([], leakedAddresses(sdp));
+      pc.close();
+      other.close();
     });
   }
 </script>
@@ -366,3 +425,192 @@
     testing.expectEqual(c, e2.candidate);
   }
 </script>
+
+<script id=transceivers>
+  {
+    // Chrome 155's behaviour.
+    const pc = new RTCPeerConnection();
+    testing.expectEqual(null, pc.onaddstream);
+    testing.expectEqual(null, pc.onremovestream);
+    const tr = pc.addTransceiver('audio');
+    testing.expectEqual('[object RTCRtpTransceiver]', Object.prototype.toString.call(tr));
+    testing.expectEqual(tr, pc.getTransceivers()[0]);
+    testing.expectEqual(tr.sender, pc.getSenders()[0]);
+    testing.expectEqual(tr.receiver, pc.getReceivers()[0]);
+    testing.expectEqual(null, tr.mid);
+    testing.expectEqual(null, tr.currentDirection);
+    testing.expectEqual('sendrecv', tr.direction);
+    testing.expectEqual(null, tr.sender.track);
+    testing.expectEqual('[object RTCDTMFSender]', String(tr.sender.dtmf));
+    testing.expectEqual(tr.sender.dtmf, tr.sender.dtmf);
+    testing.expectEqual(null, pc.addTransceiver('video').sender.dtmf);
+    tr.direction = 'inactive';
+    tr.direction = 'nope';
+    testing.expectEqual('inactive', tr.direction);
+    tr.stop();
+    testing.expectEqual(true, tr.stopped);
+    testing.expectEqual('stopped', tr.direction);
+    testing.expectError("TypeError: Failed to execute 'addTransceiver' on 'RTCPeerConnection': The argument provided as parameter 1 is not a valid MediaStreamTrack kind ('audio' or 'video').", () => pc.addTransceiver({}));
+    testing.expectError('TypeError', () => pc.addTransceiver('audio', { direction: 'bogus' }));
+    testing.expectError('TypeError', () => pc.addTransceiver());
+    testing.expectEqual([], pc.getLocalStreams());
+    testing.expectEqual([], pc.getRemoteStreams());
+    testing.expectEqual(undefined, pc.addStream(new MediaStream()));
+    testing.expectError('TypeError', () => pc.addStream({}));
+    testing.expectError('TypeError', () => pc.removeStream({}));
+    testing.expectError('TypeError', () => pc.removeTrack({}));
+    pc.close();
+    testing.expectError("InvalidStateError: Failed to execute 'addTransceiver' on 'RTCPeerConnection': The RTCPeerConnection's signalingState is 'closed'.", () => pc.addTransceiver('audio'));
+  }
+</script>
+
+<script id=add_track>
+  {
+    const canvas = document.createElement('canvas');
+    const k = canvas.captureStream().getTracks()[0];
+    const pc = new RTCPeerConnection();
+    const sender = pc.addTrack(k);
+    testing.expectEqual('[object RTCRtpSender]', Object.prototype.toString.call(sender));
+    testing.expectEqual(k, sender.track);
+    testing.expectEqual('sendrecv', pc.getTransceivers()[0].direction);
+    testing.expectEqual('video', pc.getTransceivers()[0].receiver.track.kind);
+    testing.expectError("InvalidAccessError: Failed to execute 'addTrack' on 'RTCPeerConnection': A sender already exists for the track.", () => pc.addTrack(k));
+    testing.expectError("SyntaxError: Failed to execute 'createDTMFSender' on 'RTCPeerConnection': track.kind is not 'audio'.", () => pc.createDTMFSender(k));
+    pc.removeTrack(sender);
+    testing.expectEqual(null, sender.track);
+    testing.expectEqual(1, pc.getSenders().length);
+    testing.expectEqual('recvonly', pc.getTransceivers()[0].direction);
+    testing.expectError('TypeError', () => pc.addTrack({}));
+
+    // a sender that never had a track is reused
+    const pc2 = new RTCPeerConnection();
+    const tr = pc2.addTransceiver('video', { direction: 'recvonly' });
+    testing.expectEqual(tr.sender, pc2.addTrack(k));
+    testing.expectEqual('sendrecv', tr.direction);
+    testing.expectEqual(1, pc2.getTransceivers().length);
+    pc.close();
+    pc2.close();
+  }
+</script>
+
+<script id=media_offer type=module>
+  {
+    const state = await testing.async();
+    const pc = new RTCPeerConnection();
+    const a = pc.addTransceiver('audio');
+    pc.createDataChannel('x');
+    const v = pc.addTransceiver('video', { direction: 'sendonly' });
+    const m = new MediaStream();
+    pc.addTransceiver('audio', { direction: 'recvonly', streams: [m] });
+    const offer = await pc.createOffer();
+    const mids_before = [a.mid, v.mid];
+    await pc.setLocalDescription(offer);
+    const legacy = new RTCPeerConnection();
+    const legacy_offer = await legacy.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true });
+    state.resolve();
+    await state.done(() => {
+      const lines = offer.sdp.split('\r\n');
+      testing.expectEqual([null, null], mids_before);
+      testing.expectEqual(['0', '1'], [a.mid, v.mid]);
+      testing.expectEqual('a=group:BUNDLE 0 1 2 3', lines.find((l) => l.startsWith('a=group:')));
+      testing.expectEqual([
+        'm=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8 13 110 126',
+        'm=video 9 UDP/TLS/RTP/SAVPF 96 97 102 103 104 107 108 109 114 115 116 117 39 40 45 46 98 99 100 101 118 119 120',
+        'm=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8 13 110 126',
+        'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+      ], lines.filter((l) => l.startsWith('m=')));
+      testing.expectEqual(['a=sendrecv', 'a=sendonly', 'a=recvonly'], lines.filter((l) => /^a=(sendrecv|sendonly|recvonly|inactive)$/.test(l)));
+      testing.expectEqual(2, lines.filter((l) => l.startsWith('a=msid:- ')).length);
+      testing.expectEqual(1, lines.filter((l) => l.startsWith('a=ssrc-group:FID ')).length);
+      testing.expectEqual(6, lines.filter((l) => l.startsWith('a=ssrc:')).length);
+      testing.expectEqual(true, offer.sdp.includes('\r\na=rtpmap:63 red/48000/2\r\na=fmtp:63 111/111\r\n'));
+      const legacy_lines = legacy_offer.sdp.split('\r\n');
+      testing.expectEqual('m=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99 100 101 35 36 37 38 102 103 104 107 108 109 114 115 116 117 39 40 41 42 43 44 45 46 47 48 118 119 120 49', legacy_lines.find((l) => l.startsWith('m=video')));
+      testing.expectEqual(0, legacy_lines.filter((l) => l.startsWith('a=ssrc')).length);
+      testing.expectEqual(['recvonly', 'recvonly'], legacy.getTransceivers().map((t) => t.direction));
+      pc.close();
+      legacy.close();
+    });
+  }
+</script>
+
+<script id=stats type=module>
+  {
+    const state = await testing.async();
+    const pc = new RTCPeerConnection();
+    const fresh = await pc.getStats();
+    pc.createDataChannel('chan', { protocol: 'p' });
+    pc.addTransceiver('audio');
+    const full = await pc.getStats(null);
+    const k = document.createElement('canvas').captureStream().getTracks()[0];
+    const unknown = await pc.getStats(k).then(() => 'resolved', (e) => e.name + ': ' + e.message);
+    const bad = await pc.getStats({}).then(() => 'resolved', (e) => e.name);
+    pc.addTrack(k);
+    const for_track = await pc.getStats(k);
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual('[object RTCStatsReport]', Object.prototype.toString.call(fresh));
+      testing.expectEqual(1, fresh.size);
+      testing.expectEqual(['P'], [...fresh.keys()]);
+      const p = fresh.get('P');
+      testing.expectEqual('id,timestamp,type,dataChannelsClosed,dataChannelsOpened', Object.keys(p).join());
+      testing.expectEqual('peer-connection', p.type);
+      testing.expectEqual(true, Math.abs(p.timestamp - Date.now()) < 60000);
+      testing.expectEqual(undefined, fresh.get('nope'));
+      testing.expectEqual(true, fresh.has('P'));
+      testing.expectEqual(['AP', 'D1', 'P'], [...full.keys()]);
+      testing.expectEqual('id,timestamp,type,kind,synthesizedSamplesDuration,synthesizedSamplesEvents,totalPlayoutDelay,totalSamplesCount,totalSamplesDuration', Object.keys(full.get('AP')).join());
+      const d = full.get('D1');
+      testing.expectEqual('id,timestamp,type,bytesReceived,bytesSent,label,messagesReceived,messagesSent,protocol,state', Object.keys(d).join());
+      testing.expectEqual(['data-channel', 'chan', 'p', 'connecting'], [d.type, d.label, d.protocol, d.state]);
+      testing.expectEqual('[object RTCStatsReport Iterator]', Object.prototype.toString.call(full.entries()));
+      testing.expectEqual(RTCStatsReport.prototype.entries, RTCStatsReport.prototype[Symbol.iterator]);
+      testing.expectEqual(false, RTCStatsReport.prototype.keys === RTCStatsReport.prototype.values);
+      testing.expectEqual('AP', [...full][0][0]);
+      const seen = [];
+      full.forEach((value, key, map) => seen.push(key + ':' + value.type + ':' + (map === full)));
+      testing.expectEqual(['AP:media-playout:true', 'D1:data-channel:true', 'P:peer-connection:true'], seen);
+      testing.expectEqual("InvalidAccessError: Failed to execute 'getStats' on 'RTCPeerConnection': There is no sender or receiver for the track.", unknown);
+      testing.expectEqual('TypeError', bad);
+      testing.expectEqual(0, for_track.size);
+      testing.expectError('TypeError', () => new RTCStatsReport());
+      pc.close();
+    });
+  }
+</script>
+
+<script id=certificates type=module>
+  {
+    const state = await testing.async();
+    const results = [];
+    const cert = await RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256' });
+    const rsa = await RTCPeerConnection.generateCertificate({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' });
+    const short = await RTCPeerConnection.generateCertificate({ name: 'ECDSA', namedCurve: 'P-256', expires: 1000 });
+    for (const arg of [undefined, 'ECDSA', { name: 'ECDSA', namedCurve: 'P-384' }, 'nope']) {
+      const p = arg === undefined ? RTCPeerConnection.generateCertificate() : RTCPeerConnection.generateCertificate(arg);
+      results.push(await p.then(() => 'resolved', (e) => e.name + ': ' + e.message));
+    }
+    state.resolve();
+    await state.done(() => {
+      testing.expectEqual(1, RTCPeerConnection.generateCertificate.length);
+      testing.expectEqual('[object RTCCertificate]', Object.prototype.toString.call(cert));
+      testing.expectEqual(30, Math.round((cert.expires - Date.now()) / 86400000));
+      testing.expectEqual(true, short.expires - Date.now() <= 1000);
+      const f = cert.getFingerprints();
+      testing.expectEqual(1, f.length);
+      testing.expectEqual('algorithm,value', Object.keys(f[0]).join());
+      testing.expectEqual('sha-256', f[0].algorithm);
+      testing.expectEqual(true, /^([0-9a-f]{2}:){31}[0-9a-f]{2}$/.test(f[0].value));
+      testing.expectEqual(f[0].value, cert.getFingerprints()[0].value);
+      testing.expectEqual(false, f === cert.getFingerprints());
+      testing.expectEqual('sha-256', rsa.getFingerprints()[0].algorithm);
+      testing.expectEqual([
+        "TypeError: Failed to execute 'generateCertificate' on 'RTCPeerConnection': 1 argument required, but only 0 present.",
+        "TypeError: Failed to execute 'generateCertificate' on 'RTCPeerConnection': EcKeyGenParams: namedCurve: Missing or not a string",
+        "NotSupportedError: Failed to execute 'generateCertificate' on 'RTCPeerConnection': The 1st argument provided is an AlgorithmIdentifier with a supported algorithm name, but the parameters are not supported.",
+        "NotSupportedError: Failed to execute 'generateCertificate' on 'RTCPeerConnection': Algorithm: Unrecognized name",
+      ], results);
+    });
+  }
+</script>
+

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!-- The expected values are Chrome 155's for a stream without tracks. -->
+
+<script id=construct>
+{
+  const stream = new MediaStream();
+  testing.expectEqual(true, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(stream.id));
+  testing.expectEqual(false, stream.active);
+  testing.expectEqual(0, stream.getTracks().length);
+  testing.expectEqual(false, stream.getTracks() === stream.getTracks());
+  testing.expectEqual(0, stream.getAudioTracks().length);
+  testing.expectEqual(0, stream.getVideoTracks().length);
+  testing.expectEqual(null, stream.getTrackById('x'));
+  testing.expectEqual(null, stream.onaddtrack);
+  testing.expectEqual(true, stream instanceof EventTarget);
+  testing.expectEqual('[object MediaStream]', Object.prototype.toString.call(stream));
+  testing.expectEqual(true, webkitMediaStream === MediaStream);
+
+  const copy = stream.clone();
+  testing.expectEqual(true, copy instanceof MediaStream);
+  testing.expectEqual(false, copy.id === stream.id);
+  testing.expectEqual(false, new MediaStream(stream).id === stream.id);
+  testing.expectEqual(false, new MediaStream([]).active);
+}
+</script>
+
+<script id=errors>
+{
+  const stream = new MediaStream();
+  testing.expectError("TypeError: Failed to execute 'addTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.", () => stream.addTrack({}));
+  testing.expectError("TypeError: Failed to execute 'addTrack' on 'MediaStream': 1 argument required, but only 0 present.", () => stream.addTrack());
+  testing.expectError("TypeError: Failed to execute 'removeTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'.", () => stream.removeTrack(5));
+  testing.expectError("TypeError: Failed to construct 'MediaStream': Failed to convert value to 'MediaStreamTrack'.", () => new MediaStream([{}]));
+  testing.expectError("TypeError: Failed to construct 'MediaStream': Overload resolution failed.", () => new MediaStream(5));
+  testing.expectError("TypeError: Failed to construct 'MediaStream': Overload resolution failed.", () => new MediaStream(undefined));
+  testing.expectError("TypeError: Failed to construct 'MediaStream': Overload resolution failed.", () => new MediaStream({}));
+}
+</script>
+
+<script id=events>
+{
+  const stream = new MediaStream();
+  const e = new MediaStreamEvent('addstream', {stream});
+  testing.expectEqual(true, e.stream === stream);
+}
+</script>

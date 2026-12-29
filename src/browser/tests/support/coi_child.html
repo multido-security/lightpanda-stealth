@@ -1,0 +1,8 @@
+<!DOCTYPE html>
+<script>
+  // Whether performance.now() steps finer than Chrome's 100us coarse clock.
+  const end = performance.now() + 5;
+  let fine = false;
+  while (!fine && performance.now() < end) fine = Math.round(performance.now() * 1000) % 100 !== 0;
+  parent.postMessage({ coi: location.hash.slice(1), report: [crossOriginIsolated, typeof SharedArrayBuffer, fine].join(',') }, '*');
+</script>

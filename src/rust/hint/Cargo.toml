@@ -1,0 +1,14 @@
+[package]
+name = "lightpanda-hint"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lightpanda_hint"
+path = "lib.rs"
+
+[dependencies]
+# Chrome 155 draws system fonts through Fontations (Skia's SkTypeface_fontations
+# over third_party/rust/skrifa/v0_46): its hinting is what sets canvas glyph
+# bounds, so the same version gives Chrome's numbers.
+skrifa = "=0.46.2"

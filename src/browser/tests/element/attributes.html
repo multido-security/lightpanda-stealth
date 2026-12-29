@@ -600,3 +600,11 @@
     testing.expectEqual(1, count('after'));
   }
 </script>
+
+<script id=attrPrefixSpecified>
+{
+  const a = document.createAttribute('data-x');
+  testing.expectEqual(null, a.prefix);
+  testing.expectEqual(true, a.specified);
+}
+</script>

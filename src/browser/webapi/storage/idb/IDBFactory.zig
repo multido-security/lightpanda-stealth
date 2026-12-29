@@ -421,8 +421,8 @@ pub const JsApi = struct {
         pub const empty_with_no_proto = true;
     };
 
-    pub const open = bridge.function(IDBFactory.open, .{});
-    pub const deleteDatabase = bridge.function(IDBFactory.deleteDatabase, .{});
-    pub const databases = bridge.function(IDBFactory.databases, .{});
     pub const cmp = bridge.function(IDBFactory.cmp, .{});
+    pub const databases = bridge.function(IDBFactory.databases, .{});
+    pub const deleteDatabase = bridge.function(IDBFactory.deleteDatabase, .{});
+    pub const open = bridge.function(IDBFactory.open, .{});
 };

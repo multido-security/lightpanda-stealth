@@ -154,6 +154,6 @@ pub const JsApi = struct {
 
     pub const scriptURL = bridge.accessor(ServiceWorker.getScriptURL, null, .{});
     pub const state = bridge.accessor(ServiceWorker.getState, null, .{});
-    pub const postMessage = bridge.function(ServiceWorker.postMessage, .{});
     pub const onstatechange = EventTarget.handlerAccessor(ServiceWorker, "statechange");
+    pub const postMessage = bridge.function(ServiceWorker.postMessage, .{});
 };

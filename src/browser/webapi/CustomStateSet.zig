@@ -20,6 +20,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
+const IteratorParent = @import("collections/iterator.zig").IteratorPrototype;
 const Page = @import("../Page.zig");
 const Frame = @import("../Frame.zig");
 
@@ -73,6 +74,15 @@ fn clear(self: *CustomStateSet) void {
     self._size = 0;
 }
 
+/// Whether the state `name` is in the set (what :state(name) matches).
+pub fn contains(self: *const CustomStateSet, name: []const u8) bool {
+    for (self._items.items) |item_| {
+        const item = item_ orelse continue;
+        if (std.mem.eql(u8, item.str(), name)) return true;
+    }
+    return false;
+}
+
 fn indexOf(self: *const CustomStateSet, value: String) ?usize {
     for (self._items.items, 0..) |item_, i| {
         const item = item_ orelse continue;
@@ -118,6 +128,9 @@ fn forEach(self: *CustomStateSet, cb_: js.Function, js_this_: ?js.Object, exec: 
 }
 
 pub const Iterator = struct {
+    pub const iterator_tag = "CustomStateSet Iterator";
+    pub const iterator_parent: IteratorParent = .set;
+
     index: u32 = 0,
     done: bool = false,
     set: *CustomStateSet,
@@ -164,13 +177,13 @@ pub const JsApi = struct {
     };
 
     pub const size = bridge.accessor(CustomStateSet.getSize, null, .{});
-    pub const has = bridge.function(CustomStateSet.has, .{});
     pub const add = bridge.function(CustomStateSet.add, .{});
-    pub const delete = bridge.function(CustomStateSet.delete, .{});
     pub const clear = bridge.function(CustomStateSet.clear, .{});
-    pub const keys = bridge.function(CustomStateSet.values, .{});
-    pub const values = bridge.function(CustomStateSet.values, .{});
+    pub const delete = bridge.function(CustomStateSet.delete, .{});
     pub const entries = bridge.function(CustomStateSet.entries, .{});
     pub const forEach = bridge.function(CustomStateSet.forEach, .{});
     pub const symbol_iterator = bridge.iterator(CustomStateSet.values, .{});
+    pub const has = bridge.function(CustomStateSet.has, .{});
+    pub const keys = bridge.function(CustomStateSet.values, .{});
+    pub const values = bridge.function(CustomStateSet.values, .{});
 };

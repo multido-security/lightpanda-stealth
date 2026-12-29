@@ -46,6 +46,78 @@ pub fn Builder(comptime T: type) type {
             return Function.init(T, func, opts);
         }
 
+        // A read-only attribute whose value never changes: a getter on the
+        // prototype, as Web IDL makes every attribute, where a data property
+        // would give it away. `lenient_setter` ([LegacyLenientSetter]) adds a
+        // setter that ignores what it is given.
+        pub fn fixed(comptime value: anytype, comptime opts: Fixed) Accessor {
+            const V = switch (@typeInfo(@TypeOf(value))) {
+                .comptime_int => i64,
+                .comptime_float => f64,
+                .pointer => []const u8,
+                else => @TypeOf(value),
+            };
+            const R = struct {
+                fn get(_: *const T) V {
+                    return value;
+                }
+                fn set(_: *T, _: js.Value) void {}
+            };
+            return Accessor.init(T, R.get, if (opts.lenient_setter) R.set else null, .{});
+        }
+
+        // Members of an interface no instance of which can exist (see
+        // webapi/generated_interfaces.zig). The interface has its shape, but
+        // V8's receiver check throws before a no-op callback could run.
+        pub fn stubAccessor(comptime opts: Stub) Accessor {
+            return .{
+                .static = opts.static,
+                .getter = Function.noopFunction,
+                .setter = if (opts.setter) Function.noopFunction else null,
+            };
+        }
+
+        pub fn stubFunction(comptime length: usize, comptime opts: Stub) Function {
+            return .{
+                .static = opts.static,
+                .arity = length,
+                .noop = true,
+                .js_name = opts.js_name,
+                .rejects_bad_receiver = false,
+                .func = Function.noopFunction,
+            };
+        }
+
+        pub fn stubIterator(comptime opts: Stub) Iterator {
+            return .{ .async = opts.async, .func = Function.noopFunction };
+        }
+
+        // Takes the arguments Chrome's constructor requires, so that
+        // `new X()` fails as Chrome's does, then throws as an illegal
+        // constructor.
+        pub fn stubConstructor(comptime required: usize) Constructor {
+            const S = struct {
+                fn illegal(exec: *js.Execution) error{TypeError}!*T {
+                    return exec.js.fail(error.TypeError, "Illegal constructor", .{});
+                }
+                fn one(_: js.Value, exec: *js.Execution) !*T {
+                    return illegal(exec);
+                }
+                fn two(_: js.Value, _: js.Value, exec: *js.Execution) !*T {
+                    return illegal(exec);
+                }
+                fn three(_: js.Value, _: js.Value, _: js.Value, exec: *js.Execution) !*T {
+                    return illegal(exec);
+                }
+            };
+            return switch (required) {
+                1 => Constructor.init(T, S.one, .{}),
+                2 => Constructor.init(T, S.two, .{}),
+                3 => Constructor.init(T, S.three, .{}),
+                else => @compileError("stubConstructor: unsupported argument count"),
+            };
+        }
+
         pub fn indexed(comptime getter_func: anytype, comptime enumerator_func: anytype, comptime opts: Indexed.Opts) Indexed {
             return Indexed.init(T, getter_func, null, null, null, null, enumerator_func, opts);
         }
@@ -95,6 +167,20 @@ pub fn Builder(comptime T: type) type {
         }
     };
 }
+
+pub const Fixed = struct {
+    lenient_setter: bool = false,
+};
+
+pub const Stub = struct {
+    static: bool = false,
+    // Accessors only: the attribute isn't readonly.
+    setter: bool = false,
+    // Iterators only: Symbol.asyncIterator rather than Symbol.iterator.
+    async: bool = false,
+    // Functions only: the JS name, where it differs from the decl's.
+    js_name: ?[:0]const u8 = null,
+};
 
 pub const Constructor = struct {
     arity: c_int,
@@ -148,18 +234,22 @@ pub const Function = struct {
     js_name: ?[:0]const u8 = null,
     exposed: Caller.Function.Opts.Exposed = .both,
     cache: ?Caller.Function.Opts.Caching = null,
+    // Web IDL [LegacyUnforgeable]: an own, read-only, non-configurable
+    // property of each instance instead of one on the prototype.
+    unforgeable: bool = false,
     rejects_bad_receiver: bool,
     func: *const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void,
 
     fn init(comptime T: type, comptime func: anytype, comptime opts: Caller.Function.Opts) Function {
         return .{
             .cache = opts.cache,
+            .unforgeable = opts.unforgeable,
             .static = opts.static,
             .wpt_only = opts.wpt_only,
             .js_name = opts.js_name,
             .exposed = opts.exposed,
             .rejects_bad_receiver = returnsPromise(@TypeOf(func)),
-            .arity = getArity(@TypeOf(func), if (opts.static) 0 else 1),
+            .arity = opts.length orelse getArity(@TypeOf(func), if (opts.static) 0 else 1),
             .func = if (opts.noop) noopFunction else struct {
                 fn wrap(handle: ?*const v8.FunctionCallbackInfo) callconv(.c) void {
                     Caller.Function.call(T, handle.?, func, opts);
@@ -221,19 +311,24 @@ pub const Function = struct {
 pub const Accessor = struct {
     static: bool = false,
     deletable: bool = true,
+    // Chrome's non-IDL extras, e.g. window.offscreenBuffering, aren't.
+    enumerable: bool = true,
     wpt_only: bool = false,
     unforgeable: bool = false, // Web IDL [LegacyUnforgeable]
     exposed: Caller.Function.Opts.Exposed = .both,
     cache: ?Caller.Function.Opts.Caching = null,
+    when: ?*const fn () bool = null,
     getter: ?*const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void = null,
     setter: ?*const fn (?*const v8.FunctionCallbackInfo) callconv(.c) void = null,
 
     fn init(comptime T: type, comptime getter: anytype, comptime setter: anytype, comptime opts: Caller.Function.Opts) Accessor {
         var accessor = Accessor{
             .cache = opts.cache,
+            .when = opts.when,
             .static = opts.static,
             .wpt_only = opts.wpt_only,
             .deletable = opts.deletable,
+            .enumerable = opts.enumerable,
             .unforgeable = opts.unforgeable,
             .exposed = opts.exposed,
         };
@@ -1000,15 +1095,28 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/collections.zig"),
     @import("../webapi/Console.zig"),
     @import("../webapi/Crypto.zig"),
+    @import("../webapi/TrustedTypes.zig"),
+    @import("../webapi/WindowMembers.zig"),
+    @import("../webapi/BuiltinAI.zig"),
     @import("../webapi/Permissions.zig"),
     @import("../webapi/StorageManager.zig"),
     @import("../webapi/CSS.zig"),
+    @import("../webapi/css/TypedOM.zig"),
+    @import("../webapi/css/StylePropertyMap.zig"),
+    @import("../webapi/css/CSSPseudoElement.zig"),
+    @import("../webapi/ViewTransition.zig"),
+    @import("../webapi/PermissionsPolicy.zig"),
+    @import("../webapi/CaretPosition.zig"),
+    @import("../webapi/FragmentDirective.zig"),
+    @import("../webapi/InputDeviceCapabilities.zig"),
+    @import("../webapi/animation/DocumentTimeline.zig"),
     @import("../webapi/css/CSSRule.zig"),
     @import("../webapi/css/CSSRuleList.zig"),
     @import("../webapi/css/CSSStyleDeclaration.zig"),
     @import("../webapi/css/CSSStyleRule.zig"),
     @import("../webapi/css/CSSStyleSheet.zig"),
-    @import("../webapi/css/CSSStyleProperties.zig"),
+    @import("../webapi/css/StyleSheet.zig"),
+    @import("../webapi/css/MediaList.zig"),
     @import("../webapi/css/FontFace.zig"),
     @import("../webapi/css/FontFaceSet.zig"),
     @import("../webapi/css/MediaQueryList.zig"),
@@ -1035,8 +1143,10 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/DOMParser.zig"),
     @import("../webapi/XMLSerializer.zig"),
     @import("../webapi/AbstractRange.zig"),
+    @import("../webapi/NodeRange.zig"),
     @import("../webapi/Range.zig"),
     @import("../webapi/StaticRange.zig"),
+    @import("../webapi/OpaqueRange.zig"),
     @import("../webapi/NodeFilter.zig"),
     @import("../webapi/Element.zig"),
     @import("../webapi/element/DOMStringMap.zig"),
@@ -1209,13 +1319,19 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/MessageChannel.zig"),
     @import("../webapi/MessagePort.zig"),
     @import("../webapi/BroadcastChannel.zig"),
+    @import("../webapi/MediaStream.zig"),
+    @import("../webapi/MediaStreamTrack.zig"),
     @import("../webapi/Worker.zig"),
     @import("../webapi/SharedWorker.zig"),
     @import("../webapi/ServiceWorker.zig"),
     @import("../webapi/ServiceWorkerContainer.zig"),
     @import("../webapi/ServiceWorkerRegistration.zig"),
     @import("../webapi/media/MediaError.zig"),
+    @import("../webapi/media/TimeRanges.zig"),
+    @import("../webapi/media/VideoPlaybackQuality.zig"),
+    @import("../webapi/media/RemotePlayback.zig"),
     @import("../webapi/media/TextTrack.zig"),
+    @import("../webapi/media/MediaSource.zig"),
     @import("../webapi/media/TextTrackCue.zig"),
     @import("../webapi/media/TextTrackCueList.zig"),
     @import("../webapi/media/TextTrackList.zig"),
@@ -1273,8 +1389,18 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/payment/PaymentRequestUpdateEvent.zig"),
     @import("../webapi/payment/PaymentMethodChangeEvent.zig"),
     @import("../webapi/webrtc/RTCPeerConnection.zig"),
+    @import("../webapi/webrtc/RTCRtp.zig"),
+    @import("../webapi/webrtc/RTCStatsReport.zig"),
     @import("../webapi/media/MediaDevices.zig"),
     @import("../webapi/BatteryManager.zig"),
+    @import("../webapi/NetworkInformation.zig"),
+    @import("../webapi/SpeechSynthesis.zig"),
+    @import("../webapi/NavigatorFeatures.zig"),
+    @import("../webapi/BarProp.zig"),
+    @import("../webapi/XRWebGLBinding.zig"),
+    @import("../webapi/FetchLaterResult.zig"),
+    @import("../webapi/css/Highlight.zig"),
+    @import("../webapi/element/MathML.zig"),
     @import("../webapi/CustomElementRegistry.zig"),
     @import("../webapi/ResizeObserver.zig"),
     @import("../webapi/IdleDeadline.zig"),
@@ -1290,6 +1416,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/navigation/NavigationHistoryEntry.zig"),
     @import("../webapi/navigation/NavigationActivation.zig"),
     @import("../webapi/navigation/NavigationDestination.zig"),
+    @import("../webapi/navigation/NavigationPrecommitController.zig"),
     @import("../webapi/canvas/CanvasRenderingContext2D.zig"),
     @import("../webapi/canvas/WebGLRenderingContext.zig"),
     @import("../webapi/canvas/WebGL2RenderingContext.zig"),
@@ -1297,6 +1424,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/canvas/OffscreenCanvas.zig"),
     @import("../webapi/canvas/OffscreenCanvasRenderingContext2D.zig"),
     @import("../webapi/canvas/TextMetrics.zig"),
+    @import("../webapi/canvas/ImageBitmap.zig"),
     @import("../webapi/canvas/CanvasGradient.zig"),
     @import("../webapi/canvas/CanvasPattern.zig"),
     @import("../webapi/canvas/Path2D.zig"),
@@ -1324,6 +1452,11 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/webaudio/PeriodicWave.zig"),
     @import("../webapi/webaudio/BaseAudioContext.zig"),
     @import("../webapi/webaudio/OfflineAudioContext.zig"),
+    @import("../webapi/webaudio/AudioContext.zig"),
+    @import("../webapi/webaudio/AudioContext.zig").AudioPlaybackStats,
+    @import("../webapi/webaudio/AudioListener.zig"),
+    @import("../webapi/Worklet.zig"),
+    @import("../webapi/Worklet.zig").AudioWorklet,
     @import("../webapi/webaudio/OfflineAudioCompletionEvent.zig"),
     @import("../webapi/webaudio/AudioNode.zig"),
     @import("../webapi/webaudio/AudioDestinationNode.zig"),
@@ -1333,6 +1466,7 @@ pub const PageJsApis = flattenTypes(&.{
     @import("../webapi/webaudio/OscillatorNode.zig"),
     @import("../webapi/webaudio/GainNode.zig"),
     @import("../webapi/webaudio/DynamicsCompressorNode.zig"),
+    @import("../webapi/generated_interfaces.zig"),
 });
 
 const webcodecs_apis = [_]type{
@@ -1358,6 +1492,7 @@ const worker_common_apis = [_]type{
     @import("../webapi/WorkerNavigator.zig"),
     @import("../webapi/NavigatorUAData.zig"),
     @import("../webapi/Permissions.zig"),
+    @import("../webapi/TrustedTypes.zig"),
     @import("../webapi/StorageManager.zig"),
     @import("../webapi/EventTarget.zig"),
     @import("../webapi/Event.zig"),
@@ -1410,6 +1545,7 @@ const worker_common_apis = [_]type{
     @import("../webapi/canvas/OffscreenCanvas.zig"),
     @import("../webapi/canvas/OffscreenCanvasRenderingContext2D.zig"),
     @import("../webapi/canvas/TextMetrics.zig"),
+    @import("../webapi/canvas/ImageBitmap.zig"),
     @import("../webapi/canvas/CanvasGradient.zig"),
     @import("../webapi/canvas/CanvasPattern.zig"),
     @import("../webapi/canvas/Path2D.zig"),
@@ -1432,6 +1568,7 @@ const worker_common_apis = [_]type{
     @import("../webapi/collections/DOMStringList.zig"),
     @import("../webapi/Lock.zig"),
     @import("../webapi/LockManager.zig"),
+    @import("../webapi/NetworkInformation.zig"),
 };
 
 // Additionally available on a dedicated or shared worker, but NOT on a service

@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<script>
+  const power = (type, canvas, options) => canvas.getContext(type, options).getContextAttributes().powerPreference;
+  parent.postMessage({
+    name: location.hash.slice(1),
+    power: [
+      power('webgl', document.createElement('canvas')),
+      power('webgl2', document.createElement('canvas'), { powerPreference: 'high-performance' }),
+      power('webgl', new OffscreenCanvas(1, 1)),
+      power('webgl2', new OffscreenCanvas(1, 1), { powerPreference: 'high-performance' }),
+    ],
+  }, '*');
+</script>

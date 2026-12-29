@@ -179,11 +179,12 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(AudioBuffer.constructor, .{});
-    pub const sampleRate = bridge.accessor(AudioBuffer.sampleRate, null, .{});
+
     pub const length = bridge.accessor(AudioBuffer.frameCount, null, .{});
     pub const duration = bridge.accessor(AudioBuffer.getDuration, null, .{});
+    pub const sampleRate = bridge.accessor(AudioBuffer.sampleRate, null, .{});
     pub const numberOfChannels = bridge.accessor(AudioBuffer.numberOfChannels, null, .{});
-    pub const getChannelData = bridge.function(AudioBuffer.getChannelData, .{});
     pub const copyFromChannel = bridge.function(AudioBuffer.copyFromChannel, .{});
     pub const copyToChannel = bridge.function(AudioBuffer.copyToChannel, .{});
+    pub const getChannelData = bridge.function(AudioBuffer.getChannelData, .{});
 };

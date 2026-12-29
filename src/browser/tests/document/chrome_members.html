@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<p id=p>hello</p>
+
+<script>
+  function t(f) {
+    try {
+      const v = f();
+      if (v === null) return 'null';
+      return typeof v + ':' + String(v);
+    } catch (e) {
+      return e.name + ': ' + e.message;
+    }
+  }
+  function desc(proto, name) {
+    const d = Object.getOwnPropertyDescriptor(proto, name);
+    if (!d) return 'none';
+    return (d.get ? 'g' : '') + (d.set ? 's' : '') + ('value' in d ? 'v' : '') + (d.enumerable ? 'e' : '') + (d.configurable ? 'c' : '');
+  }
+</script>
+
+<script id=html_members_on_document>
+  // Chrome keeps them all on Document.prototype
+  testing.expectEqual('constructor', Object.getOwnPropertyNames(HTMLDocument.prototype).join());
+  for (const name of ['title', 'dir', 'body', 'head', 'images', 'forms', 'scripts', 'currentScript', 'all', 'fgColor', 'bgColor', 'designMode']) {
+    testing.expectEqual(true, Object.getOwnPropertyDescriptor(Document.prototype, name) !== undefined, name);
+  }
+  const xml = document.implementation.createDocument(null, 'root');
+  testing.expectEqual(['', null, 0, 'off', ''], [xml.title, xml.body, xml.forms.length, xml.designMode, xml.dir]);
+  testing.expectEqual('BODY', document.body.nodeName);
+  testing.expectEqual('[object HTMLDocument]', Object.prototype.toString.call(document));
+</script>
+
+<script id=doctype>
+  testing.expectEqual('html', document.doctype.name);
+  // no doctype: null, not a made-up one
+  testing.expectEqual(null, new DOMParser().parseFromString('<p>x', 'text/html').doctype);
+</script>
+
+<script id=getters>
+  for (const name of ['hidden', 'visibilityState', 'wasDiscarded', 'prerendering', 'webkitHidden', 'webkitVisibilityState', 'webkitIsFullScreen', 'webkitFullscreenEnabled', 'pictureInPictureEnabled', 'xmlEncoding', 'timeline', 'featurePolicy', 'fragmentDirective', 'rootElement']) {
+    testing.expectEqual('gec', desc(Document.prototype, name), name);
+  }
+  for (const name of ['fullscreenEnabled', 'fullscreen', 'fullscreenElement', 'designMode', 'xmlVersion', 'xmlStandalone']) {
+    testing.expectEqual('gsec', desc(Document.prototype, name), name);
+  }
+  testing.expectEqual([false, 'visible', true, false, null, null, false], [document.webkitHidden, document.webkitVisibilityState, document.webkitFullscreenEnabled, document.webkitIsFullScreen, document.webkitFullscreenElement, document.xmlEncoding, document.xmlStandalone]);
+  document.fullscreenEnabled = false;
+  testing.expectEqual(true, document.fullscreenEnabled);
+  testing.expectEqual([2, 2, 1, 2], [document.createElementNS.length, document.evaluate.length, document.getElementById.length, document.getElementsByTagNameNS.length]);
+  const names = Object.getOwnPropertyNames(Document.prototype);
+  testing.expectEqual(['writeln', 'constructor', 'fragmentDirective'], names.slice(names.indexOf('writeln'), names.indexOf('writeln') + 3));
+</script>
+
+<script id=design_mode>
+  testing.expectEqual('off', document.designMode);
+  document.designMode = 'ON';
+  testing.expectEqual('on', document.designMode);
+  document.designMode = 'bogus';
+  testing.expectEqual('on', document.designMode);
+  document.designMode = 'off';
+  testing.expectEqual('off', document.designMode);
+</script>
+
+<script id=objects>
+  testing.expectEqual(true, document.featurePolicy === document.featurePolicy);
+  testing.expectEqual('[object PermissionsPolicy]', String(document.featurePolicy));
+  testing.expectEqual(true, FeaturePolicy === PermissionsPolicy);
+  testing.expectError("Illegal constructor", () => new PermissionsPolicy());
+  const fp = document.featurePolicy;
+  testing.expectEqual([76, 75], [fp.features().length, fp.allowedFeatures().length]);
+  testing.expectEqual([location.origin], fp.getAllowlistForFeature('camera'));
+  testing.expectEqual(['*'], fp.getAllowlistForFeature('ch-ua'));
+  testing.expectEqual([], fp.getAllowlistForFeature('unload'));
+  testing.expectEqual([], fp.getAllowlistForFeature('bogus'));
+  testing.expectEqual([true, false, false, true, true], [fp.allowsFeature('camera'), fp.allowsFeature('unload'), fp.allowsFeature('camera', 'https://example.com'), fp.allowsFeature('camera', location.origin + '/x'), fp.allowsFeature('ch-ua', 'https://example.com')]);
+  const iframe = document.createElement('iframe');
+  iframe.src = 'https://example.com/';
+  testing.expectEqual([14, 0], [iframe.featurePolicy.allowedFeatures().length, iframe.featurePolicy.getAllowlistForFeature('camera').length]);
+  testing.expectEqual(true, iframe.featurePolicy === iframe.featurePolicy);
+
+  testing.expectEqual(true, document.timeline === document.timeline);
+  testing.expectEqual('DocumentTimeline', document.timeline.constructor.name);
+  testing.expectEqual(true, Object.getPrototypeOf(DocumentTimeline.prototype) === AnimationTimeline.prototype);
+  testing.expectEqual('number', typeof document.timeline.currentTime);
+  testing.expectEqual(null, document.timeline.duration);
+  testing.expectEqual(true, new DocumentTimeline({ originTime: 1e9 }).currentTime < 0);
+  testing.expectError("Illegal constructor", () => new AnimationTimeline());
+
+  testing.expectEqual(true, document.fragmentDirective === document.fragmentDirective);
+  testing.expectEqual('[object FragmentDirective]', String(document.fragmentDirective));
+  testing.expectEqual(null, document.rootElement);
+  testing.expectEqual(true, document.customElementRegistry === customElements);
+</script>
+
+<script id=caret>
+  const c = document.caretPositionFromPoint(10, 20);
+  testing.expectEqual('[object CaretPosition]', String(c));
+  testing.expectEqual('offsetNode,offset,getClientRect,constructor', Object.getOwnPropertyNames(CaretPosition.prototype).join());
+  testing.expectEqual('[object DOMRect]', String(c.getClientRect()));
+  testing.expectEqual(null, document.caretPositionFromPoint(-5, -5));
+  testing.expectEqual("TypeError: Failed to execute 'caretPositionFromPoint' on 'Document': 2 arguments required, but only 0 present.", t(() => document.caretPositionFromPoint()));
+  const r = document.caretRangeFromPoint(10, 20);
+  testing.expectEqual(['[object Range]', true], [Object.prototype.toString.call(r), r.collapsed]);
+  testing.expectEqual(null, document.caretRangeFromPoint(99999, 99999));
+</script>
+
+<script id=functions>
+  testing.expectEqual([undefined, undefined, undefined, undefined], [document.clear(), document.exitPointerLock(), document.webkitExitFullscreen(), document.webkitCancelFullScreen()]);
+  testing.expectEqual(0, document.getAnimations().length);
+  testing.expectEqual([1, 1], [document.hasPrivateToken.length, document.hasRedemptionRecord.length]);
+</script>
+
+<script id=promises type=module>
+  const state = await testing.async();
+  const settle = async (f) => { try { return 'ok:' + await f(); } catch (e) { return 'rej:' + e.name + ': ' + e.message; } };
+  const results = [
+    await settle(() => document.hasStorageAccess()),
+    await settle(() => document.hasUnpartitionedCookieAccess()),
+    await settle(() => document.requestStorageAccess()),
+    await settle(() => document.exitPictureInPicture()),
+    await settle(() => document.hasPrivateToken('https://example.com')),
+    await settle(() => document.hasRedemptionRecord('https://example.com')),
+  ];
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual([
+      'ok:true', 'ok:true', 'ok:undefined',
+      "rej:InvalidStateError: Failed to execute 'exitPictureInPicture' on 'Document': There is no Picture-in-Picture element in this document.",
+      'ok:false', 'ok:false',
+    ], results);
+  });
+</script>

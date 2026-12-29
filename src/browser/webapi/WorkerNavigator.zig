@@ -24,6 +24,7 @@ const Permissions = @import("Permissions.zig");
 const StorageManager = @import("StorageManager.zig");
 const NavigatorUAData = @import("NavigatorUAData.zig");
 const LockManager = @import("LockManager.zig");
+const NetworkInformation = @import("NetworkInformation.zig");
 
 const WorkerNavigator = @This();
 
@@ -41,6 +42,7 @@ _permissions: Permissions = .{},
 _storage: StorageManager = .{},
 _ua_data: NavigatorUAData = .{},
 _locks: ?*LockManager = null,
+_connection: ?*NetworkInformation = null,
 
 pub const init: WorkerNavigator = .{};
 
@@ -88,10 +90,6 @@ fn getProduct(_: *const WorkerNavigator) []const u8 {
     return Navigator.getProduct(&Navigator.init);
 }
 
-fn getGlobalPrivacyControl(_: *const WorkerNavigator) bool {
-    return Navigator.getGlobalPrivacyControl(&Navigator.init);
-}
-
 fn getPlatform(_: *const WorkerNavigator, exec: *const Execution) []const u8 {
     return Navigator.getPlatform(&Navigator.init, exec);
 }
@@ -106,6 +104,15 @@ fn getStorage(self: *WorkerNavigator) *StorageManager {
 
 fn getUserAgentData(self: *WorkerNavigator) *NavigatorUAData {
     return &self._ua_data;
+}
+
+fn getConnection(self: *WorkerNavigator, exec: *Execution) !*NetworkInformation {
+    if (self._connection) |c| {
+        return c;
+    }
+    const c = try NetworkInformation.init(exec);
+    self._connection = c;
+    return c;
 }
 
 fn getLocks(self: *WorkerNavigator, exec: *Execution) !*LockManager {
@@ -137,10 +144,10 @@ pub const JsApi = struct {
     pub const deviceMemory = bridge.accessor(WorkerNavigator.getDeviceMemory, null, .{});
     pub const vendor = bridge.accessor(WorkerNavigator.getVendor, null, .{});
     pub const product = bridge.accessor(WorkerNavigator.getProduct, null, .{});
-    pub const globalPrivacyControl = bridge.accessor(WorkerNavigator.getGlobalPrivacyControl, null, .{});
 
     pub const permissions = bridge.accessor(WorkerNavigator.getPermissions, null, .{});
     pub const storage = bridge.accessor(WorkerNavigator.getStorage, null, .{});
     pub const userAgentData = bridge.accessor(WorkerNavigator.getUserAgentData, null, .{});
+    pub const connection = bridge.accessor(WorkerNavigator.getConnection, null, .{});
     pub const locks = bridge.accessor(WorkerNavigator.getLocks, null, .{});
 };

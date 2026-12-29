@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<script src="testing.js"></script>
+<body>
+<script id=server_timing type=module>
+{
+  // A response's Server-Timing metrics, in order, on its timing entry: the
+  // first dur and desc of each count. A cross-origin resource without a
+  // Timing-Allow-Origin reports none.
+  const load = (src) => new Promise((resolve) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.onload = s.onerror = resolve;
+    document.head.appendChild(s);
+  });
+  const state = await testing.async();
+  await load('/resource-timing/server-timing');
+  await load('http://localhost:9582/resource-timing/server-timing?cross');
+  const frame = document.createElement('iframe');
+  frame.src = '/server-timing/document';
+  frame.onload = () => state.resolve();
+  document.body.appendChild(frame);
+
+  await state.done(() => {
+    const entry = performance.getEntriesByName(location.origin + '/resource-timing/server-timing')[0];
+    const timings = entry.serverTiming;
+    testing.expectEqual(true, Object.isFrozen(timings));
+    testing.expectEqual(true, timings[0] instanceof PerformanceServerTiming);
+    testing.expectEqual(JSON.stringify([
+      { name: 'cfL4', duration: 0, description: '?proto=TCP&rtt=12' },
+      { name: 'miss', duration: 0, description: '' },
+      { name: 'db', duration: 53.2, description: 'x' },
+      { name: 'total', duration: 7.5, description: 'say "hi"' },
+    ]), JSON.stringify(timings));
+    testing.expectEqual(JSON.stringify(timings), JSON.stringify(entry.toJSON().serverTiming));
+    testing.expectError('TypeError', () => new PerformanceServerTiming());
+
+    const cross = performance.getEntriesByName('http://localhost:9582/resource-timing/server-timing?cross')[0];
+    testing.expectEqual(0, cross.serverTiming.length);
+
+    const nav = frame.contentWindow.performance.getEntriesByType('navigation')[0];
+    testing.expectEqual('chlray:a70f', nav.serverTiming.map((t) => t.name + ':' + t.description).join(','));
+  });
+}
+</script>
+</body>

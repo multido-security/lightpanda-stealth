@@ -75,8 +75,32 @@ pub fn read(self: *ReadableStreamDefaultReader, exec: *const Execution) !js.Prom
         return local.resolvePromise(result);
     }
 
-    // No data, but not closed. We need to queue the read for any future data
-    return stream._controller.addPendingRead(local);
+    // No data, but not closed. We need to queue the read for any future data,
+    // and ask the source for it (the spec's [[PullSteps]]).
+    const promise = try stream._controller.addPendingRead(local);
+    stream.callPullIfNeeded() catch {};
+    return promise;
+}
+
+// new ReadableStreamDefaultReader(stream): what stream.getReader() does.
+fn construct(stream: *ReadableStream, exec: *const Execution) !*ReadableStreamDefaultReader {
+    return stream.getReader(exec);
+}
+
+// Settled now for a stream that has closed or errored; one still readable
+// gives a promise that settles with nothing here to settle it.
+fn getClosed(self: *ReadableStreamDefaultReader, exec: *const Execution) !js.Promise {
+    const local = exec.js.local.?;
+    const stream = self._stream orelse {
+        return local.rejectPromise(.{ .type_error = "This readable stream reader has been released and cannot be used to monitor the stream's state" });
+    };
+    const resolver = local.createPromiseResolver();
+    switch (stream._state) {
+        .closed => resolver.resolve("ReadableStreamDefaultReader.closed", {}),
+        .errored => resolver.reject("ReadableStreamDefaultReader.closed", stream._stored_error.?),
+        .readable => {},
+    }
+    return resolver.promise();
 }
 
 pub fn releaseLock(self: *ReadableStreamDefaultReader) void {
@@ -102,9 +126,13 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "ReadableStreamDefaultReader";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "releaseLock";
     };
 
+    pub const constructor = bridge.constructor(ReadableStreamDefaultReader.construct, .{});
+
     pub const read = bridge.function(ReadableStreamDefaultReader.read, .{});
-    pub const cancel = bridge.function(ReadableStreamDefaultReader.cancel, .{});
     pub const releaseLock = bridge.function(ReadableStreamDefaultReader.releaseLock, .{});
+    pub const closed = bridge.accessor(ReadableStreamDefaultReader.getClosed, null, .{});
+    pub const cancel = bridge.function(ReadableStreamDefaultReader.cancel, .{});
 };

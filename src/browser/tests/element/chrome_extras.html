@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<div id=d elementtiming="hero"></div><span id=s></span>
+
+<script>
+  function t(f) {
+    try {
+      const v = f();
+      if (v === null) return 'null';
+      if (v === undefined) return 'undefined';
+      if (Array.isArray(v)) return JSON.stringify(v.map(String));
+      return typeof v === 'object' ? Object.prototype.toString.call(v) : typeof v + ' ' + String(v);
+    } catch (e) {
+      return e.name + ': ' + e.message;
+    }
+  }
+  const d = document.getElementById('d'), s = document.getElementById('s');
+</script>
+
+<script id=basics>
+  testing.expectEqual('hero', d.elementTiming);
+  s.elementTiming = 'x';
+  testing.expectEqual('x', s.getAttribute('elementtiming'));
+  testing.expectEqual(true, d.customElementRegistry === customElements);
+  testing.expectEqual(true, document.createElement('p').customElementRegistry === customElements);
+  testing.expectEqual(null, document.implementation.createHTMLDocument('').body.customElementRegistry);
+  testing.expectEqual(1, d.currentCSSZoom);
+  testing.expectEqual(undefined, d.ariaNotify('hi'));
+  testing.expectEqual("TypeError: Failed to execute 'ariaNotify' on 'Element': 1 argument required, but only 0 present.", t(() => d.ariaNotify()));
+</script>
+
+<script id=pointer_capture>
+  testing.expectEqual(false, d.hasPointerCapture(1));
+  testing.expectEqual(undefined, d.setPointerCapture(1));
+  testing.expectEqual(false, d.hasPointerCapture(1));
+  testing.expectEqual(undefined, d.releasePointerCapture(1));
+  testing.expectEqual("NotFoundError: Failed to execute 'setPointerCapture' on 'Element': No active pointer with the given id is found.", t(() => d.setPointerCapture(2)));
+  testing.expectEqual("NotFoundError: Failed to execute 'releasePointerCapture' on 'Element': No active pointer with the given id is found.", t(() => d.releasePointerCapture(2)));
+  testing.expectEqual("NotFoundError: Failed to execute 'setPointerCapture' on 'Element': No active pointer with the given id is found.", t(() => d.setPointerCapture('x')));
+  testing.expectEqual("InvalidStateError: Failed to execute 'setPointerCapture' on 'Element': InvalidStateError", t(() => document.createElement('p').setPointerCapture(1)));
+  testing.expectEqual("TypeError: Failed to execute 'hasPointerCapture' on 'Element': 1 argument required, but only 0 present.", t(() => d.hasPointerCapture()));
+</script>
+
+<script id=aria_elements>
+  testing.expectEqual(null, d.ariaActionsElements);
+  testing.expectEqual(null, d.ariaActiveDescendantElement);
+  d.ariaLabelledByElements = [s];
+  testing.expectEqual('["[object HTMLSpanElement]"]', JSON.stringify(d.ariaLabelledByElements.map(String)));
+  testing.expectEqual('', d.getAttribute('aria-labelledby'));
+  testing.expectEqual(true, d.ariaLabelledByElements === d.ariaLabelledByElements);
+  testing.expectEqual(true, Object.isFrozen(d.ariaLabelledByElements));
+  d.setAttribute('aria-describedby', 's nope');
+  testing.expectEqual('["[object HTMLSpanElement]"]', t(() => d.ariaDescribedByElements));
+  d.ariaActiveDescendantElement = s;
+  testing.expectEqual([true, ''], [d.ariaActiveDescendantElement === s, d.getAttribute('aria-activedescendant')]);
+  testing.expectEqual("TypeError: Failed to set the 'ariaControlsElements' property on 'Element': The provided value cannot be converted to a sequence.", t(() => { d.ariaControlsElements = 5; }));
+  testing.expectEqual("TypeError: Failed to set the 'ariaActiveDescendantElement' property on 'Element': Failed to convert value to 'Element'.", t(() => { d.ariaActiveDescendantElement = 5; }));
+  d.ariaLabelledByElements = null;
+  testing.expectEqual([null, null], [d.ariaLabelledByElements, d.getAttribute('aria-labelledby')]);
+  // the attribute takes over again once the page sets it
+  d.ariaFlowToElements = [d];
+  d.setAttribute('aria-flowto', 's');
+  testing.expectEqual(true, d.ariaFlowToElements[0] === s);
+</script>
+
+<script id=pseudo>
+  const before = d.pseudo('::before');
+  testing.expectEqual('[object CSSPseudoElement]', String(before));
+  testing.expectEqual(['::before', true, true], [before.type, before.element === d, before.parent === d]);
+  testing.expectEqual(true, d.pseudo('::after') === d.pseudo('::after'));
+  testing.expectEqual(true, d.pseudo('::BEFORE') === before);
+  testing.expectEqual(true, d.pseudo(' ::before') === before);
+  testing.expectEqual('::marker', d.pseudo('::marker').type);
+  for (const name of ['before', '::nope', '::first-line', '::selection', '::placeholder', '::column']) {
+    testing.expectEqual(null, d.pseudo(name), name);
+  }
+  for (const name of ['::backdrop', '::view-transition', '::scroll-marker']) {
+    testing.expectEqual('[object CSSPseudoElement]', String(d.pseudo(name)), name);
+  }
+  const marker = before.pseudo('::marker');
+  testing.expectEqual([true, true], [marker.parent === before, marker.element === d]);
+  testing.expectEqual(null, marker.pseudo('::marker'));
+  testing.expectEqual(true, Object.getPrototypeOf(CSSPseudoElement.prototype) === Object.prototype);
+  testing.expectEqual('type,element,parent,pseudo,constructor', Object.getOwnPropertyNames(CSSPseudoElement.prototype).join());
+  testing.expectEqual("TypeError: Failed to execute 'pseudo' on 'Element': 1 argument required, but only 0 present.", t(() => d.pseudo()));
+</script>
+
+<script id=fullscreen type=module>
+  const state = await testing.async();
+  const events = [];
+  for (const name of ['fullscreenerror', 'webkitfullscreenerror']) {
+    document.addEventListener(name, (e) => events.push(name + ':' + (e.target === d) + ':' + e.bubbles + ':' + e.composed));
+  }
+  testing.expectEqual(undefined, d.webkitRequestFullscreen());
+  await new Promise((r) => setTimeout(r, 50));
+  const prefixed = events.join();
+  events.length = 0;
+  let error = null;
+  try { await d.requestFullscreen(); } catch (e) { error = String(e); }
+  let bad = null;
+  try { await d.requestFullscreen({ navigationUI: 'bogus' }); } catch (e) { bad = String(e); }
+  let detached = null;
+  try { await document.createElement('p').requestFullscreen(); } catch (e) { detached = String(e); }
+  let lock = null;
+  try { await d.requestPointerLock(); } catch (e) { lock = e.name + ': ' + e.message; }
+  await new Promise((r) => setTimeout(r, 50));
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('webkitfullscreenerror:true:true:true', prefixed);
+    testing.expectEqual('TypeError: Permissions check failed', error);
+    testing.expectEqual("TypeError: Failed to execute 'requestFullscreen' on 'Element': Failed to read the 'navigationUI' property from 'FullscreenOptions': The provided value 'bogus' is not a valid enum value of type FullscreenNavigationUI.", bad);
+    testing.expectEqual('TypeError: Element is not connected', detached);
+    testing.expectEqual('fullscreenerror:true:true:true', events.join());
+    testing.expectEqual('WrongDocumentError: The root document of this element is not valid for pointer lock.', lock);
+  });
+</script>

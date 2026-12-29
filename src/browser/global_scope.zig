@@ -21,6 +21,8 @@ const lp = @import("lightpanda");
 
 const Notification = @import("../Notification.zig");
 const HttpClient = @import("../network/HttpClient.zig");
+const Viewport = @import("Viewport.zig");
+const ClientHints = @import("../network/ClientHints.zig");
 
 const Blob = @import("webapi/Blob.zig");
 const Event = @import("webapi/Event.zig");
@@ -163,6 +165,16 @@ pub const GlobalScope = union(enum) {
 
     pub fn cookieJar(self: GlobalScope) *Cookie.Jar {
         return &self.session().cookie_jar;
+    }
+
+    pub fn clientHints(self: GlobalScope) *ClientHints {
+        return &self.session().client_hints;
+    }
+
+    pub fn viewport(self: GlobalScope) Viewport {
+        return switch (self) {
+            inline else => |g| g.page.getViewport(),
+        };
     }
 
     pub fn notification(self: GlobalScope) *Notification {

@@ -59,3 +59,8 @@
     });
   }
 </script>
+
+<script id=set_capture_handle_config>
+  testing.expectEqual(undefined, navigator.mediaDevices.setCaptureHandleConfig());
+  testing.expectEqual(undefined, navigator.mediaDevices.setCaptureHandleConfig({ handle: 'x', permittedOrigins: ['*'] }));
+</script>

@@ -52,6 +52,29 @@
 }
 </script>
 
+<script id="attribute_name_case">
+  {
+    // Chrome's CSSOM attributes: camel-cased, Webkit-cased and lowercase
+    // dashed. Any other capital is an ordinary expando.
+    const style = document.createElement('div').style;
+    testing.expectEqual(true, 'ry' in style);
+    testing.expectEqual(true, 'animation' in style);
+    testing.expectEqual(true, 'range' in style);
+    testing.expectEqual(true, 'WebkitTransform' in style);
+    testing.expectEqual(true, 'webkitTransform' in style);
+    testing.expectEqual(true, 'background-color' in style);
+    testing.expectEqual(false, 'Ry' in style);
+    testing.expectEqual(false, 'Animation' in style);
+    testing.expectEqual(false, 'Range' in style);
+    testing.expectEqual(false, 'COLOR' in style);
+    testing.expectEqual(false, 'Background-color' in style);
+
+    style.Color = 'red';
+    testing.expectEqual('', style.color);
+    testing.expectEqual('red', style.Color);
+  }
+</script>
+
 <script id="cssText">
 {
   const div = $('#test-div');

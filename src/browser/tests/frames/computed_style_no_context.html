@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!--
+Chrome 155 computes no style for an element whose document has no browsing
+context: a removed iframe's, a DOMParser one's, a template's. Every value is
+the empty string and the declaration has no properties.
+-->
+
+<script id="computed_style_without_browsing_context">
+{
+  const read = (win, el) => {
+    el.style.color = 'HighlightText';
+    const cs = win.getComputedStyle(el);
+    return [cs.color, cs.display, cs.getPropertyValue('font-size'), cs.length];
+  };
+
+  const iframe = document.createElement('iframe');
+  document.documentElement.appendChild(iframe);
+  const win = iframe.contentWindow;
+  const doc = iframe.contentDocument;
+  const span = doc.createElement('span');
+  doc.body.appendChild(span);
+  const host = doc.createElement('div');
+  doc.body.appendChild(host);
+  const inShadow = doc.createElement('span');
+  host.attachShadow({ mode: 'closed' }).appendChild(inShadow);
+  testing.expectEqual(['rgb(255, 255, 255)', 'inline', '16px'], read(win, span).slice(0, 3));
+  testing.expectEqual('rgb(255, 255, 255)', read(window, inShadow)[0]);
+
+  iframe.remove();
+  testing.expectEqual(true, span.isConnected);
+  testing.expectEqual(['', '', '', 0], read(win, span));
+  testing.expectEqual(['', '', '', 0], read(window, span));
+  testing.expectEqual(['', '', '', 0], read(window, inShadow));
+
+  const parsed = new DOMParser().parseFromString('<span></span>', 'text/html');
+  testing.expectEqual(['', '', '', 0], read(window, parsed.querySelector('span')));
+
+  const template = document.createElement('template');
+  template.innerHTML = '<span></span>';
+  testing.expectEqual(['', '', '', 0], read(window, template.content.firstChild));
+}
+</script>

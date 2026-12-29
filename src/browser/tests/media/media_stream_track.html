@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!-- The expected values are Chrome 155's. -->
+<canvas id=c width=300 height=150></canvas>
+
+<script id=canvas_capture>
+{
+  const c = document.getElementById('c');
+  const s = c.captureStream();
+  testing.expectEqual(true, s instanceof MediaStream);
+  testing.expectEqual(true, s.active);
+  testing.expectEqual(1, s.getTracks().length);
+  testing.expectEqual(1, s.getVideoTracks().length);
+  testing.expectEqual(0, s.getAudioTracks().length);
+  const k = s.getTracks()[0];
+  testing.expectEqual('[object CanvasCaptureMediaStreamTrack]', Object.prototype.toString.call(k));
+  testing.expectEqual(true, k instanceof MediaStreamTrack);
+  testing.expectEqual(c, k.canvas);
+  testing.expectEqual('video', k.kind);
+  testing.expectEqual(88, k.label.length);
+  testing.expectEqual(true, /^[0-9a-f-]{36}$/.test(k.id));
+  testing.expectEqual(true, k.enabled);
+  testing.expectEqual(false, k.muted);
+  testing.expectEqual('live', k.readyState);
+  testing.expectEqual('', k.contentHint);
+  testing.expectEqual(null, k.stats);
+  testing.expectEqual(null, k.onended);
+  testing.expectEqual(null, k.getCaptureHandle());
+  testing.expectEqual(undefined, k.requestFrame());
+  testing.expectEqual(k, s.getTrackById(k.id));
+  testing.expectEqual(null, s.getTrackById('x'));
+  testing.expectEqual(false, s.getTracks() === s.getTracks());
+
+  testing.expectEqual(JSON.stringify({ aspectRatio: 2, deviceId: k.label, frameRate: 60, height: 150, resizeMode: 'none', width: 300 }), JSON.stringify(k.getSettings()));
+  testing.expectEqual(JSON.stringify({
+    aspectRatio: { max: 300, min: 1 / 150 }, deviceId: k.label, facingMode: [], frameRate: { max: 60, min: 0 },
+    height: { max: 150, min: 1 }, resizeMode: ['none', 'crop-and-scale'], width: { max: 300, min: 1 },
+  }), JSON.stringify(k.getCapabilities()));
+  testing.expectEqual('{}', JSON.stringify(k.getConstraints()));
+  testing.expectEqual(30, c.captureStream(30).getTracks()[0].getSettings().frameRate);
+  testing.expectError("NotSupportedError: Failed to execute 'captureStream' on 'HTMLCanvasElement': Given frame rate is not supported.", () => c.captureStream(-1));
+
+  const k2 = k.clone();
+  testing.expectEqual('[object CanvasCaptureMediaStreamTrack]', Object.prototype.toString.call(k2));
+  testing.expectEqual(k.label, k2.label);
+  testing.expectEqual(false, k.id === k2.id);
+  testing.expectEqual(c, k2.canvas);
+
+  const k3 = c.captureStream().getTracks()[0];
+  k3.enabled = false;
+  testing.expectEqual(false, k3.enabled);
+  k3.contentHint = 'motion';
+  k3.contentHint = 'speech';
+  testing.expectEqual('motion', k3.contentHint);
+  k3.stop();
+  testing.expectEqual('ended', k3.readyState);
+
+  testing.expectError('TypeError', () => new MediaStreamTrack());
+  testing.expectError('TypeError', () => new CanvasCaptureMediaStreamTrack());
+}
+</script>
+
+<script id=streams>
+{
+  const k = document.getElementById('c').captureStream().getTracks()[0];
+  const m = new MediaStream();
+  m.addTrack(k);
+  m.addTrack(k);
+  testing.expectEqual(1, m.getTracks().length);
+  testing.expectEqual(true, m.active);
+  const m2 = new MediaStream(m);
+  testing.expectEqual(k, m2.getTracks()[0]);
+  testing.expectEqual(false, m.id === m2.id);
+  testing.expectEqual(k, new MediaStream([k]).getTracks()[0]);
+  const m3 = m.clone();
+  testing.expectEqual(1, m3.getTracks().length);
+  testing.expectEqual(false, m3.getTracks()[0] === k);
+  m.removeTrack(k);
+  m.removeTrack(k);
+  testing.expectEqual(0, m.getTracks().length);
+  testing.expectEqual(false, m.active);
+  testing.expectError('TypeError', () => m.addTrack({}));
+  testing.expectError('TypeError', () => new MediaStream([{}]));
+}
+</script>
+
+<script id=apply_constraints type=module>
+  const state = await testing.async();
+  const k = document.getElementById('c').captureStream().getTracks()[0];
+  const result = await k.applyConstraints({ width: 100 });
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(undefined, result);
+    testing.expectEqual(100, k.getConstraints().width);
+  });
+</script>
+
+<script id=remote>
+{
+  const pc = new RTCPeerConnection();
+  const v = pc.addTransceiver('video').receiver.track;
+  testing.expectEqual('[object MediaStreamTrack]', Object.prototype.toString.call(v));
+  testing.expectEqual('video', v.kind);
+  testing.expectEqual('remote video', v.label);
+  testing.expectEqual(true, v.muted);
+  testing.expectEqual('live', v.readyState);
+  testing.expectEqual(JSON.stringify({ deviceId: v.getSettings().deviceId, resizeMode: 'none' }), JSON.stringify(v.getSettings()));
+  testing.expectEqual(36, v.getSettings().deviceId.length);
+  const a = pc.addTransceiver('audio').receiver.track;
+  testing.expectEqual('remote audio', a.label);
+  testing.expectEqual(16, a.getSettings().sampleSize);
+  testing.expectEqual('autoGainControl,deviceId,echoCancellation,noiseSuppression,sampleSize,voiceIsolation', Object.keys(a.getCapabilities()).join());
+  a.contentHint = 'music';
+  a.contentHint = 'motion';
+  testing.expectEqual('music', a.contentHint);
+  pc.close();
+}
+</script>

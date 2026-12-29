@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<style>.r { color: blue }</style>
+<div id=d style="width: 10px; color: red; --x: 5px"></div>
+<span id=s></span>
+
+<script>
+  function t(f) {
+    try {
+      const v = f();
+      if (v === null) return 'null';
+      if (v === undefined) return 'undefined';
+      if (typeof v === 'object') return Object.prototype.toString.call(v) + ' ' + (Array.isArray(v) ? JSON.stringify(v.map(String)) : String(v));
+      return typeof v + ' ' + String(v);
+    } catch (e) {
+      return e.name + ': ' + e.message;
+    }
+  }
+</script>
+
+<script id=attribute_style_map>
+  {
+    const e = document.getElementById('d');
+    const m = e.attributeStyleMap;
+    testing.expectTrue(m === e.attributeStyleMap);
+    testing.expectEqual('[object StylePropertyMap]', String(m));
+    testing.expectEqual(3, m.size);
+    testing.expectEqual(['width', 'color', '--x'], [...m.keys()]);
+    testing.expectEqual(['width=10px', 'color=red', '--x=5px'], [...m.entries()].map(([k, v]) => k + '=' + v.map(String).join('|')));
+    testing.expectEqual('[object CSSUnitValue] 10px', t(() => m.get('width')));
+    testing.expectEqual('[object CSSStyleValue] red', t(() => m.get('color')));
+    testing.expectEqual('[object CSSUnparsedValue] 5px', t(() => m.get('--x')));
+    testing.expectEqual('undefined', t(() => m.get('height')));
+    testing.expectEqual("TypeError: Failed to execute 'get' on 'StylePropertyMapReadOnly': Invalid propertyName: nope", t(() => m.get('nope')));
+    testing.expectEqual('[object Array] ["10px"]', t(() => m.getAll('width')));
+    testing.expectEqual([true, false], [m.has('width'), m.has('height')]);
+
+    m.set('height', CSS.px(5));
+    testing.expectEqual('5px', e.style.height);
+    m.set('height', '7em');
+    testing.expectEqual('7em', e.style.height);
+    testing.expectEqual("TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid type for property", t(() => m.set('height', 'red')));
+    testing.expectEqual("TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid propertyName: nope", t(() => m.set('nope', '1')));
+    testing.expectEqual("TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid type for property", t(() => m.set('height', 5)));
+    testing.expectEqual("TypeError: Failed to execute 'set' on 'StylePropertyMap': Invalid type for property", t(() => m.set('height')));
+    testing.expectEqual("TypeError: Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values", t(() => m.append('height', '1px')));
+    m.append('transition-duration', '1s', '2s');
+    testing.expectEqual('1s, 2s', e.style.transitionDuration);
+    testing.expectEqual('[object Array] ["1s","2s"]', t(() => m.getAll('transition-duration')));
+    m.delete('color');
+    testing.expectEqual('', e.style.color);
+    testing.expectEqual("TypeError: Failed to execute 'delete' on 'StylePropertyMap': Invalid property name: nope", t(() => m.delete('nope')));
+    m.clear();
+    testing.expectEqual(0, m.size);
+
+    e.style.cssText = 'opacity: 0.5; display: block; z-index: 3';
+    testing.expectEqual('opacity,display,z-index', [...m.keys()].join(','));
+    testing.expectEqual(['[object CSSUnitValue] 0.5', '[object CSSKeywordValue] block', '[object CSSUnitValue] 3'], [t(() => m.get('opacity')), t(() => m.get('display')), t(() => m.get('z-index'))]);
+    const seen = [];
+    m.forEach((v, k, map) => seen.push(k + ':' + v.length + ':' + (map === m)));
+    testing.expectEqual('opacity:1:true,display:1:true,z-index:1:true', seen.join(','));
+  }
+</script>
+
+<script id=computed_style_map>
+  {
+    const s = document.getElementById('s');
+    const c = s.computedStyleMap();
+    testing.expectTrue(c === s.computedStyleMap());
+    testing.expectTrue(Object.getPrototypeOf(c) === StylePropertyMapReadOnly.prototype);
+    testing.expectEqual(undefined, c.set);
+    testing.expectEqual(480, c.size);
+    testing.expectEqual(['accent-color', 'align-content', 'align-items'], [...c.keys()].slice(0, 3));
+    testing.expectEqual('-webkit-writing-mode', [...c.keys()].pop());
+    testing.expectEqual('[object CSSKeywordValue] inline', t(() => c.get('display')));
+    testing.expectEqual('[object CSSStyleValue] rgb(0, 0, 0)', t(() => c.get('color')));
+    testing.expectEqual('[object CSSUnitValue] 1', t(() => c.get('opacity')));
+    testing.expectEqual('[object CSSUnitValue] 16px', t(() => c.get('font-size')));
+    testing.expectEqual("TypeError: Failed to execute 'get' on 'StylePropertyMapReadOnly': Invalid propertyName: nope", t(() => c.get('nope')));
+    testing.expectEqual('undefined', t(() => c.get('--x')));
+    testing.expectEqual('[object Array] ["inline"]', t(() => c.getAll('display')));
+  }
+</script>
+
+<script id=rule_style_map>
+  {
+    const rule = document.styleSheets[0].cssRules[0];
+    testing.expectTrue(rule.styleMap === rule.styleMap);
+    testing.expectEqual('[object CSSStyleValue] blue', t(() => rule.styleMap.get('color')));
+    testing.expectEqual(1, rule.styleMap.size);
+    testing.expectEqual(['selectorText', 'style', 'styleMap', 'cssRules', 'deleteRule', 'insertRule', 'constructor'], Object.getOwnPropertyNames(CSSStyleRule.prototype));
+    testing.expectEqual('.r { color: blue; }', rule.cssText);
+  }
+</script>
+
+<script id=element_prototypes>
+  {
+    const own = (C, n) => Object.prototype.hasOwnProperty.call(C.prototype, n);
+    for (const n of ['style', 'dataset', 'focus', 'blur', 'offsetTop', 'offsetWidth', 'offsetParent', 'dir']) {
+      testing.expectFalse(own(Element, n), n);
+    }
+    for (const n of ['style', 'attributeStyleMap', 'dataset', 'focus', 'blur', 'offsetTop', 'offsetHeight', 'offsetParent', 'spellcheck', 'autocapitalize', 'editContext', 'virtualKeyboardPolicy', 'writingSuggestions', 'autocorrect', 'focusGroup', 'focusGroupStart']) {
+      testing.expectTrue(own(HTMLElement, n), n);
+    }
+    testing.expectFalse(own(HTMLElement, 'accessKeyLabel'));
+    for (const C of [SVGElement, MathMLElement]) {
+      for (const n of ['style', 'attributeStyleMap', 'dataset', 'nonce', 'autofocus', 'tabIndex', 'focus', 'blur', 'onclick', 'onpointerdown']) {
+        testing.expectTrue(own(C, n), C.name + '.' + n);
+      }
+      testing.expectFalse(own(C, 'offsetTop'));
+    }
+    testing.expectTrue(own(Element, 'computedStyleMap'));
+    testing.expectEqual('function', typeof Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight').get);
+
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    testing.expectEqual([-1, false, ''], [svg.tabIndex, svg.autofocus, svg.nonce]);
+    testing.expectEqual(0, document.createElementNS('http://www.w3.org/2000/svg', 'a').tabIndex);
+    testing.expectEqual('[object DOMStringMap]', String(svg.dataset));
+    let clicked = 0;
+    svg.onclick = () => clicked++;
+    svg.dispatchEvent(new Event('click'));
+    testing.expectEqual(1, clicked);
+  }
+</script>
+
+<script id=html_attributes>
+  {
+    const d = document.createElement('div');
+    testing.expectEqual([true, '', null, '', 'true', true, '', false], [d.spellcheck, d.autocapitalize, d.editContext, d.virtualKeyboardPolicy, d.writingSuggestions, d.autocorrect, String(d.focusGroup), d.focusGroupStart]);
+    const set = (n, v) => { const e = document.createElement('div'); e[n] = v; return [e[n], e.outerHTML]; };
+    testing.expectEqual([false, '<div spellcheck="false"></div>'], set('spellcheck', false));
+    testing.expectEqual(['sentences', '<div autocapitalize="on"></div>'], set('autocapitalize', 'on'));
+    testing.expectEqual(['none', '<div autocapitalize="off"></div>'], set('autocapitalize', 'off'));
+    testing.expectEqual(['words', '<div autocapitalize="WORDS"></div>'], set('autocapitalize', 'WORDS'));
+    testing.expectEqual(['sentences', '<div autocapitalize="bogus"></div>'], set('autocapitalize', 'bogus'));
+    testing.expectEqual(['manual', '<div virtualkeyboardpolicy="MANUAL"></div>'], set('virtualKeyboardPolicy', 'MANUAL'));
+    testing.expectEqual(['', '<div virtualkeyboardpolicy="bogus"></div>'], set('virtualKeyboardPolicy', 'bogus'));
+    testing.expectEqual(['false', '<div writingsuggestions="false"></div>'], set('writingSuggestions', false));
+    testing.expectEqual(['true', '<div writingsuggestions="bogus"></div>'], set('writingSuggestions', 'bogus'));
+    testing.expectEqual([false, '<div autocorrect="off"></div>'], set('autocorrect', false));
+    testing.expectEqual(['inline wrap', '<div focusgroup="inline wrap"></div>'], set('focusGroup', 'inline wrap').map(String));
+    testing.expectEqual([true, '<div focusgroupstart=""></div>'], set('focusGroupStart', true));
+    testing.expectError("TypeError: Failed to set the 'editContext' property on 'HTMLElement': Failed to convert value to 'EditContext'.", () => { d.editContext = 5; });
+  }
+</script>

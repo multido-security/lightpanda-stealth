@@ -17,17 +17,17 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
-const js = @import("../../js/js.zig");
 
 const Element = @import("../Element.zig");
 const Frame = @import("../../Frame.zig");
 const CSSStyleDeclaration = @import("CSSStyleDeclaration.zig");
-const properties = @import("../../css/properties.zig");
 
 const Allocator = std.mem.Allocator;
 
 const CSSStyleProperties = @This();
 
+// An element's, a rule's or a computed style's declarations. JS sees only
+// the CSSStyleDeclaration, as in Chrome, which has no CSSStyleProperties.
 pub const Proto = CSSStyleDeclaration;
 
 _proto: *CSSStyleDeclaration,
@@ -48,49 +48,10 @@ pub fn asCSSStyleDeclaration(self: *CSSStyleProperties) *CSSStyleDeclaration {
     return self._proto;
 }
 
-fn setNamed(self: *CSSStyleProperties, name: []const u8, value: js.Value, frame: *Frame) !void {
-    if (method_names.has(name)) {
-        return error.NotHandled;
-    }
-    const dash_case = try camelCaseToDashCase(frame.local_arena, name);
-    // `[LegacyNullToEmptyString] CSSOMString`: a JS null becomes "", which
-    // removes the declaration, instead of the string "null".
-    try self._proto.setProperty(dash_case, if (value.isNull()) "" else try value.toZig([]const u8), null, frame);
-}
-
-fn getNamed(self: *CSSStyleProperties, name: []const u8, frame: *Frame) ![]const u8 {
-    if (method_names.has(name)) {
-        return error.NotHandled;
-    }
-
-    const dash_case = try camelCaseToDashCase(frame.local_arena, name);
-
-    // Only apply vendor prefix filtering for camelCase access (no dashes in input)
-    // Bracket notation with dash-case (e.g., div.style['-moz-user-select']) should return the actual value
-    const is_camelcase_access = std.mem.findScalar(u8, name, '-') == null;
-    if (is_camelcase_access and std.mem.startsWith(u8, dash_case, "-")) {
-        // We only support -webkit-, other vendor prefixes return undefined for camelCase access
-        const is_webkit = std.mem.startsWith(u8, dash_case, "-webkit-");
-        const is_moz = std.mem.startsWith(u8, dash_case, "-moz-");
-        const is_ms = std.mem.startsWith(u8, dash_case, "-ms-");
-        const is_o = std.mem.startsWith(u8, dash_case, "-o-");
-
-        if ((is_moz or is_ms or is_o) and !is_webkit) {
-            return error.NotHandled;
-        }
-    }
-
-    const value = self._proto.getPropertyValue(dash_case, frame);
-
-    // Known properties read '' when not set, unknown ones are undefined (and
-    // so not `in` the declaration).
-    if (value.len == 0 and properties.isKnown(dash_case) == false) {
-        return error.NotHandled;
-    }
-    return value;
-}
-
-fn camelCaseToDashCase(allocator: Allocator, name: []const u8) ![]const u8 {
+// style[i]: the name of the i-th declared longhand, as item(i)
+/// A camelCase CSSOM attribute name's property: backgroundColor ->
+/// background-color, webkitTransform -> -webkit-transform.
+pub fn camelCaseToDashCase(allocator: Allocator, name: []const u8) ![]const u8 {
     if (name.len == 0) {
         return name;
     }
@@ -161,23 +122,5 @@ fn camelCaseToDashCase(allocator: Allocator, name: []const u8) ![]const u8 {
     return buf[0..write_pos];
 }
 
-const method_names = std.StaticStringMap(void).initComptime(.{
-    .{ "getPropertyValue", {} },
-    .{ "setProperty", {} },
-    .{ "removeProperty", {} },
-    .{ "getPropertyPriority", {} },
-    .{ "item", {} },
-    .{ "cssText", {} },
-    .{ "length", {} },
-});
-
-pub const JsApi = struct {
-    pub const bridge = js.Bridge(CSSStyleProperties);
-
-    pub const Meta = struct {
-        pub const name = "CSSStyleProperties";
-        pub var class_id: bridge.ClassId = undefined;
-    };
-
-    pub const @"[]" = bridge.namedIndexed(CSSStyleProperties.getNamed, CSSStyleProperties.setNamed, null, null, null, .{ .ce_reactions = true });
-};
+// At-rule descriptors (@font-face, @counter-style, @property, ...). Chrome has
+// attributes for them on every declaration, but on a style they stay ''.

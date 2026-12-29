@@ -41,6 +41,9 @@ _type: ?[]const u8 = null,
 _tcp_type: ?[]const u8 = null,
 _related_address: ?[]const u8 = null,
 _related_port: ?u16 = null,
+// The STUN or TURN server a gathered candidate came from, "" for a host
+// one; null for one a script made.
+_url: ?[]const u8 = null,
 
 pub const Init = struct {
     candidate: []const u8 = "",
@@ -104,9 +107,9 @@ fn parse(self: *RTCIceCandidate, candidate: []const u8) void {
             self._related_port = std.fmt.parseUnsigned(u16, value, 10) catch null;
         } else if (std.mem.eql(u8, key, "tcptype")) {
             self._tcp_type = value;
-        } else if (std.mem.eql(u8, key, "ufrag")) {
-            if (self._username_fragment == null) self._username_fragment = value;
         }
+        // Like Chrome, usernameFragment comes from the init dictionary only,
+        // never from the candidate's "ufrag".
     }
 }
 
@@ -153,18 +156,17 @@ fn getRelatedPort(self: *const RTCIceCandidate) ?u16 {
     return self._related_port;
 }
 
-fn toJSON(self: *const RTCIceCandidate) struct {
-    candidate: []const u8,
-    sdpMid: ?[]const u8,
-    sdpMLineIndex: ?u16,
-    usernameFragment: ?[]const u8,
-} {
-    return .{
-        .candidate = self._candidate,
-        .sdpMid = self._sdp_mid,
-        .sdpMLineIndex = self._sdp_m_line_index,
-        .usernameFragment = self._username_fragment,
-    };
+// As Chrome writes it: a missing sdpMid or usernameFragment is "", a missing
+// sdpMLineIndex is left out.
+fn toJSON(self: *const RTCIceCandidate, exec: *const Execution) !js.Object {
+    const result = exec.js.local.?.newObject();
+    _ = try result.set("candidate", self._candidate, .{});
+    _ = try result.set("sdpMid", self._sdp_mid orelse "", .{});
+    if (self._sdp_m_line_index) |index| {
+        _ = try result.set("sdpMLineIndex", index, .{});
+    }
+    _ = try result.set("usernameFragment", self._username_fragment orelse "", .{});
+    return result;
 }
 
 pub const JsApi = struct {
@@ -190,5 +192,15 @@ pub const JsApi = struct {
     pub const relatedAddress = bridge.accessor(RTCIceCandidate.getRelatedAddress, null, .{});
     pub const relatedPort = bridge.accessor(RTCIceCandidate.getRelatedPort, null, .{});
     pub const usernameFragment = bridge.accessor(RTCIceCandidate.getUsernameFragment, null, .{});
+    // Set only on a relay candidate gathered from a TURN server, which there
+    // never is here.
+    pub const relayProtocol = bridge.accessor(none, null, .{});
+    pub const url = bridge.accessor(getUrl, null, .{});
+    fn getUrl(self: *const RTCIceCandidate) ?[]const u8 {
+        return self._url;
+    }
+    fn none(_: *const RTCIceCandidate) ?[]const u8 {
+        return null;
+    }
     pub const toJSON = bridge.function(RTCIceCandidate.toJSON, .{});
 };

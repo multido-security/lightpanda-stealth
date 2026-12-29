@@ -105,9 +105,9 @@ pub const JsApi = struct {
 
     pub const media = bridge.accessor(MediaQueryList.getMedia, null, .{});
     pub const matches = bridge.accessor(MediaQueryList.getMatches, null, .{});
-    pub const addListener = bridge.function(MediaQueryList.addListener, .{});
-    pub const removeListener = bridge.function(MediaQueryList.removeListener, .{});
     pub const onchange = EventTarget.handlerAccessor(MediaQueryList, "change");
+    pub const addListener = bridge.function(MediaQueryList.addListener, .{ .length = 1 });
+    pub const removeListener = bridge.function(MediaQueryList.removeListener, .{ .length = 1 });
 };
 
 const testing = @import("../../../testing.zig");

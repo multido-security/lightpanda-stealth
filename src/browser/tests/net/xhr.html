@@ -862,3 +862,13 @@ handler runs, abort() cancels the re-send and no load is delivered.
     testing.expectEqual('content-length: 100\r\ncontent-type: text/html; charset=utf-8\r\n', req.getAllResponseHeaders());
   }
 </script>
+
+<script id=set_private_token>
+{
+  const x = new XMLHttpRequest();
+  testing.expectEqual(1, XMLHttpRequest.prototype.setPrivateToken.length);
+  testing.expectError('TypeError', () => x.setPrivateToken());
+  testing.expectError('TypeError', () => x.setPrivateToken({}));
+  testing.expectError('InvalidStateError', () => x.setPrivateToken({ version: 1, operation: 'token-request' }));
+}
+</script>

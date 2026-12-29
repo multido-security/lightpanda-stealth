@@ -105,6 +105,9 @@ fn getCustomError(self: *const ValidityState) bool {
     if (self._owner.is(Select)) |select| return select.hasCustomValidity();
     if (self._owner.is(TextArea)) |textarea| return textarea.hasCustomValidity();
     if (self._owner.is(Button)) |button| return button.hasCustomValidity();
+    if (self._owner.is(@import("Object.zig"))) |object| return object.hasCustomValidity();
+    if (self._owner.is(@import("FieldSet.zig"))) |fieldset| return fieldset.hasCustomValidity();
+    if (self._owner.is(@import("Output.zig"))) |output| return output.hasCustomValidity();
     return false;
 }
 

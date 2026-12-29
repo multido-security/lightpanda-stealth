@@ -20,6 +20,8 @@
 // modules/webaudio/periodic_wave.cc (Copyright (C) 2012 Google Inc., BSD
 // license). Each table holds one period; table `r` drops the partials that
 // would alias for fundamentals in pitch range `r` (three ranges per octave).
+// The inverse FFT is Chrome 155's own (RustFFT, src/rust/webaudio), so the
+// tables, and the oscillator samples a fingerprint hashes, are Chrome's.
 
 const std = @import("std");
 const math = @import("math.zig");
@@ -70,8 +72,15 @@ pub fn initCoefficients(allocator: Allocator, sample_rate: f32, real: ?[]const f
     const components: u32 = @intCast(@min(imag.len, half));
 
     const tables = try allocator.alloc([]const f32, number_of_ranges);
-    const work = try allocator.alloc(Complex, size);
-    defer allocator.free(work);
+    const fft = InverseFft.init(size) orelse return error.OutOfMemory;
+    defer fft.deinit();
+    const bins_real = try allocator.alloc(f32, half);
+    defer allocator.free(bins_real);
+    const bins_imag = try allocator.alloc(f32, half);
+    defer allocator.free(bins_imag);
+    // The bins are scaled by the size, which the inverse FFT divides out, and
+    // conjugated, for the transform's sign.
+    const scale: f32 = @floatFromInt(size);
 
     var normalization: f32 = 0.5;
     var previous_cutoff: ?u32 = null;
@@ -84,21 +93,19 @@ pub fn initCoefficients(allocator: Allocator, sample_rate: f32, real: ?[]const f
         }
         previous_cutoff = cutoff;
 
-        @memset(work, .{ .re = 0, .im = 0 });
-        for (1..cutoff) |k| {
-            const a: f64 = if (real) |r| r[k] else 0;
-            const b: f64 = imag[k];
-            work[k] = .{ .re = a, .im = -b };
-            work[size - k] = .{ .re = a, .im = b };
+        // As Blink: every given bin scaled (a zero sine term becomes -0),
+        // then the culled ones, DC and the packed Nyquist set to +0.
+        for (0..components) |k| {
+            bins_real[k] = (if (real) |r| r[k] else 0) * scale;
+            bins_imag[k] = imag[k] * -scale;
         }
-        inverseFft(work);
+        @memset(bins_real[cutoff..], 0);
+        @memset(bins_imag[cutoff..], 0);
+        bins_real[0] = 0;
+        bins_imag[0] = 0;
 
         const table = try allocator.alloc(f32, size);
-        for (table, work) |*t, w| {
-            // x[n] = 2 * sum(a cos + b sin); the default (unnormalized)
-            // scale of 0.5 leaves the sum the spec defines.
-            t.* = @floatCast(w.re);
-        }
+        fft.run(bins_real, bins_imag, table);
         if (range == 0 and disable_normalization == false) {
             var max: f32 = 0;
             for (table) |t| max = @max(max, @abs(t));
@@ -157,43 +164,32 @@ pub fn waveData(self: *const PeriodicWave, fundamental: f32) WaveData {
     };
 }
 
-const Complex = struct { re: f64, im: f64 };
+// Blink's FFTFrame::DoInverseFFT for one size (src/rust/webaudio/lib.rs).
+const InverseFft = opaque {
+    extern "c" fn lp_webaudio_inverse_fft_new(size: usize) ?*InverseFft;
+    extern "c" fn lp_webaudio_inverse_fft_free(fft: *InverseFft) void;
+    extern "c" fn lp_webaudio_inverse_fft(fft: *InverseFft, real: [*]const f32, imag: [*]const f32, out: [*]f32) void;
+    extern "c" fn lp_webaudio_fft_kernels() u8;
 
-// In-place radix-2 inverse DFT, unscaled: x[n] = sum X[k] e^(2 pi i k n / N).
-fn inverseFft(data: []Complex) void {
-    const n = data.len;
-    std.debug.assert(std.math.isPowerOfTwo(n));
-
-    var j: usize = 0;
-    for (1..n) |i| {
-        var bit = n >> 1;
-        while (j & bit != 0) : (bit >>= 1) {
-            j ^= bit;
-        }
-        j |= bit;
-        if (i < j) {
-            std.mem.swap(Complex, &data[i], &data[j]);
-        }
+    fn init(size: u32) ?*InverseFft {
+        return lp_webaudio_inverse_fft_new(size);
     }
 
-    var len: usize = 2;
-    while (len <= n) : (len <<= 1) {
-        const angle = 2 * std.math.pi / @as(f64, @floatFromInt(len));
-        const half = len / 2;
-        var start: usize = 0;
-        while (start < n) : (start += len) {
-            for (0..half) |k| {
-                const theta = angle * @as(f64, @floatFromInt(k));
-                const w: Complex = .{ .re = @cos(theta), .im = @sin(theta) };
-                const a = data[start + k];
-                const b = data[start + k + half];
-                const t: Complex = .{ .re = b.re * w.re - b.im * w.im, .im = b.re * w.im + b.im * w.re };
-                data[start + k] = .{ .re = a.re + t.re, .im = a.im + t.im };
-                data[start + k + half] = .{ .re = a.re - t.re, .im = a.im - t.im };
-            }
-        }
+    fn deinit(self: *InverseFft) void {
+        lp_webaudio_inverse_fft_free(self);
     }
-}
+
+    // RustFFT's AVX and FMA kernels, which most desktops' Chrome uses.
+    fn avx() bool {
+        return lp_webaudio_fft_kernels() == 2;
+    }
+
+    // `real` and `imag` hold size / 2 bins; `out` gets size samples.
+    fn run(self: *InverseFft, real: []const f32, imag: []const f32, out: []f32) void {
+        std.debug.assert(real.len == imag.len and out.len == 2 * real.len);
+        lp_webaudio_inverse_fft(self, real.ptr, imag.ptr, out.ptr);
+    }
+};
 
 const testing = std.testing;
 test "PeriodicWave: sine table is a normalized sine" {
@@ -208,4 +204,30 @@ test "PeriodicWave: sine table is a normalized sine" {
     try testing.expectApproxEqAbs(@as(f32, 0), table[0], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, 1), table[1024], 1e-6);
     try testing.expectApproxEqAbs(@as(f32, -1), table[3072], 1e-6);
+}
+
+test "PeriodicWave: oscillator samples are Chrome's" {
+    // RustFFT's other kernels round differently, as Chrome's do there.
+    if (InverseFft.avx() == false) return error.SkipZigTest;
+    const oscillator = @import("oscillator.zig");
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+
+    // Chrome 155's first samples of a fingerprint's 9998.123456 Hz oscillator.
+    const cases = .{
+        .{ 44100, Shape.triangle, [_]f32{ 0, 0.8020681738853455, 0.23385711014270782, -0.7338831424713135, -0.4478335678577423, 0.6033092737197876, 0.6237391233444214, -0.42144718766212463 } },
+        .{ 44100, Shape.sine, [_]f32{ 0, 0.9893162250518799, 0.28845253586769104, -0.905212938785553, -0.5523832440376282, 0.7441558241844177, 0.7693549990653992, -0.5198367238044739 } },
+        .{ 48000, Shape.triangle, [_]f32{ 0, 0.7830531597137451, 0.40570974349975586, -0.5728497505187988, -0.7025105953216553, 0.2088700830936432, 0.8107290267944336, 0.21117882430553436 } },
+    };
+    inline for (cases) |case| {
+        const sample_rate, const shape, const expected = case;
+        const wave = try initBasic(arena.allocator(), sample_rate, shape);
+        // A whole render quantum, as the node runs it: setting `frequency.value`
+        // schedules a setValueAtTime, so each frame has its phase increment.
+        const frequency: f32 = @floatCast(@as(f64, 9998.123456));
+        const increments: [128]f32 = @splat(frequency * wave.rate_scale);
+        var samples: [128]f32 = undefined;
+        _ = oscillator.processARate(&wave, &samples, 0, &increments);
+        try testing.expectEqualSlices(f32, &expected, samples[0..expected.len]);
+    }
 }

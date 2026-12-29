@@ -23,14 +23,26 @@ const js = @import("../../js/js.zig");
 const Frame = @import("../../Frame.zig");
 const color = @import("../../color.zig");
 const CssParser = @import("../../css/Parser.zig");
+const CSSRule = @import("CSSRule.zig");
 const properties = @import("../../css/properties.zig");
+const shorthands = @import("../../css/shorthands.zig");
+const keywords = @import("../../css/keywords.zig");
+const canonical = @import("../../css/canonical.zig");
+const font_family = @import("../../css/font_family.zig");
+const cssom_names = @import("../../css/cssom_names.zig");
+const CSSStyleProperties = @import("CSSStyleProperties.zig");
+const computed = @import("../../css/computed.zig");
+const computed_shorthands = @import("../../css/computed_shorthands.zig");
 const StyleManager = @import("../../StyleManager.zig");
 
 const Element = @import("../Element.zig");
+const Node = @import("../Node.zig");
+const ShadowRoot = @import("../ShadowRoot.zig");
 const DOMMatrixReadOnly = @import("../DOMMatrixReadOnly.zig");
 
 const String = lp.String;
 const Allocator = std.mem.Allocator;
+const Shorthand = shorthands.Shorthand;
 
 const CSSStyleDeclaration = @This();
 
@@ -38,6 +50,9 @@ _element: ?*Element = null,
 _properties: std.DoublyLinkedList = .{},
 _is_computed: bool = false,
 _syncing: bool = false,
+// A computed style's custom properties, and the page versions they're of.
+_customs: []const []const u8 = &.{},
+_customs_key: ?[3]usize = null,
 
 // Parse the element's existing style attribute into _properties so that
 // subsequent JS reads and writes see all CSS properties, not just newly
@@ -81,6 +96,10 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
     const wrapped = String.wrap(normalized);
     const value = self.propertyValue(normalized, wrapped, frame);
 
+    if (legacyBreakOf(property_name)) |legacy| {
+        return legacy.fromModern(value, self._is_computed);
+    }
+
     if (self._is_computed == false) {
         return value;
     }
@@ -92,11 +111,86 @@ pub fn getPropertyValue(self: *const CSSStyleDeclaration, property_name: []const
         return resolvedTransform(value, frame);
     }
 
+    if (comptime lp.build_config.api_trace) {
+        if (std.mem.eql(u8, normalized, "font-family")) self.traceAncestors(value);
+    }
+
     if (isColorProperty(normalized)) {
-        return computedColor(value, frame);
+        const resolved = computedColor(value, frame);
+        if (comptime lp.build_config.api_trace) self.traceColor("API-CS", normalized, resolved, frame);
+        return resolved;
     }
 
     return value;
+}
+
+/// -Dapi_trace: a computed font-family read, with the element's ancestors, to
+/// rebuild a cascade test outside Cloudflare.
+fn traceAncestors(self: *const CSSStyleDeclaration, value: []const u8) void {
+    var el = self._element orelse return;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    while (true) {
+        w.print("{s}#{s}.{s} < ", .{ el.getTagNameLower(), el.getId() orelse "", el.getClassName() orelse "" }) catch break;
+        el = el.asNode().parentElement() orelse break;
+    }
+    std.debug.print("API-FF {s}= {s}\n", .{ w.buffered(), value });
+}
+
+/// -Dapi_trace: each color a script reads from a computed style or writes to
+/// an inline one, every time, with the element it is of.
+// Inline style writes on SVG elements, with the start of their text: what the
+// challenge's SVG text test sets on each <text>.
+fn traceSvgStyle(self: *const CSSStyleDeclaration, property: []const u8, value: []const u8) void {
+    const el = self._element orelse return;
+    if (el._namespace != .svg) return;
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    @constCast(el).asNode().getTextContent(&w) catch {};
+    const text = w.buffered();
+    std.debug.print("API-STYLE {s} {s} = {s} | text={s}\n", .{ el.getTagNameLower(), property, value, text[0..@min(text.len, 16)] });
+}
+
+fn traceColor(self: *const CSSStyleDeclaration, comptime label: []const u8, property: []const u8, value: []const u8, frame: *Frame) void {
+    const el = self._element orelse return;
+    // Which document the element is in: a frame's current one, or one with
+    // no frame, and what the frame's iframe loads.
+    const doc = el.asConstNode().getDocument(frame);
+    var url: []const u8 = "-";
+    var current = false;
+    var src: []const u8 = "-";
+    var srcdoc = false;
+    if (doc._frame) |owner| {
+        url = owner.url;
+        current = owner.document == doc;
+        if (owner.iframe) |iframe| {
+            src = iframe.srcAttribute();
+            srcdoc = iframe.hasSrcdoc();
+        }
+    }
+    // The span's ancestors, across shadow roots, and what its tree ends in.
+    var chain_buf: [512]u8 = undefined;
+    var chain: std.Io.Writer = .fixed(&chain_buf);
+    var node: ?*Node = @constCast(el).asNode().parentNode();
+    var depth: usize = 0;
+    while (node) |n| : (depth += 1) {
+        if (depth > 12) break;
+        if (n.is(Element)) |e| {
+            const id: []const u8 = e.getId() orelse "";
+            const class: []const u8 = e.getClassName() orelse "";
+            chain.print("<{s}#{s}.{s}", .{ e.getTagNameLower(), id[0..@min(id.len, 8)], class[0..@min(class.len, 8)] }) catch break;
+            node = n.parentNode();
+        } else if (n.is(ShadowRoot)) |sr| {
+            chain.print("<#shadow({s})", .{@tagName(sr._mode)}) catch break;
+            node = sr.getHost().asNode();
+        } else {
+            chain.print("<{s}", .{@tagName(n._type)}) catch break;
+            break;
+        }
+    }
+    std.debug.print(label ++ " {s}.{s} {s} = {s} | frame={s} current={} src={s} srcdoc={} connected={} chain={s}\n", .{
+        el.getTagNameLower(), el.getClassName() orelse "", property, value, url, current, src[0..@min(src.len, 80)], srcdoc, el.asConstNode().isConnected(), chain.buffered(),
+    });
 }
 
 fn computedColor(value: []const u8, frame: *Frame) []const u8 {
@@ -110,188 +204,351 @@ fn computedColor(value: []const u8, frame: *Frame) []const u8 {
 }
 
 fn propertyValue(self: *const CSSStyleDeclaration, normalized: []const u8, wrapped: String, frame: *Frame) []const u8 {
-
-    // Computed styles must reflect stylesheet rules, not just the element's
-    // inline `style=` attribute. Limited to display/visibility — what aria
-    // tree builders (Playwright ariaSnapshot) consult on every element —
-    // pointer-events and text-transform, which innerText applies, and
-    // position, which offsetParent consults.
-    if (self._is_computed) {
-        if (self._element) |element| {
-            if (element.ownerFrame(frame)) |owner| {
-                const style_manager = &owner._style_manager;
-                if (wrapped.eql(comptime .wrap("display"))) {
-                    if (style_manager.hasDisplayNone(element)) {
-                        return "none";
-                    }
-                    if (style_manager.hasDisplayContents(element)) {
-                        return "contents";
-                    }
-                } else if (wrapped.eql(comptime .wrap("visibility"))) {
-                    if (style_manager.hasVisibilityHiddenInherited(element)) {
-                        return "hidden";
-                    }
-                } else if (wrapped.eqlSlice("pointer-events")) {
-                    if (style_manager.hasPointerEventsNone(element)) {
-                        return "none";
-                    }
-                } else if (wrapped.eqlSlice("text-transform")) {
-                    // Inherited: the nearest declaration up the tree wins.
-                    return style_manager.textTransform(element).keyword();
-                } else if (wrapped.eqlSlice("position")) {
-                    return style_manager.position(element).keyword();
-                }
-            }
-        }
-    }
-
-    if (self.declaredValue(wrapped, frame)) |value| {
-        return value;
-    }
-
-    // Only return default values for computed styles
     if (!self._is_computed) {
-        return "";
-    }
-    if (self._element) |element| {
-        if (element.ownerFrame(frame)) |owner| {
-            const style_manager = &owner._style_manager;
-
-            if (isCustomProperty(normalized)) {
-                return style_manager.customPropertyValue(element, wrapped) orelse "";
-            }
-
-            // Resolved in pixels, as the synthetic text metrics measure it.
-            if (wrapped.eql(comptime .wrap("font-size"))) {
-                return frame.local_arena.print("{d}px", .{style_manager.computedFontSize(element)}) catch "16px";
-            }
-
-            // Resolve inline `style=` declarations through the element's
-            // parsed inline style, so computed values match `el.style`. One
-            // an !important rule beats falls through to the values below.
-            if (style_manager.inlineStyleValue(element, wrapped)) |value| {
-                if (CssWideKeyword.parse(value) == null) {
-                    return value;
-                }
-            }
-
-            // Computed width/height must agree with the synthetic layout
-            // metrics. Returning "" makes measurement code see
-            // contradictory sizes — jQuery's "shrink text until it fits"
-            // loops then never terminate. jQuery's .width() reads this
-            // value, so it must also carry clientWidth's content fallback
-            // or append-until-wide marquee loops never terminate.
-            if (wrapped.eql(comptime .wrap("width"))) {
-                return resolvedDimension(element, .width, frame);
-            }
-            if (wrapped.eql(comptime .wrap("height"))) {
-                return resolvedDimension(element, .height, frame);
-            }
-            return inlineCascadedValue(style_manager, element, wrapped, owner);
-        }
+        return self.declaredValue(wrapped, frame) orelse "";
     }
     const element = self._element orelse return initialValue(wrapped);
-    return uaDefaultValue(element, wrapped) orelse initialValue(wrapped);
+    const owner = computingFrame(element, frame) orelse {
+        if (comptime lp.build_config.api_trace) {
+            if (isColorProperty(normalized)) self.traceColor("API-CS", normalized, "<no frame>", frame);
+        }
+        return "";
+    };
+    // Chrome computes no style outside the flat tree, though such a style
+    // still lists every property: an unslotted child of a shadow host, its
+    // subtree, a shadow tree inside it.
+    if (!element.asNode().isInFlatTree(owner)) {
+        if (comptime lp.build_config.api_trace) {
+            if (isColorProperty(normalized)) self.traceColor("API-CS", normalized, "<outside flat tree>", frame);
+        }
+        return "";
+    }
+    const style_manager = &owner._style_manager;
+
+    // What aria tree builders (Playwright ariaSnapshot) consult on every
+    // element, innerText applies and offsetParent consults, as the groups
+    // the layout uses resolve them.
+    if (wrapped.eql(comptime .wrap("display"))) {
+        if (style_manager.hasDisplayNone(element)) {
+            return "none";
+        }
+        if (style_manager.hasDisplayContents(element)) {
+            return "contents";
+        }
+    } else if (wrapped.eql(comptime .wrap("visibility"))) {
+        if (style_manager.hasVisibilityHiddenInherited(element)) {
+            return "hidden";
+        }
+    } else if (wrapped.eqlSlice("pointer-events")) {
+        if (style_manager.hasPointerEventsNone(element)) {
+            return "none";
+        }
+    } else if (wrapped.eqlSlice("text-transform")) {
+        // Inherited: the nearest declaration up the tree wins.
+        return style_manager.textTransform(element).keyword();
+    } else if (wrapped.eqlSlice("position")) {
+        return style_manager.position(element).keyword();
+    } else if (wrapped.eqlSlice("white-space")) {
+        return style_manager.whiteSpaceKeyword(element);
+    } else if (wrapped.eqlSlice("white-space-collapse")) {
+        const ws = style_manager.whiteSpace(element);
+        return if (!ws.collapse) "preserve" else if (ws.newlines) "preserve-breaks" else "collapse";
+    } else if (wrapped.eqlSlice("text-wrap-mode")) {
+        return if (style_manager.whiteSpace(element).wrap) "wrap" else "nowrap";
+    }
+
+    if (isCustomProperty(normalized)) {
+        return style_manager.customPropertyValue(element, wrapped) orelse "";
+    }
+
+    // -webkit-flex reads flex, ...
+    const name = computed_shorthands.alias(normalized) orelse normalized;
+
+    // Width and height resolve to the laid out box's.
+    const physical = computed.physical(name);
+    if (std.mem.eql(u8, physical, "width")) {
+        return resolvedDimension(element, .width, frame);
+    }
+    if (std.mem.eql(u8, physical, "height")) {
+        return resolvedDimension(element, .height, frame);
+    }
+
+    if (computed_shorthands.find(name)) |spec| {
+        return self.shorthandFromLonghands(style_manager, element, name, spec, frame);
+    }
+    if (shorthands.find(name)) |shorthand| {
+        return resolvedShorthand(style_manager, element, shorthand, owner);
+    }
+    if (computed.cascade_shorthands.get(name)) |longhands| {
+        return resolvedCascadeShorthand(style_manager, element, name, longhands, owner);
+    }
+    if (std.mem.eql(u8, physical, "display")) {
+        return computedDisplay(style_manager, element, owner);
+    }
+    if (std.mem.eql(u8, physical, "transform-origin") or std.mem.eql(u8, physical, "perspective-origin")) {
+        return resolvedOrigin(style_manager, element, physical, frame);
+    }
+    if (std.mem.eql(u8, physical, "background-position-x")) {
+        return backgroundPositionAxis(style_manager, element, .x, frame);
+    }
+    if (std.mem.eql(u8, physical, "background-position-y")) {
+        return backgroundPositionAxis(style_manager, element, .y, frame);
+    }
+    return resolvedLonghand(style_manager, element, physical, owner);
 }
 
-const CssWideKeyword = enum {
-    initial,
-    inherit,
-    unset,
-    revert,
-
-    fn parse(value: []const u8) ?CssWideKeyword {
-        const map = std.StaticStringMap(CssWideKeyword).initComptime(.{
-            .{ "initial", .initial },
-            .{ "inherit", .inherit },
-            .{ "unset", .unset },
-            .{ "revert", .revert },
-            .{ "revert-layer", .revert },
-        });
-        var buf: [16]u8 = undefined;
-        if (value.len > buf.len) {
-            return null;
+/// A shorthand Chrome writes from its longhands' resolved values, unless it
+/// was declared whole (kept as one value, when we don't expand it).
+fn shorthandFromLonghands(self: *const CSSStyleDeclaration, style_manager: *StyleManager, element: *Element, name: []const u8, spec: computed_shorthands.Spec, frame: *Frame) []const u8 {
+    if (shorthands.find(name) == null) {
+        const declared = style_manager.computedValue(element, name);
+        if (declared.len > 0) {
+            return declared;
         }
-        return map.get(std.ascii.lowerString(&buf, value));
     }
-};
-
-/// The computed value inline styles
-fn inlineCascadedValue(style_manager: *StyleManager, element: *Element, name: String, frame: *Frame) []const u8 {
-    const inherited = if (properties.get(name.str())) |p| p.inherited else false;
-    var current = element;
-    while (true) {
-        // Nothing declared reads like `revert`: the UA default, or else what
-        // the property does by default.
-        const keyword: CssWideKeyword = blk: {
-            const value = style_manager.inlineStyleValue(current, name) orelse break :blk .revert;
-            break :blk CssWideKeyword.parse(value) orelse return value;
-        };
-        switch (keyword) {
-            .initial => return initialValue(name),
-            .inherit => {},
-            .unset => if (inherited == false) return initialValue(name),
-            .revert => {
-                if (uaDefaultValue(current, name)) |value| {
-                    return value;
-                }
-                if (inherited == false) {
-                    return initialValue(name);
-                }
-            },
-        }
-        current = current.asNode().flatTreeParentElement(frame) orelse return initialValue(name);
+    var values: [computed_shorthands.max_longhands][]const u8 = undefined;
+    for (spec.longhands, 0..) |longhand, i| {
+        values[i] = self.getPropertyValue(longhand, frame);
     }
+    return computed_shorthands.serialize(frame.local_arena, spec, values[0..spec.longhands.len]) catch "";
 }
 
-/// The value of a declared property, or null when it isn't declared. An axis
-/// shorthand reads as its longhands when both are present with the same
-/// priority, the way the CSSOM serializes a shorthand.
+/// transform-origin and perspective-origin in px of the border box, which is
+/// empty for an inline box; as computed for an element with no box.
+fn resolvedOrigin(style_manager: *StyleManager, element: *Element, name: []const u8, frame: *Frame) []const u8 {
+    const value = style_manager.computedValue(element, name);
+    const lo = element.laidOut(frame) orelse return value;
+    const b = lo.box;
+    const inline_box = b.kind == .inline_box or b.kind == .text or b.kind == .br;
+    const w: f64 = if (inline_box) 0 else @max(0, b.w);
+    const h: f64 = if (inline_box) 0 else @max(0, b.h);
+    return (computed_shorthands.resolveOrigin(frame.local_arena, value, w, h) catch null) orelse value;
+}
+
+/// background-position-x / -y: as declared, or from background-position;
+/// one item per background-image layer.
+fn backgroundPositionAxis(style_manager: *StyleManager, element: *Element, axis: computed_shorthands.Axis, frame: *Frame) []const u8 {
+    const layers = std.mem.count(u8, style_manager.computedValue(element, "background-image"), ", ") + 1;
+    const declared = style_manager.computedValue(element, if (axis == .x) "background-position-x" else "background-position-y");
+    if (declared.len > 0) {
+        var items = std.mem.splitSequence(u8, declared, ", ");
+        var end: usize = 0;
+        var n: usize = 0;
+        while (items.next()) |part| : (n += 1) {
+            if (n == layers) break;
+            end = @intFromPtr(part.ptr) - @intFromPtr(declared.ptr) + part.len;
+        }
+        return declared[0..end];
+    }
+    const position = style_manager.computedValue(element, "background-position");
+    return computed_shorthands.backgroundPositionAxis(frame.local_arena, position, axis, layers) catch "";
+}
+
+// The root, an out-of-flow or floated box and a flex or grid item are
+// blockified: an inline-level display computes to its block-level twin.
+fn computedDisplay(style_manager: *StyleManager, element: *Element, frame: *Frame) []const u8 {
+    const value = style_manager.computedValue(element, "display");
+    const blockified = blk: {
+        if (element.asNode().parentNode()) |parent| {
+            if (parent._type == .document) break :blk true;
+        }
+        const position = style_manager.position(element);
+        if (position == .absolute or position == .fixed) break :blk true;
+        if (!std.mem.eql(u8, style_manager.computedValue(element, "float"), "none")) break :blk true;
+        const parent = element.asNode().flatTreeParentElement(frame) orelse break :blk false;
+        const parent_display = style_manager.computedValue(parent, "display");
+        inline for (.{ "flex", "inline-flex", "grid", "inline-grid" }) |d| {
+            if (std.mem.eql(u8, parent_display, d)) break :blk true;
+        }
+        break :blk false;
+    };
+    if (!blockified) {
+        return value;
+    }
+    const map: std.StaticStringMap([]const u8) = .initComptime(.{
+        .{ "inline", "block" },
+        .{ "inline-block", "block" },
+        .{ "contents", "block" },
+        .{ "run-in", "block" },
+        .{ "inline-flex", "flex" },
+        .{ "inline-grid", "grid" },
+        .{ "inline-table", "table" },
+        .{ "table-row-group", "block" },
+        .{ "table-column", "block" },
+        .{ "table-column-group", "block" },
+        .{ "table-header-group", "block" },
+        .{ "table-footer-group", "block" },
+        .{ "table-row", "block" },
+        .{ "table-cell", "block" },
+        .{ "table-caption", "block" },
+        .{ "ruby", "block" },
+    });
+    return map.get(value) orelse value;
+}
+
+/// The resolved value getComputedStyle reports: the computed value, with
+/// the used one where Chrome gives it (offsets of a relative box, margins
+/// and paddings against the containing block, line-height in px).
+fn resolvedLonghand(style_manager: *StyleManager, element: *Element, name: []const u8, frame: *Frame) []const u8 {
+    const value = style_manager.computedValue(element, name);
+    if (std.mem.eql(u8, name, "line-height")) {
+        if (shorthands.parseDimension(value)) |dim| {
+            if (dim.unit.len == 0) {
+                return printPx(frame, dim.value * style_manager.computedFontSize(element));
+            }
+        }
+        return value;
+    }
+    if (offsetOpposite(name)) |opposite| {
+        if (style_manager.position(element) != .relative) {
+            return value;
+        }
+        // A relative box moves by top and left; bottom and right follow them
+        const leads = std.mem.eql(u8, name, "top") or std.mem.eql(u8, name, "left");
+        const other = style_manager.computedValue(element, opposite);
+        if (leads) {
+            if (!std.mem.eql(u8, value, "auto")) return value;
+            if (std.mem.eql(u8, other, "auto")) return "0px";
+            return negateLength(frame, other);
+        }
+        if (!std.mem.eql(u8, other, "auto")) return negateLength(frame, other);
+        if (std.mem.eql(u8, value, "auto")) return "0px";
+        return value;
+    }
+    const is_margin = std.mem.startsWith(u8, name, "margin-");
+    if (is_margin or std.mem.startsWith(u8, name, "padding-")) {
+        if (std.mem.endsWith(u8, value, "%")) {
+            const percent = std.fmt.parseFloat(f64, value[0 .. value.len - 1]) catch return value;
+            return printPx(frame, percent / 100 * containingWidth(style_manager, element, frame));
+        }
+        if (is_margin and std.mem.eql(u8, value, "auto")) {
+            return printPx(frame, usedAutoMargin(style_manager, element, name, frame));
+        }
+    }
+    if (std.mem.startsWith(u8, name, "corner-") and std.mem.endsWith(u8, name, "-shape")) {
+        return computed_shorthands.cornerShape(value);
+    }
+    return value;
+}
+
+fn offsetOpposite(name: []const u8) ?[]const u8 {
+    const map: std.StaticStringMap([]const u8) = .initComptime(.{
+        .{ "top", "bottom" },
+        .{ "bottom", "top" },
+        .{ "left", "right" },
+        .{ "right", "left" },
+    });
+    return map.get(name);
+}
+
+fn negateLength(frame: *Frame, value: []const u8) []const u8 {
+    const dim = shorthands.parseDimension(value) orelse return value;
+    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+    writeCssNumber(&buf.writer, -dim.value) catch return value;
+    buf.writer.writeAll(dim.unit) catch return value;
+    return buf.written();
+}
+
+fn printPx(frame: *Frame, px: f64) []const u8 {
+    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+    writeCssNumber(&buf.writer, px) catch return "0px";
+    buf.writer.writeAll("px") catch return "0px";
+    return buf.written();
+}
+
+fn containingWidth(style_manager: *StyleManager, element: *Element, frame: *Frame) f64 {
+    const block = style_manager.containingBlock(element) orelse return @floatFromInt(frame.page.getViewport().width);
+    return block.boxAxis(frame, .width);
+}
+
+// An auto margin as the synthetic layout uses it: a block's horizontal auto
+// margins share what its width leaves of the containing block.
+fn usedAutoMargin(style_manager: *StyleManager, element: *Element, name: []const u8, frame: *Frame) f64 {
+    const horizontal = std.mem.eql(u8, name, "margin-left") or std.mem.eql(u8, name, "margin-right");
+    if (!horizontal or !style_manager.isBlockLevel(element) or !element.isVisible(frame)) {
+        return 0;
+    }
+    const other_name = if (std.mem.eql(u8, name, "margin-left")) "margin-right" else "margin-left";
+    const other = style_manager.computedValue(element, other_name);
+    const free = containingWidth(style_manager, element, frame) - element.boxAxis(frame, .width);
+    if (std.mem.eql(u8, other, "auto")) {
+        return @max(0, free / 2);
+    }
+    const other_px = blk: {
+        const dim = shorthands.parseDimension(other) orelse break :blk 0;
+        break :blk if (std.mem.eql(u8, dim.unit, "px")) dim.value else 0;
+    };
+    return @max(0, free - other_px);
+}
+
+// background, font, transition, animation
+fn resolvedCascadeShorthand(style_manager: *StyleManager, element: *Element, name: []const u8, longhands: []const []const u8, frame: *Frame) []const u8 {
+    if (std.mem.eql(u8, name, "background")) {
+        // What Chrome gives for a single layer of nothing but a color and an
+        // image; the other longhands aren't computed
+        const image = style_manager.computedValue(element, "background-image");
+        const repeat = style_manager.computedValue(element, "background-repeat");
+        if (std.mem.findScalar(u8, repeat, ',') != null) {
+            return "";
+        }
+        const background_color = computedColor(resolvedLonghand(style_manager, element, "background-color", frame), frame);
+        return frame.local_arena.print("{s} {s} {s} scroll 0% 0% / auto padding-box border-box", .{ background_color, image, repeat }) catch "";
+    }
+    var values: [8][]const u8 = undefined;
+    for (longhands, 0..) |longhand, i| {
+        values[i] = resolvedLonghand(style_manager, element, longhand, frame);
+    }
+    return computed.serializeCascadeShorthand(frame.local_arena, name, values[0..longhands.len]) catch "";
+}
+
+/// A shorthand from its longhands' resolved values; "" when they have no
+/// shorthand form (border with sides that differ).
+fn resolvedShorthand(style_manager: *StyleManager, element: *Element, shorthand: *const Shorthand, frame: *Frame) []const u8 {
+    var values: [shorthands.MAX_LONGHANDS][]const u8 = undefined;
+    for (shorthand.longhands, 0..) |longhand, i| {
+        const physical = computed.physical(longhand);
+        values[i] = if (isColorProperty(physical))
+            computedColor(resolvedLonghand(style_manager, element, physical, frame), frame)
+        else
+            resolvedLonghand(style_manager, element, physical, frame);
+    }
+    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+    const ok = shorthands.serialize(shorthand, values[0..shorthand.longhands.len], .computed, &buf.writer) catch return "";
+    return if (ok) buf.written() else "";
+}
+
+/// The value of a declared property, or null when it isn't declared. The
+/// block stores only longhands: a shorthand reads as its longhands when they
+/// are all present with the same priority and have a shorthand form, the way
+/// the CSSOM serializes a shorthand.
 pub fn declaredValue(self: *const CSSStyleDeclaration, name: String, frame: *Frame) ?[]const u8 {
-    if (CssParser.axisShorthand(name.str())) |shorthand| {
-        const x = self.findProperty(.wrap(shorthand.x)) orelse return null;
-        const pair = self.axisPair(x) orelse return null;
+    if (shorthands.find(name.str())) |shorthand| {
         var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-        pair.formatValue(&buf.writer) catch return null;
-        return buf.written();
+        const ok = self.serializeShorthand(shorthand, &buf.writer) catch return null;
+        return if (ok) buf.written() else null;
     }
     const prop = self.findProperty(name) orelse return null;
-    return prop._value.str();
+    return prop.valueText();
 }
 
-/// Both longhands of an axis shorthand, declared with the same priority: the
-/// pair reads and serializes as the shorthand.
-const AxisPair = struct {
-    name: []const u8,
-    x: *const Property,
-    y: *const Property,
-
-    fn formatValue(self: AxisPair, writer: *std.Io.Writer) !void {
-        try self.x._value.format(writer);
-        if (!self.x._value.eql(self.y._value)) {
-            try writer.writeByte(' ');
-            try self.y._value.format(writer);
-        }
+/// The shorthand's value from the longhands declared here; false, with
+/// nothing written, when they don't make one.
+fn serializeShorthand(self: *const CSSStyleDeclaration, shorthand: *const Shorthand, writer: *std.Io.Writer) !bool {
+    var declared: [shorthands.MAX_LONGHANDS]?shorthands.Declared = undefined;
+    for (shorthand.longhands, 0..) |longhand, i| {
+        const prop = self.findProperty(.wrap(longhand)) orelse return false;
+        declared[i] = .{ .value = prop._value.str(), .important = prop._important, .pending = prop._pending };
     }
+    return shorthands.serializeDeclared(shorthand, declared[0..shorthand.longhands.len], writer);
+}
 
-    fn format(self: AxisPair, writer: *std.Io.Writer) !void {
-        try writer.writeAll(self.name);
-        try writer.writeAll(": ");
-        try self.formatValue(writer);
-        try formatDeclarationEnd(self.x._important, writer);
+/// Whether every longhand of the shorthand is declared !important.
+fn shorthandImportant(self: *const CSSStyleDeclaration, shorthand: *const Shorthand) bool {
+    for (shorthand.longhands) |longhand| {
+        const prop = self.findProperty(.wrap(longhand)) orelse return false;
+        if (!prop._important) return false;
     }
-};
-
-/// The pair `prop` belongs to, when it is an axis longhand and the other is
-/// declared with the same priority.
-fn axisPair(self: *const CSSStyleDeclaration, prop: *const Property) ?AxisPair {
-    const longhand = CssParser.axisLonghand(prop._name.str()) orelse return null;
-    const partner = self.findProperty(.wrap(longhand.partner())) orelse return null;
-    if (partner._important != prop._important) {
-        return null;
-    }
-    const name = longhand.shorthand.name;
-    return if (longhand.is_x) .{ .name = name, .x = prop, .y = partner } else .{ .name = name, .x = partner, .y = prop };
+    return true;
 }
 
 // "none", or the transform list collapsed into one matrix() / matrix3d(),
@@ -312,7 +569,10 @@ fn resolvedTransform(value: []const u8, frame: *Frame) []const u8 {
     writer.writeAll(if (is_2d) "matrix(" else "matrix3d(") catch return "none";
     for (components, 0..) |c, i| {
         if (i > 0) writer.writeAll(", ") catch return "none";
-        writeCssNumber(writer, m[c]) catch return "none";
+        // Chrome takes the sine and cosine of a multiple of 90deg exactly:
+        // rotate(90deg) is matrix(0, 1, -1, 0, 0, 0)
+        const v = if (@abs(m[c]) < 1e-15) 0 else m[c];
+        writeCssNumber(writer, v) catch return "none";
     }
     writer.writeByte(')') catch return "none";
     return buf.written();
@@ -320,42 +580,27 @@ fn resolvedTransform(value: []const u8, frame: *Frame) []const u8 {
 
 // Six significant digits with trailing zeros dropped, as Chrome serializes
 // computed numbers (JS toPrecision(6), trimmed): 0.707107, 6.12323e-17.
-fn writeCssNumber(writer: *std.Io.Writer, value: f64) !void {
-    if (value == 0 or !std.math.isFinite(value)) {
-        return writer.writeAll("0");
-    }
-    const exponent: i32 = @intFromFloat(@floor(std.math.log10(@abs(value))));
-    var tmp: [64]u8 = undefined;
-    if (exponent < -6 or exponent >= 6) {
-        const str = try std.fmt.bufPrint(&tmp, "{e:.5}", .{value});
-        const e_index = std.mem.indexOfScalar(u8, str, 'e').?;
-        try writer.writeAll(trimFraction(str[0..e_index]));
-        try writer.writeByte('e');
-        const exp_str = str[e_index + 1 ..];
-        if (exp_str[0] != '-') try writer.writeByte('+');
-        return writer.writeAll(exp_str);
-    }
-    const decimals: usize = @intCast(5 - exponent);
-    const str = try std.fmt.bufPrint(&tmp, "{d:.[1]}", .{ value, decimals });
-    const trimmed = trimFraction(str);
-    // a value that rounds to zero at this precision has no sign
-    try writer.writeAll(if (std.mem.eql(u8, trimmed, "-0")) "0" else trimmed);
-}
+const writeCssNumber = shorthands.writeNumber;
 
-fn trimFraction(str: []const u8) []const u8 {
-    if (std.mem.indexOfScalar(u8, str, '.') == null) return str;
-    return std.mem.trimEnd(u8, std.mem.trimEnd(u8, str, "0"), ".");
-}
-
+/// The resolved width or height: the used size of the box (its border box
+/// under box-sizing: border-box), "auto" for an inline box, and the
+/// computed value for an element without a box.
 fn resolvedDimension(element: *Element, dimension: enum { width, height }, frame: *Frame) []const u8 {
-    if (!element.isVisible(frame)) {
-        return "auto";
-    }
-    const value = switch (dimension) {
-        .width => element.boxAxis(frame, .width),
-        .height => element.boxAxis(frame, .height),
+    const lo = element.laidOut(frame) orelse {
+        const owner = element.ownerFrame(frame) orelse return "auto";
+        const name = if (dimension == .width) "width" else "height";
+        return owner._style_manager.computedValue(element, name);
     };
-    return frame.local_arena.print("{d}px", .{value}) catch "auto";
+    const b = lo.box;
+    if (b.kind == .inline_box or b.kind == .text or b.kind == .br) return "auto";
+    const value = switch (dimension) {
+        .width => if (b.style.border_box) b.w else b.w - b.horizontalEdges(),
+        .height => if (b.style.border_box) b.h else b.h - b.verticalEdges(),
+    };
+    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+    writeCssNumber(&buf.writer, @max(0, value)) catch return "auto";
+    buf.writer.writeAll("px") catch return "auto";
+    return buf.written();
 }
 
 pub fn getPropertyPriority(self: *const CSSStyleDeclaration, property_name: []const u8, frame: *Frame) []const u8 {
@@ -364,11 +609,10 @@ pub fn getPropertyPriority(self: *const CSSStyleDeclaration, property_name: []co
 }
 
 /// Whether a declared property is !important; false when it isn't declared.
+/// A shorthand is when all its longhands are.
 pub fn declaredImportant(self: *const CSSStyleDeclaration, name: String) bool {
-    if (CssParser.axisShorthand(name.str())) |shorthand| {
-        const x = self.findProperty(.wrap(shorthand.x)) orelse return false;
-        const pair = self.axisPair(x) orelse return false;
-        return pair.x._important;
+    if (shorthands.find(name.str())) |shorthand| {
+        return self.shorthandImportant(shorthand);
     }
     const prop = self.findProperty(name) orelse return false;
     return prop._important;
@@ -376,7 +620,15 @@ pub fn declaredImportant(self: *const CSSStyleDeclaration, name: String) bool {
 
 pub fn setProperty(self: *CSSStyleDeclaration, property_name: []const u8, value: []const u8, priority_: ?[]const u8, frame: *Frame) !void {
     if (self._is_computed) {
-        return error.NoModificationAllowed;
+        return readOnly(property_name, frame);
+    }
+    if (comptime lp.build_config.api_trace) {
+        self.traceSvgStyle(property_name, value);
+        if (std.mem.indexOf(u8, property_name, "olor") != null) {
+            self.traceColor("API-SET", property_name, value, frame);
+            // what the script does with it: each call, for a while
+            if (value.len > 0) @import("../../js/Caller.zig").api_trace_burst.store(12, .monotonic);
+        }
     }
 
     // Validate priority
@@ -388,29 +640,23 @@ pub fn setProperty(self: *CSSStyleDeclaration, property_name: []const u8, value:
         break :blk true;
     } else false;
 
-    if (try self.setPropertyImpl(property_name, value, important, frame)) {
+    if (try self.setPropertyImpl(property_name, value, important, .set, frame)) {
         try self.syncStyleAttribute(frame);
     }
 }
 
 /// Apply one declaration parsed from a `style=` block. Unlike the imperative
 /// setProperty path, within a single declaration block a normal declaration must
-/// not override an earlier !important one (CSS cascade precedence).
+/// not override an earlier !important one (CSS cascade precedence), and a
+/// repeated property moves to where it was last declared.
 fn applyParsedDeclaration(self: *CSSStyleDeclaration, declaration: CssParser.Declaration, frame: *Frame) !void {
-    const normalized = normalizePropertyName(frame.local_arena, declaration.name);
-    if (CssParser.axisShorthand(normalized)) |shorthand| {
-        const values = CssParser.splitAxisPair(declaration.value) orelse return;
-        try self.applyParsedDeclaration(.{ .name = shorthand.x, .value = values.x, .important = declaration.important }, frame);
-        try self.applyParsedDeclaration(.{ .name = shorthand.y, .value = values.y, .important = declaration.important }, frame);
-        return;
-    }
-    if (!declaration.important) {
-        if (self.findProperty(.wrap(normalized))) |existing| {
-            if (existing._important) return;
-        }
-    }
-    _ = try self.setPropertyImpl(declaration.name, declaration.value, declaration.important, frame);
+    _ = try self.setPropertyImpl(declaration.name, declaration.value, declaration.important, .parse, frame);
 }
+
+// How a declaration lands in the block: setProperty updates a property where
+// it is; a parsed block moves it to the end, and a normal declaration there
+// doesn't replace an !important one.
+const SetMode = enum { set, parse };
 
 fn initOwnedString(allocator: Allocator, value: []const u8) !String {
     if (value.len <= 12) return String.wrap(value);
@@ -418,25 +664,59 @@ fn initOwnedString(allocator: Allocator, value: []const u8) !String {
     return String.wrap(try allocator.dupe(u8, value));
 }
 
-fn setPropertyImpl(self: *CSSStyleDeclaration, property_name: []const u8, value: []const u8, important: bool, frame: *Frame) !bool {
+fn setPropertyImpl(self: *CSSStyleDeclaration, property_name: []const u8, value: []const u8, important: bool, mode: SetMode, frame: *Frame) !bool {
     if (value.len == 0) {
         return (try self.removePropertyImpl(property_name, frame)) != null;
     }
+    // A script's value is a value alone: "150px !important" is invalid there,
+    // unlike in a declaration block, where the parser takes the priority off.
+    if (mode == .set and valueHasBang(value, isCustomProperty(property_name))) {
+        return false;
+    }
 
     const normalized = normalizePropertyName(frame.local_arena, property_name);
+    const opts: shorthands.Options = .{ .quirks = self.inQuirksMode(frame) };
+
+    // page-break-after: always sets break-after: page
+    if (legacyBreakOf(property_name)) |legacy| {
+        if (!shorthands.usesSubstitution(value) and shorthands.cssWideKeyword(std.mem.trim(u8, value, &std.ascii.whitespace)) == null) {
+            const modern = legacy.toModern(value) orelse return false;
+            return self.setPropertyImpl(normalized, modern, important, mode, frame);
+        }
+    }
+
+    // A shorthand sets its longhands; an invalid value sets none of them.
+    if (shorthands.find(normalized)) |shorthand| {
+        const expanded = try shorthands.expand(frame.local_arena, shorthand, value, opts) orelse return false;
+        const pending: ?*const Shorthand = if (expanded.pending) shorthand else null;
+        var changed = false;
+        for (expanded.names, 0..) |longhand, i| {
+            if (try self.setLonghand(longhand, expanded.values[i], important, pending, mode, frame)) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     // A declaration of a property we don't know is dropped, as in Chrome.
     if (isCustomProperty(normalized) == false and properties.isKnown(normalized) == false) {
         return false;
     }
-    if (CssParser.axisShorthand(normalized)) |shorthand| {
-        const values = CssParser.splitAxisPair(value) orelse return false;
-        const x = try self.setPropertyImpl(shorthand.x, values.x, important, frame);
-        const y = try self.setPropertyImpl(shorthand.y, values.y, important, frame);
-        return x or y;
+    // So is one of a keyword property with another keyword.
+    if (!shorthands.usesSubstitution(value) and shorthands.cssWideKeyword(std.mem.trim(u8, value, &std.ascii.whitespace)) == null) {
+        if (keywords.check(normalized, value) == false) {
+            return false;
+        }
     }
 
+    // The value Chrome computes with, when serializing rounds it.
+    var exact: ?[]const u8 = null;
     // Normalize the value for canonical serialization
     const normalized_value = blk: {
+        if (std.mem.eql(u8, normalized, "font-family") and !shorthands.usesSubstitution(value)) {
+            if (shorthands.cssWideKeyword(std.mem.trim(u8, value, &std.ascii.whitespace))) |kw| break :blk kw;
+            break :blk (try font_family.serialize(frame.local_arena, value)) orelse return false;
+        }
         if (isColorProperty(normalized)) {
             switch (color.parse(value)) {
                 // An invalid value leaves the declaration as it was.
@@ -449,34 +729,87 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, property_name: []const u8, value:
                 .unsupported => {},
             }
         }
-        break :blk try normalizePropertyValue(frame.local_arena, normalized, value);
+        switch (try canonical.value(frame.local_arena, normalized, value)) {
+            .invalid => return false,
+            .value => |v| {
+                if (std.mem.eql(u8, normalized, "transform")) {
+                    if (try canonical.exactTransform(frame.local_arena, value)) |e| {
+                        if (!std.mem.eql(u8, e, v)) exact = e;
+                    }
+                }
+                break :blk v;
+            },
+            .unchecked => {},
+        }
+        switch (try shorthands.parseLonghand(frame.local_arena, normalized, value, opts)) {
+            .invalid => return false,
+            .value => |v| break :blk v,
+            .unchecked => {},
+        }
+        const v = try normalizePropertyValue(frame.local_arena, normalized, value);
+        if (isLengthProperty(normalized)) {
+            if (try shorthands.canonicalLength(frame.local_arena, v)) |canonical_length| {
+                break :blk canonical_length;
+            }
+        }
+        break :blk v;
     };
+    return self.setLonghandExact(normalized, normalized_value, exact, important, null, mode, frame);
+}
 
-    // Find existing property
-    if (self.findProperty(.wrap(normalized))) |existing| {
-        if (existing._value.eql(.wrap(normalized_value)) and existing._important == important) return false;
+// `name` (normalized) to its already normalized value. `pending`: the
+// shorthand with var() that set it, whose text `value` then is.
+fn setLonghand(self: *CSSStyleDeclaration, name: []const u8, value: []const u8, important: bool, pending: ?*const Shorthand, mode: SetMode, frame: *Frame) !bool {
+    return self.setLonghandExact(name, value, null, important, pending, mode, frame);
+}
+
+// setLonghand, with the exact value `value` serializes (rounded) from.
+fn setLonghandExact(self: *CSSStyleDeclaration, name: []const u8, value: []const u8, exact: ?[]const u8, important: bool, pending: ?*const Shorthand, mode: SetMode, frame: *Frame) !bool {
+    if (self.findProperty(.wrap(name))) |existing| {
+        if (mode == .parse) {
+            if (existing._important and !important) {
+                return false;
+            }
+            self._properties.remove(&existing._node);
+            self._properties.append(&existing._node);
+        }
+        const same_exact = if (existing._exact) |e| (if (exact) |x| e.eql(.wrap(x)) else false) else exact == null;
+        if (existing._value.eql(.wrap(value)) and same_exact and existing._important == important and existing._pending == pending) return mode == .parse;
         const allocator = frame._factory.storageAllocator();
-        const new_value = try initOwnedString(allocator, normalized_value);
+        const new_value = try initOwnedString(allocator, value);
+        const new_exact: ?String = if (exact) |x| try initOwnedString(allocator, x) else null;
         existing._value.deinit(allocator);
+        if (existing._exact) |*e| e.deinit(allocator);
         existing._value = new_value;
+        existing._exact = new_exact;
         existing._important = important;
+        existing._pending = pending;
         return true;
     }
 
     // Create new property
     const prop = try frame._factory.create(Property{
         ._node = .{},
-        ._name = try String.init(frame.page_arena, normalized, .{}),
-        ._value = try initOwnedString(frame._factory.storageAllocator(), normalized_value),
+        ._name = try String.init(frame.page_arena, name, .{}),
+        ._value = try initOwnedString(frame._factory.storageAllocator(), value),
+        ._exact = if (exact) |x| try initOwnedString(frame._factory.storageAllocator(), x) else null,
         ._important = important,
+        ._pending = pending,
     });
     self._properties.append(&prop._node);
     return true;
 }
 
+// A unitless length is px in a quirks-mode document's inline styles.
+fn inQuirksMode(self: *const CSSStyleDeclaration, frame: *Frame) bool {
+    const element = self._element orelse return false;
+    const doc = element.asNode().ownerDocument(frame) orelse return false;
+    return doc.isQuirksMode();
+}
+
 pub fn removeProperty(self: *CSSStyleDeclaration, property_name: []const u8, frame: *Frame) ![]const u8 {
     if (self._is_computed) {
-        return error.NoModificationAllowed;
+        return readOnly(property_name, frame);
     }
     const result = (try self.removePropertyImpl(property_name, frame)) orelse return "";
     try self.syncStyleAttribute(frame);
@@ -485,22 +818,24 @@ pub fn removeProperty(self: *CSSStyleDeclaration, property_name: []const u8, fra
 
 fn removePropertyImpl(self: *CSSStyleDeclaration, property_name: []const u8, frame: *Frame) !?[]const u8 {
     const normalized = normalizePropertyName(frame.local_arena, property_name);
-    if (CssParser.axisShorthand(normalized)) |shorthand| {
-        const old_value = self.declaredValue(.wrap(shorthand.name), frame) orelse "";
-        const x = try self.removePropertyImpl(shorthand.x, frame);
-        const y = try self.removePropertyImpl(shorthand.y, frame);
-        if (x == null and y == null) {
-            return null;
+    // Removing a shorthand removes its longhands. Chrome returns "" for it,
+    // even when the longhands made a value.
+    if (shorthands.find(normalized)) |shorthand| {
+        var removed = false;
+        for (shorthand.longhands) |longhand| {
+            if (try self.removePropertyImpl(longhand, frame) != null) {
+                removed = true;
+            }
         }
-        return old_value;
+        return if (removed) "" else null;
     }
     const prop = self.findProperty(.wrap(normalized)) orelse return null;
 
     // the value might not be on the heap (it could be inlined in the small string
     // optimization), so we need to dupe it.
-    const old_value = try frame.call_arena.dupe(u8, prop._value.str());
+    const old_value = try frame.call_arena.dupe(u8, prop.valueText());
     self._properties.remove(&prop._node);
-    prop._value.deinit(frame._factory.storageAllocator());
+    prop.deinitValues(frame._factory.storageAllocator());
     frame._factory.destroy(prop);
     return old_value;
 }
@@ -535,7 +870,7 @@ fn clearProperties(self: *CSSStyleDeclaration, frame: *Frame) void {
         const next = n.next;
         const prop = Property.fromNodeLink(n);
         self._properties.remove(n);
-        prop._value.deinit(frame._factory.storageAllocator());
+        prop.deinitValues(frame._factory.storageAllocator());
         frame._factory.destroy(prop);
         node = next;
     }
@@ -547,11 +882,11 @@ fn getFloat(self: *const CSSStyleDeclaration, frame: *Frame) []const u8 {
 
 fn setFloat(self: *CSSStyleDeclaration, value: js.Value, frame: *Frame) !void {
     if (self._is_computed) {
-        return error.NoModificationAllowed;
+        return readOnly("float", frame);
     }
     // `[LegacyNullToEmptyString] CSSOMString`: null becomes "", undefined becomes "undefined".
     const str = if (value.isNull()) "" else try value.toZig([]const u8);
-    if (try self.setPropertyImpl("float", str, false, frame)) {
+    if (try self.setPropertyImpl("float", str, false, .set, frame)) {
         try self.syncStyleAttribute(frame);
     }
 }
@@ -564,8 +899,9 @@ fn getCssText(self: *const CSSStyleDeclaration, frame: *Frame) ![]const u8 {
 
 pub fn setCssText(self: *CSSStyleDeclaration, text: []const u8, frame: *Frame) !void {
     if (self._is_computed) {
-        return error.NoModificationAllowed;
+        return frame.js.fail(error.NoModificationAllowed, "These styles are computed, and therefore read-only.", .{});
     }
+    if (comptime lp.build_config.api_trace) self.traceSvgStyle("cssText", text);
     try self.replaceDeclarations(CssParser.parseDeclarationsList(text), frame);
 }
 
@@ -583,25 +919,81 @@ fn replaceDeclarations(self: *CSSStyleDeclaration, declarations: CssParser.Decla
     try self.syncStyleAttribute(frame);
 }
 
+/// The block as cssText, the way Chrome serializes it: at each longhand not
+/// yet written, the shorthand with the most longhands that they all make,
+/// else the longhand itself. A shorthand is tried once.
 pub fn format(self: *const CSSStyleDeclaration, writer: *std.Io.Writer) !void {
+    var serialized: std.StaticBitSet(shorthands.longhand_count) = .empty;
+    var tried: std.StaticBitSet(shorthands.all.len) = .empty;
     var first = true;
-    // An axis pair serializes once, where its first longhand sits.
-    var skip: ?*const Property = null;
     var it = self.iterator();
-    while (it.next()) |prop| {
-        if (prop == skip) {
-            continue;
+    props: while (it.next()) |prop| {
+        const name = prop._name.str();
+        const index = shorthands.longhandIndex(name);
+        if (index) |i| {
+            if (serialized.isSet(i)) {
+                continue;
+            }
         }
         if (!first) {
             try writer.writeByte(' ');
         }
         first = false;
-        if (self.axisPair(prop)) |pair| {
-            try pair.format(writer);
-            skip = if (pair.x == prop) pair.y else pair.x;
-        } else {
-            try prop.format(writer);
+        candidates: for (shorthands.shorthandsOf(name)) |candidate| {
+            if (tried.isSet(candidate)) {
+                continue;
+            }
+            tried.set(candidate);
+            const shorthand = &shorthands.all[candidate];
+            for (shorthand.longhands) |longhand| {
+                if (serialized.isSet(shorthands.longhandIndex(longhand).?)) {
+                    continue :candidates;
+                }
+            }
+            var buf: [512]u8 = undefined;
+            var value_writer = std.Io.Writer.fixed(&buf);
+            const ok = self.serializeShorthand(shorthand, &value_writer) catch |err| switch (err) {
+                // Too long to try here: the longhands serialize on their own.
+                error.WriteFailed => false,
+            };
+            if (!ok) {
+                continue;
+            }
+            try writer.writeAll(shorthand.name);
+            try writer.writeAll(": ");
+            try writer.writeAll(value_writer.buffered());
+            try formatDeclarationEnd(prop._important, writer);
+            for (shorthand.longhands) |longhand| {
+                serialized.set(shorthands.longhandIndex(longhand).?);
+            }
+            continue :props;
         }
+        try prop.format(writer);
+    }
+}
+
+/// Whether a property holds a value more exact than it serializes.
+pub fn hasExactValues(self: *const CSSStyleDeclaration) bool {
+    var it = self.iterator();
+    while (it.next()) |property| {
+        if (property._exact != null) return true;
+    }
+    return false;
+}
+
+/// Gives this declaration, a clone's parsed from the source's style
+/// attribute, the source's exact values, which the attribute serializes
+/// rounded: Blink copies an element's inline style whole when cloning it.
+pub fn copyExactValues(self: *CSSStyleDeclaration, source: *const CSSStyleDeclaration, frame: *Frame) !void {
+    const allocator = frame._factory.storageAllocator();
+    var it = source.iterator();
+    while (it.next()) |from| {
+        const exact = from._exact orelse continue;
+        const property = self.findProperty(from._name) orelse continue;
+        if (!property._value.eql(from._value)) continue;
+        const copy = try initOwnedString(allocator, exact.str());
+        if (property._exact) |*old| old.deinit(allocator);
+        property._exact = copy;
     }
 }
 
@@ -631,6 +1023,12 @@ pub fn findProperty(self: *const CSSStyleDeclaration, name: String) ?*Property {
     return null;
 }
 
+fn legacyBreakOf(name: []const u8) ?shorthands.LegacyBreak {
+    var buf: [32]u8 = undefined;
+    if (name.len > buf.len) return null;
+    return shorthands.LegacyBreak.of(std.ascii.lowerString(&buf, name));
+}
+
 fn normalizePropertyName(allocator: Allocator, name: []const u8) []const u8 {
     if (isCustomProperty(name)) {
         // Custom properties are case-sensitive
@@ -639,10 +1037,9 @@ fn normalizePropertyName(allocator: Allocator, name: []const u8) []const u8 {
 
     // Internal lookups (layout, CDP) pass lowercase names, often outside of a
     // JS call where nothing resets local_arena.
-    if (!Element.Attribute.needsLowerCasing(name)) {
-        return name;
-    }
-    return std.ascii.allocLowerString(allocator, name) catch name;
+    const lower = if (Element.Attribute.needsLowerCasing(name)) std.ascii.allocLowerString(allocator, name) catch name else name;
+    // Legacy names of a longhand set and read the longhand itself
+    return shorthands.longhandAlias(lower) orelse lower;
 }
 
 fn isColorProperty(name: []const u8) bool {
@@ -658,6 +1055,8 @@ fn isColorProperty(name: []const u8) bool {
         .{ "border-top-color", {} },
         .{ "color", {} },
         .{ "column-rule-color", {} },
+        .{ "row-rule-color", {} },
+        .{ "-webkit-text-stroke-color", {} },
         .{ "flood-color", {} },
         .{ "lighting-color", {} },
         .{ "outline-color", {} },
@@ -666,6 +1065,52 @@ fn isColorProperty(name: []const u8) bool {
         .{ "text-emphasis-color", {} },
     });
     return color_properties.has(name);
+}
+
+/// Whether a value has a "!" delim token no property's grammar accepts: one
+/// outside any block for a custom property (<declaration-value> excludes it),
+/// and one anywhere for the rest. Strings, comments and unquoted url()s don't
+/// count.
+fn valueHasBang(value: []const u8, custom: bool) bool {
+    var depth: usize = 0;
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        const c = value[i];
+        switch (c) {
+            '"', '\'' => {
+                i += 1;
+                while (i < value.len and value[i] != c) : (i += 1) {
+                    if (value[i] == '\\') i += 1;
+                }
+            },
+            '\\' => i += 1,
+            '/' => if (i + 1 < value.len and value[i + 1] == '*') {
+                const end = std.mem.indexOfPos(u8, value, i + 2, "*/") orelse return false;
+                i = end + 1;
+            },
+            '(' => {
+                const ident_start = blk: {
+                    var j = i;
+                    while (j > 0 and (std.ascii.isAlphanumeric(value[j - 1]) or value[j - 1] == '-' or value[j - 1] == '_')) j -= 1;
+                    break :blk j;
+                };
+                if (std.ascii.eqlIgnoreCase(value[ident_start..i], "url")) {
+                    var j = i + 1;
+                    while (j < value.len and std.ascii.isWhitespace(value[j])) j += 1;
+                    if (j < value.len and value[j] != '"' and value[j] != '\'') {
+                        i = std.mem.indexOfScalarPos(u8, value, j, ')') orelse return false;
+                        continue;
+                    }
+                }
+                depth += 1;
+            },
+            '[', '{' => depth += 1,
+            ')', ']', '}' => depth -|= 1,
+            '!' => if (depth == 0 or !custom) return true,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn isCustomProperty(name: []const u8) bool {
@@ -946,7 +1391,7 @@ fn canonicalizeAnchorFnArgs(value: []const u8, start: usize, writer: *std.Io.Wri
 }
 
 fn isAnchorSizeKeyword(token: []const u8) bool {
-    const keywords = std.StaticStringMap(void).initComptime(.{
+    const anchor_sizes = std.StaticStringMap(void).initComptime(.{
         .{ "width", {} },
         .{ "height", {} },
         .{ "block", {} },
@@ -954,7 +1399,7 @@ fn isAnchorSizeKeyword(token: []const u8) bool {
         .{ "self-block", {} },
         .{ "self-inline", {} },
     });
-    return keywords.has(token);
+    return anchor_sizes.has(token);
 }
 
 // Canonicalize anchor() so that the dashed ident (anchor name) comes before the position keyword.
@@ -1001,29 +1446,9 @@ fn collapseDuplicateValue(value: []const u8) ?[]const u8 {
     return null;
 }
 
+// The shorthands of css/shorthands.zig never get here
 fn isTwoValueShorthand(name: []const u8) bool {
-    const shorthands = std.StaticStringMap(void).initComptime(.{
-        .{ "place-content", {} },
-        .{ "place-items", {} },
-        .{ "place-self", {} },
-        .{ "margin-block", {} },
-        .{ "margin-inline", {} },
-        .{ "padding-block", {} },
-        .{ "padding-inline", {} },
-        .{ "inset-block", {} },
-        .{ "inset-inline", {} },
-        .{ "border-block-style", {} },
-        .{ "border-inline-style", {} },
-        .{ "border-block-width", {} },
-        .{ "border-inline-width", {} },
-        .{ "border-block-color", {} },
-        .{ "border-inline-color", {} },
-        .{ "overscroll-behavior", {} },
-        .{ "gap", {} },
-        .{ "grid-gap", {} },
-        // Scroll
-        .{ "scroll-padding-block", {} },
-        .{ "scroll-padding-inline", {} },
+    const two_value: std.StaticStringMap(void) = .initComptime(.{
         .{ "scroll-snap-align", {} },
         // Background/Mask
         .{ "background-size", {} },
@@ -1031,7 +1456,7 @@ fn isTwoValueShorthand(name: []const u8) bool {
         .{ "mask-repeat", {} },
         .{ "mask-size", {} },
     });
-    return shorthands.has(name);
+    return two_value.has(name);
 }
 
 fn isLengthProperty(name: []const u8) bool {
@@ -1180,7 +1605,7 @@ fn initialValue(name: String) []const u8 {
 }
 
 /// The UA stylesheet's value for `element`, when it isn't the initial value.
-fn uaDefaultValue(element: *const Element, name: String) ?[]const u8 {
+pub fn uaDefaultValue(element: *const Element, name: String) ?[]const u8 {
     if (name.eql(comptime .wrap("display"))) {
         return getDefaultDisplay(element);
     }
@@ -1190,37 +1615,59 @@ fn uaDefaultValue(element: *const Element, name: String) ?[]const u8 {
     return null;
 }
 
+// Chrome's html.css display for each element (its display:none rules are
+// the StyleManager's).
 fn getDefaultDisplay(element: *const Element) []const u8 {
     switch (element._type) {
         .html => {
             return switch (element.subtype(Element.Html)._type) {
-                .anchor, .br, .span, .label, .time, .font, .mod, .quote => "inline",
-                .body, .div, .dl, .p, .heading, .form, .button, .canvas, .details, .dialog, .embed, .head, .html, .hr, .iframe, .img, .input, .li, .link, .meta, .ol, .option, .script, .select, .slot, .style, .template, .textarea, .title, .ul, .media, .area, .base, .datalist, .directory, .fieldset, .frameset, .legend, .map, .marquee, .meter, .object, .optgroup, .output, .param, .picture, .pre, .progress, .source, .table, .table_caption, .table_cell, .table_col, .table_row, .table_section, .track => "block",
-                .generic, .custom, .unknown, .data => blk: {
+                .anchor, .br, .span, .label, .time, .font, .mod, .img, .iframe, .canvas, .embed, .object, .picture, .map, .output, .data, .area => "inline",
+                .quote => if (std.mem.eql(u8, element.getTagNameLower(), "blockquote")) "block" else "inline",
+                .button, .input, .select, .textarea, .meter, .progress, .marquee => "inline-block",
+                .li => "list-item",
+                .slot => "contents",
+                .table => "table",
+                .table_caption => "table-caption",
+                .table_cell => "table-cell",
+                .table_row => "table-row",
+                .table_section => blk: {
                     const tag = element.getTagNameLower();
-                    if (isInlineTag(tag)) break :blk "inline";
-                    break :blk "block";
+                    if (std.mem.eql(u8, tag, "thead")) break :blk "table-header-group";
+                    if (std.mem.eql(u8, tag, "tfoot")) break :blk "table-footer-group";
+                    break :blk "table-row-group";
+                },
+                .table_col => if (std.mem.eql(u8, element.getTagNameLower(), "colgroup")) "table-column-group" else "table-column",
+                .media => if (std.mem.eql(u8, element.getTagNameLower(), "audio") and !element.hasAttributeSafe(comptime .wrap("controls"))) "none" else "inline",
+                .body, .div, .dl, .p, .heading, .form, .details, .dialog, .head, .html, .hr, .link, .meta, .ol, .option, .script, .style, .template, .title, .ul, .base, .datalist, .directory, .fieldset, .frameset, .legend, .optgroup, .param, .pre, .source, .track => "block",
+                // Unknown and custom elements have no rule: inline.
+                .custom, .unknown => "inline",
+                .generic => blk: {
+                    const tag = element.getTagNameLower();
+                    if (isBlockTag(tag)) break :blk "block";
+                    if (std.mem.eql(u8, tag, "summary")) {
+                        const parent = element.asConstNode().parentNode() orelse break :blk "block";
+                        const parent_el = parent.is(Element) orelse break :blk "block";
+                        break :blk if (parent_el.getTag() == .details) "list-item" else "block";
+                    }
+                    if (std.mem.eql(u8, tag, "ruby")) break :blk "ruby";
+                    if (std.mem.eql(u8, tag, "rt")) break :blk "ruby-text";
+                    break :blk "inline";
                 },
             };
         },
-        .svg => return "inline",
+        .svg, .mathml => return "inline",
     }
 }
 
-fn isInlineTag(tag_name: []const u8) bool {
-    const inline_tags = [_][]const u8{
-        "abbr",  "b",    "bdi",    "bdo",  "cite", "code", "dfn",
-        "em",    "i",    "kbd",    "mark", "q",    "s",    "samp",
-        "small", "span", "strong", "sub",  "sup",  "time", "u",
-        "var",   "wbr",
-    };
-
-    for (inline_tags) |inline_tag| {
-        if (std.mem.eql(u8, tag_name, inline_tag)) {
-            return true;
-        }
-    }
-    return false;
+fn isBlockTag(tag_name: []const u8) bool {
+    const block_tags: std.StaticStringMap(void) = comptime .initComptime(.{
+        .{"address"}, .{"article"},  .{"aside"},      .{"blockquote"}, .{"center"},
+        .{"dd"},      .{"dt"},       .{"figcaption"}, .{"figure"},     .{"footer"},
+        .{"header"},  .{"hgroup"},   .{"main"},       .{"nav"},        .{"section"},
+        .{"search"},  .{"menu"},     .{"frame"},      .{"plaintext"},  .{"listing"},
+        .{"xmp"},     .{"noscript"}, .{"noframes"},   .{"noembed"},
+    });
+    return block_tags.has(tag_name);
 }
 
 fn getDefaultColor(element: *const Element) ?[]const u8 {
@@ -1232,7 +1679,7 @@ fn getDefaultColor(element: *const Element) ?[]const u8 {
                 else => null,
             };
         },
-        .svg => return null,
+        .svg, .mathml => return null,
     }
 }
 
@@ -1240,16 +1687,37 @@ pub const Property = struct {
     _name: String,
     _value: String,
     _important: bool = false,
+    // Set by this shorthand, whose value has var(): `_value` is the
+    // shorthand's text, which only the shorthand reads back.
+    _pending: ?*const Shorthand = null,
+    // The value exact, when `_value` serializes it rounded (a transform's
+    // numbers): what the cascade, and so layout, computes with.
+    _exact: ?String = null,
     _node: std.DoublyLinkedList.Node,
 
     fn fromNodeLink(n: *std.DoublyLinkedList.Node) *Property {
         return @alignCast(@fieldParentPtr("_node", n));
     }
 
+    fn deinitValues(self: *Property, allocator: Allocator) void {
+        self._value.deinit(allocator);
+        if (self._exact) |*e| e.deinit(allocator);
+    }
+
+    /// The value the cascade takes: the exact one when there is one.
+    pub fn cascadeValue(self: *const Property) []const u8 {
+        return if (self._exact) |e| e.str() else self._value.str();
+    }
+
+    /// The value the property reads as: "" while pending on a shorthand.
+    pub fn valueText(self: *const Property) []const u8 {
+        return if (self._pending != null) "" else self._value.str();
+    }
+
     pub fn format(self: *const Property, writer: *std.Io.Writer) !void {
         try self._name.format(writer);
         try writer.writeAll(": ");
-        try self._value.format(writer);
+        try writer.writeAll(self.valueText());
         try formatDeclarationEnd(self._important, writer);
     }
 };
@@ -1261,6 +1729,125 @@ fn formatDeclarationEnd(important: bool, writer: *std.Io.Writer) !void {
     try writer.writeByte(';');
 }
 
+fn readOnly(property_name: []const u8, frame: *Frame) error{NoModificationAllowed} {
+    return frame.js.fail(error.NoModificationAllowed, "These styles are computed, and therefore the '{s}' property is read-only.", .{property_name});
+}
+
+/// The frame that computes `element`'s style, or null where Chrome computes
+/// nothing: an element outside a document, or in a document without a
+/// browsing context (DOMParser's, a template's, a removed iframe's).
+fn computingFrame(element: *Element, frame: *Frame) ?*Frame {
+    if (!element.asNode().isConnected()) {
+        return null;
+    }
+    const owner = element.ownerFrame(frame) orelse return null;
+    if (owner.window._closed) {
+        return null;
+    }
+    return owner;
+}
+
+/// What JS sees as `length`: a computed style lists every property Chrome
+/// computes, then its custom properties; nothing where it computes nothing.
+pub fn lengthFor(self: *CSSStyleDeclaration, frame: *Frame) u32 {
+    if (!self._is_computed) {
+        return self.length();
+    }
+    const element = self._element orelse return 0;
+    if (computingFrame(element, frame) == null) {
+        return 0;
+    }
+    return @intCast(cssom_names.computed.len + self.computedCustoms(frame).len);
+}
+
+pub fn itemFor(self: *CSSStyleDeclaration, index: u32, frame: *Frame) ?[]const u8 {
+    if (index >= self.lengthFor(frame)) {
+        return null;
+    }
+    if (!self._is_computed) {
+        return self.item(index);
+    }
+    if (index < cssom_names.computed.len) {
+        return cssom_names.computed[index];
+    }
+    return self.computedCustoms(frame)[index - cssom_names.computed.len];
+}
+
+fn getAtIndex(self: *CSSStyleDeclaration, index: u32, frame: *Frame) ?[]const u8 {
+    return self.itemFor(index, frame);
+}
+
+fn getIndexes(self: *CSSStyleDeclaration, frame: *Frame) !js.Array {
+    const len = self.lengthFor(frame);
+    var arr = frame.js.local.?.newArray(len);
+    for (0..len) |i| {
+        _ = try arr.set(@intCast(i), i, .{});
+    }
+    return arr;
+}
+
+// The custom properties of a computed style's element, sorted (Chrome lists
+// them in its hash order). Kept until the page's tree or styles change.
+fn computedCustoms(self: *CSSStyleDeclaration, frame: *Frame) []const []const u8 {
+    const element = self._element orelse return &.{};
+    const owner = element.ownerFrame(frame) orelse return &.{};
+    const page = owner.page;
+    const key: [3]usize = .{ page.style_version, page.dom_version, page.parse_version };
+    if (self._customs_key) |cached| {
+        if (std.mem.eql(usize, &cached, &key)) return self._customs;
+    }
+    self._customs = owner._style_manager.computedCustomNames(element, owner.page_arena) catch return &.{};
+    self._customs_key = key;
+    return self._customs;
+}
+
+const visible_names = blk: {
+    @setEvalBranchQuota(200_000);
+    var entries: [cssom_names.own.len]struct { []const u8, void } = undefined;
+    var count: usize = 0;
+    for (cssom_names.own) |name| {
+        // listed, but not properties
+        if (std.mem.startsWith(u8, name, "epub")) continue;
+        entries[count] = .{ name, {} };
+        count += 1;
+    }
+    break :blk std.StaticStringMap(void).initComptime(entries[0..count]);
+};
+
+/// The CSS property a named property of a style object is, as Chrome has
+/// them: `backgroundColor`, `webkitTransform` or `WebkitTransform`, or the
+/// lowercase dashed name; null for any other name.
+pub fn namedProperty(arena: Allocator, name: []const u8) !?[]const u8 {
+    if (visible_names.has(name)) {
+        return try CSSStyleProperties.camelCaseToDashCase(arena, name);
+    }
+    if (name.len > 6 and std.mem.startsWith(u8, name, "Webkit") and std.ascii.isUpper(name[6])) {
+        const lowered = try arena.dupe(u8, name);
+        lowered[0] = 'w';
+        if (visible_names.has(lowered)) return try CSSStyleProperties.camelCaseToDashCase(arena, lowered);
+        return null;
+    }
+    if (std.mem.findScalar(u8, name, '-') == null) {
+        return null;
+    }
+    // -webkit-transform -> webkitTransform
+    var camel: std.ArrayList(u8) = .empty;
+    var upper = false;
+    for (name, 0..) |c, i| {
+        if (std.ascii.isUpper(c)) return null;
+        if (c == '-') {
+            upper = i != 0;
+            continue;
+        }
+        try camel.append(arena, if (upper) std.ascii.toUpper(c) else c);
+        upper = false;
+    }
+    if (!visible_names.has(camel.items)) {
+        return null;
+    }
+    return name;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(CSSStyleDeclaration);
 
@@ -1270,25 +1857,64 @@ pub const JsApi = struct {
     };
 
     pub const cssText = bridge.accessor(CSSStyleDeclaration.getCssText, CSSStyleDeclaration.setCssText, .{ .ce_reactions = true });
-    pub const length = bridge.accessor(CSSStyleDeclaration.length, null, .{});
-    pub const item = bridge.function(_item, .{});
+    pub const length = bridge.accessor(CSSStyleDeclaration.lengthFor, null, .{});
+    pub const @"[int]" = bridge.indexed(CSSStyleDeclaration.getAtIndex, CSSStyleDeclaration.getIndexes, .{ .null_as_undefined = true });
+    pub const @"[str]" = bridge.namedIndexed(getNamed, setNamed, null, getNames, hasNamed, .{ .ce_reactions = true });
 
-    fn _item(self: *const CSSStyleDeclaration, index: i32) []const u8 {
+    // Null for an element's style. A rule's declarations don't know their rule.
+    pub const parentRule = bridge.accessor(_parentRule, null, .{});
+    fn _parentRule(_: *const CSSStyleDeclaration) ?*CSSRule {
+        return null;
+    }
+
+    fn _item(self: *CSSStyleDeclaration, index: i32, frame: *Frame) []const u8 {
         if (index < 0) {
             return "";
         }
-        return self.item(@intCast(index));
+        return self.itemFor(@intCast(index), frame) orelse "";
     }
 
-    pub const getPropertyValue = bridge.function(CSSStyleDeclaration.getPropertyValue, .{});
+    // A style object's named properties are Chrome's: the camelCase name
+    // of each property it knows (webkitFoo, WebkitFoo too), and the dashed
+    // name. Any other name is an ordinary property, an expando.
+    fn getNamed(self: *CSSStyleDeclaration, name: []const u8, frame: *Frame) ![]const u8 {
+        const property = (try namedProperty(frame.local_arena, name)) orelse return error.NotHandled;
+        return self.getPropertyValue(property, frame);
+    }
+
+    fn setNamed(self: *CSSStyleDeclaration, name: []const u8, value: js.Value, frame: *Frame) !void {
+        const property = (try namedProperty(frame.local_arena, name)) orelse return error.NotHandled;
+        if (self._is_computed) {
+            return frame.js.fail(error.NoModificationAllowed, "Failed to set a named property '{s}' on 'CSSStyleDeclaration': These styles are computed, and therefore the '{s}' property is read-only.", .{ name, property });
+        }
+        // `[LegacyNullToEmptyString] CSSOMString`: a JS null becomes "", which
+        // removes the declaration, instead of the string "null".
+        try self.setProperty(property, if (value.isNull()) "" else try value.toZig([]const u8), null, frame);
+    }
+
+    fn hasNamed(_: *CSSStyleDeclaration, name: []const u8, frame: *Frame) !bool {
+        return (try namedProperty(frame.local_arena, name)) != null;
+    }
+
+    fn getNames(_: *CSSStyleDeclaration, frame: *Frame) !js.Array {
+        var arr = frame.js.local.?.newArray(cssom_names.own.len);
+        for (cssom_names.own, 0..) |name, i| {
+            _ = try arr.set(@intCast(i), name, .{});
+        }
+        return arr;
+    }
+
+    pub const cssFloat = bridge.accessor(CSSStyleDeclaration.getFloat, CSSStyleDeclaration.setFloat, .{ .ce_reactions = true });
     pub const getPropertyPriority = bridge.function(CSSStyleDeclaration.getPropertyPriority, .{});
+    pub const getPropertyValue = bridge.function(CSSStyleDeclaration.getPropertyValue, .{});
+    pub const item = bridge.function(_item, .{});
+    pub const removeProperty = bridge.function(CSSStyleDeclaration.removeProperty, .{ .ce_reactions = true });
+
     pub const setProperty = bridge.function(_setProperty, .{ .ce_reactions = true });
     fn _setProperty(self: *CSSStyleDeclaration, property_name: []const u8, value: js.Value, priority_: ?[]const u8, frame: *Frame) !void {
         // `[LegacyNullToEmptyString] CSSOMString value`: a JS null becomes "", not "null".
         return self.setProperty(property_name, if (value.isNull()) "" else try value.toZig([]const u8), priority_, frame);
     }
-    pub const removeProperty = bridge.function(CSSStyleDeclaration.removeProperty, .{ .ce_reactions = true });
-    pub const cssFloat = bridge.accessor(CSSStyleDeclaration.getFloat, CSSStyleDeclaration.setFloat, .{ .ce_reactions = true });
 };
 
 const testing = @import("../../../testing.zig");
@@ -1298,6 +1924,26 @@ test "WebApi: CSSStyleDeclaration computed transform" {
 
 test "WebApi: CSSStyleDeclaration computed inheritance" {
     try testing.htmlRunner("css/computed_inheritance.html", .{});
+}
+
+test "WebApi: CSSStyleDeclaration shorthands" {
+    try testing.htmlRunner("css/shorthands.html", .{});
+}
+
+test "WebApi: CSSStyleDeclaration computed cascade" {
+    try testing.htmlRunner("css/computed_cascade.html", .{});
+}
+
+test "WebApi: CSSStyleDeclaration computed outside the flat tree" {
+    try testing.htmlRunner("css/computed_flat_tree.html", .{});
+}
+
+test "WebApi: CSSStyleDeclaration computed shorthands" {
+    try testing.htmlRunner("css/computed_shorthands.html", .{});
+}
+
+test "WebApi: CSSStyleDeclaration style object" {
+    try testing.htmlRunner("css/style_object.html", .{});
 }
 
 test "writeCssNumber: six significant digits" {
@@ -1331,14 +1977,15 @@ test "CSS property value storage is reused" {
     var style = CSSStyleDeclaration{};
     defer style.clearProperties(frame);
 
-    try testing.expect(try style.setPropertyImpl("transform", "translate3d(1px,0,0)", false, frame));
+    try testing.expect(try style.setPropertyImpl("transform", "translate3d(1px,0,0)", false, .set, frame));
     const first_ptr = style.findProperty(comptime .wrap("transform")).?._value.suffix.ptr;
-    try testing.expect(try style.setPropertyImpl("transform", "translate3d(2px,0,0)", false, frame));
-    try testing.expect(try style.setPropertyImpl("transform", "translate3d(3px,0,0)", false, frame));
+    try testing.expect(try style.setPropertyImpl("transform", "translate3d(2px,0,0)", false, .set, frame));
+    try testing.expect(try style.setPropertyImpl("transform", "translate3d(3px,0,0)", false, .set, frame));
 
     const property = style.findProperty(comptime .wrap("transform")).?;
     try testing.expectEqual(first_ptr, property._value.suffix.ptr);
-    try std.testing.expectEqualStrings("translate3d(3px,0,0)", property._value.str());
+    // as Chrome serializes it
+    try std.testing.expectEqualStrings("translate3d(3px, 0px, 0px)", property._value.str());
 }
 
 test "normalizePropertyValue: unitless zero to 0px" {
@@ -1373,15 +2020,14 @@ test "normalizePropertyValue: first baseline to baseline" {
     try testing.expectEqual("last baseline", result2);
 }
 
-test "normalizePropertyValue: collapse duplicate two-value shorthands" {
+test "normalizePropertyValue: collapse duplicate two-value longhands" {
+    // Shorthands (gap, overscroll-behavior) serialize in css/shorthands.zig
     const cases = .{
-        .{ "gap", "10px 10px", "10px" },
         .{ "scroll-snap-align", "start start", "start" },
-        .{ "scroll-padding-block", "5px 5px", "5px" },
         .{ "background-size", "auto auto", "auto" },
-        .{ "overscroll-behavior", "auto auto", "auto" },
+        .{ "mask-repeat", "repeat repeat", "repeat" },
         // Different values should NOT collapse
-        .{ "gap", "10px 20px", "10px 20px" },
+        .{ "background-size", "10px 20px", "10px 20px" },
     };
     inline for (cases) |case| {
         const result = try normalizePropertyValue(testing.allocator, case[0], case[1]);

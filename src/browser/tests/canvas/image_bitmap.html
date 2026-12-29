@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+
+<script id=image_bitmap type=module>
+  const state = await testing.async();
+  const errorName = (p) => p.then(() => 'resolved', (e) => e.name);
+  const canvas = document.createElement('canvas');
+  canvas.width = 40;
+  canvas.height = 20;
+
+  const full = await createImageBitmap(canvas);
+  const cropped = await createImageBitmap(canvas, 0, 0, -10, 5);
+  const resized = await createImageBitmap(canvas, { resizeWidth: 20 });
+  const fromData = await createImageBitmap(new ImageData(3, 2));
+  const png = await new Promise((r) => canvas.toBlob(r));
+  const fromBlob = await createImageBitmap(png);
+  const closed = await createImageBitmap(full);
+  closed.close();
+  const errors = await Promise.all([
+    createImageBitmap(new Blob(['nope'])),
+    createImageBitmap(closed),
+    createImageBitmap(new Image()),
+    createImageBitmap(canvas, 0, 0, 0, 5),
+    createImageBitmap({}),
+  ].map(errorName));
+
+  const offscreen = new OffscreenCanvas(7, 8);
+  testing.expectError('InvalidStateError', () => offscreen.transferToImageBitmap());
+  offscreen.getContext('2d');
+  const transferred = offscreen.transferToImageBitmap();
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('[object ImageBitmap]', Object.prototype.toString.call(full));
+    testing.expectEqual([40, 20], [full.width, full.height]);
+    testing.expectEqual([10, 5], [cropped.width, cropped.height]);
+    testing.expectEqual([20, 10], [resized.width, resized.height]);
+    testing.expectEqual([3, 2], [fromData.width, fromData.height]);
+    testing.expectEqual(true, fromBlob.width > 0);
+    testing.expectEqual([0, 0], [closed.width, closed.height]);
+    testing.expectEqual([7, 8], [transferred.width, transferred.height]);
+    testing.expectEqual(['InvalidStateError', 'InvalidStateError', 'InvalidStateError', 'RangeError', 'TypeError'], errors);
+  });
+</script>

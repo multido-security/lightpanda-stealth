@@ -130,3 +130,31 @@
     testing.expectEqual(true, supports('display', 'block'));
   }
 </script>
+
+<div id="system_color_target"></div>
+<script id="system_colors">
+  {
+    // Chrome 155 on Linux, light color scheme.
+    const el = document.getElementById('system_color_target');
+    const cases = [
+      ['ButtonFace', 'buttonface', 'rgb(239, 239, 239)'],
+      ['ButtonText', 'buttontext', 'rgb(0, 0, 0)'],
+      ['Field', 'field', 'rgb(255, 255, 255)'],
+      ['AccentColor', 'accentcolor', 'rgb(0, 117, 255)'],
+      ['Highlight', 'highlight', 'rgba(0, 65, 198, 0.8)'],
+      ['SelectedItem', 'selecteditem', 'rgb(195, 75, 33)'],
+      ['GrayText', 'graytext', 'rgb(128, 128, 128)'],
+      ['ThreeDFace', 'threedface', 'rgb(239, 239, 239)'],
+      ['-webkit-link', '-webkit-link', 'rgb(0, 0, 238)'],
+    ];
+    for (const [name, specified, computed] of cases) {
+      el.style.color = name;
+      testing.expectEqual([name, specified, computed], [name, el.style.color, getComputedStyle(el).color]);
+    }
+    for (const name of ['-moz-dialog', '-moz-dialogtext', '-webkit-focus-ring-color', '-internal-quirk-inherit']) {
+      el.style.color = 'red';
+      el.style.color = name;
+      testing.expectEqual([name, false, 'red'], [name, CSS.supports('color', name), el.style.color]);
+    }
+  }
+</script>

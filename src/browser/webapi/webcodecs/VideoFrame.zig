@@ -953,7 +953,10 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(VideoFrame.constructor, .{});
+
     pub const format = bridge.accessor(VideoFrame.getFormat, null, .{});
+    pub const timestamp = bridge.accessor(VideoFrame.getTimestamp, null, .{});
+    pub const duration = bridge.accessor(VideoFrame.getDuration, null, .{});
     pub const codedWidth = bridge.accessor(VideoFrame.getCodedWidth, null, .{});
     pub const codedHeight = bridge.accessor(VideoFrame.getCodedHeight, null, .{});
     pub const codedRect = bridge.accessor(VideoFrame.getCodedRect, null, .{});
@@ -962,14 +965,12 @@ pub const JsApi = struct {
     pub const flip = bridge.accessor(VideoFrame.getFlip, null, .{});
     pub const displayWidth = bridge.accessor(VideoFrame.getDisplayWidth, null, .{});
     pub const displayHeight = bridge.accessor(VideoFrame.getDisplayHeight, null, .{});
-    pub const duration = bridge.accessor(VideoFrame.getDuration, null, .{});
-    pub const timestamp = bridge.accessor(VideoFrame.getTimestamp, null, .{});
     pub const colorSpace = bridge.accessor(VideoFrame.getColorSpace, null, .{});
-    pub const metadata = bridge.function(VideoFrame.metadata, .{});
     pub const allocationSize = bridge.function(VideoFrame.allocationSize, .{});
-    pub const copyTo = bridge.function(VideoFrame.copyTo, .{});
     pub const clone = bridge.function(VideoFrame.clone, .{});
     pub const close = bridge.function(VideoFrame.close, .{});
+    pub const copyTo = bridge.function(VideoFrame.copyTo, .{});
+    pub const metadata = bridge.function(VideoFrame.metadata, .{});
 };
 
 const testing = @import("../../../testing.zig");

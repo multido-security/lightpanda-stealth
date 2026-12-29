@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<script id=shape>
+  {
+    testing.expectEqual(['sourceBuffers', 'activeSourceBuffers', 'duration', 'onsourceopen', 'onsourceended', 'onsourceclose', 'readyState', 'addSourceBuffer', 'clearLiveSeekableRange', 'endOfStream', 'removeSourceBuffer', 'setLiveSeekableRange', 'constructor'],
+      Object.getOwnPropertyNames(MediaSource.prototype));
+    testing.expectEqual(['length', 'name', 'prototype', 'canConstructInDedicatedWorker', 'isTypeSupported'], Object.getOwnPropertyNames(MediaSource));
+    testing.expectEqual(true, MediaSource.canConstructInDedicatedWorker);
+    testing.expectTrue(Object.getPrototypeOf(SourceBuffer.prototype) === EventTarget.prototype);
+    testing.expectError("TypeError: Failed to construct 'SourceBuffer': Illegal constructor", () => new SourceBuffer());
+    testing.expectEqual(['constructor'], Object.getOwnPropertyNames(MediaSourceHandle.prototype));
+  }
+</script>
+
+<script id=is_type_supported>
+  {
+    const cases = {
+      'video/mp4; codecs="avc1.42E01E"': true,
+      'video/webm; codecs="vp9"': true,
+      'video/webm; codecs="vp8"': true,
+      'audio/mp4; codecs="mp4a.40.2"': true,
+      'audio/webm; codecs="opus"': true,
+      'video/mp4; codecs="hev1.1.6.L93.B0"': false,
+      'video/mp4; codecs="av01.0.05M.08"': true,
+      'video/mp2t': true,
+      'audio/mpeg': true,
+      'video/ogg': false,
+      '': false,
+      'video/mp4': false,
+      'video/webm': false,
+      'audio/aac': true,
+      'audio/mp4; codecs="opus"': true,
+      'audio/mp4; codecs="flac"': true,
+      'video/mp4; codecs="vp09.00.10.08"': true,
+      'video/mp4; codecs="avc1"': false,
+      'video/mp4; codecs="avc1.42E01E, mp4a.40.2"': true,
+      'video/mp4; codecs="mp4a.40"': false,
+      'audio/webm; codecs="vp8"': false,
+      'video/webm; codecs="vorbis"': true,
+      'VIDEO/MP4': false,
+      'video/mp4; codecs=avc1.42E01E': true,
+      'audio/wav': false,
+      'audio/ogg; codecs="opus"': false,
+      'audio/mpeg; codecs="mp3"': false,
+      'video/mp4; codecs="ec-3"': false,
+      'video/mp4; codecs="avc3.640028"': true,
+      'video/mp2t; codecs="avc1.42E01E,mp4a.40.2"': true,
+      'audio/mp4; codecs="mp4a.67"': true,
+      'video/mp4; codecs="dvh1.05.06"': false,
+    };
+    for (const [type, expected] of Object.entries(cases)) {
+      testing.expectEqual(expected, MediaSource.isTypeSupported(type), type);
+    }
+  }
+</script>
+
+<script id=closed>
+  {
+    const m = new MediaSource();
+    testing.expectEqual('[object MediaSource]', Object.prototype.toString.call(m));
+    testing.expectEqual('closed', m.readyState);
+    testing.expectTrue(Number.isNaN(m.duration));
+    testing.expectEqual(0, m.sourceBuffers.length);
+    testing.expectTrue(m.sourceBuffers === m.sourceBuffers);
+    testing.expectFalse(m.activeSourceBuffers === m.sourceBuffers);
+    testing.expectError("InvalidStateError: Failed to execute 'addSourceBuffer' on 'MediaSource': The MediaSource's readyState is not 'open'.", () => m.addSourceBuffer('video/webm; codecs="vp9"'));
+    testing.expectError("NotSupportedError: Failed to execute 'addSourceBuffer' on 'MediaSource': The type provided ('x/y') is unsupported.", () => m.addSourceBuffer('x/y'));
+    testing.expectError("InvalidStateError: Failed to execute 'endOfStream' on 'MediaSource': The MediaSource's readyState is not 'open'.", () => m.endOfStream());
+    testing.expectError("InvalidStateError: Failed to set the 'duration' property on 'MediaSource': The MediaSource's readyState is not 'open'.", () => { m.duration = 5; });
+    testing.expectError("TypeError: Failed to execute 'removeSourceBuffer' on 'MediaSource': 1 argument required, but only 0 present.", () => m.removeSourceBuffer());
+    const url = URL.createObjectURL(m);
+    testing.expectTrue(/^blob:http:\/\/127\.0\.0\.1:9582\/[0-9a-f-]{36}$/.test(url));
+    testing.expectError("TypeError: Failed to execute 'createObjectURL' on 'URL': Overload resolution failed.", () => URL.createObjectURL({}));
+  }
+</script>

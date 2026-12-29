@@ -28,6 +28,7 @@ const DocumentRegistry = @import("DocumentRegistry.zig");
 const EventManager = @import("EventManager.zig");
 const ScriptManager = @import("ScriptManager.zig");
 const StyleManager = @import("StyleManager.zig");
+const Layout = @import("layout/Layout.zig");
 
 const Parser = @import("parser/Parser.zig");
 const h5e = @import("parser/html5ever.zig");
@@ -54,6 +55,7 @@ const History = @import("webapi/History.zig");
 const Document = @import("webapi/Document.zig");
 const ShadowRoot = @import("webapi/ShadowRoot.zig");
 const Performance = @import("webapi/Performance.zig");
+const PermissionsPolicy = @import("webapi/PermissionsPolicy.zig");
 const Screen = @import("webapi/Screen.zig");
 const VisualViewport = @import("webapi/VisualViewport.zig");
 const AbstractRange = @import("webapi/AbstractRange.zig");
@@ -143,9 +145,14 @@ _queued_events_1: std.ArrayList(QueuedEvent) = .empty,
 _queued_events_2: std.ArrayList(QueuedEvent) = .empty,
 _queued_events: *std.ArrayList(QueuedEvent) = undefined,
 
+// <link rel=preload as=image> fetches by URL, for an <img> to take its
+// response from. In the page arena; reset when the frame navigates.
+_image_preloads: std.StringHashMapUnmanaged(*resource_load.ImagePreload) = .empty,
+
 _focus_fixup_pending: bool = false,
 
 _style_manager: StyleManager,
+_layout: Layout,
 _script_manager: ScriptManager,
 
 _http_owner: HttpClient.Owner,
@@ -328,6 +335,8 @@ _bot_challenge: ?HttpClient.BotChallenge = null,
 _http_headers: std.ArrayList(HttpHeader) = .empty,
 
 _referrer: ?[]const u8 = null,
+// The document's Cross-Origin-Embedder-Policy is require-corp or credentialless.
+_coep: bool = false,
 referrer_policy: referrer.Policy = .default,
 
 const HttpHeader = struct {
@@ -388,6 +397,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
         ._pending_loads = 1, // always 1 for the ScriptManager
         ._type = if (parent == null) .root else .frame,
         ._style_manager = undefined,
+        ._layout = undefined,
         ._script_manager = undefined,
         ._ce_reactions = .{ .allocator = page_arena },
         ._event_manager = EventManager.init(&page.event_listeners, self),
@@ -436,6 +446,8 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
 
     self._style_manager = try StyleManager.init(self);
     errdefer self._style_manager.deinit();
+    self._layout = .init(session.browser.allocator);
+    errdefer self._layout.deinit();
 
     const browser = session.browser;
     self._script_manager = ScriptManager.init(browser.allocator, &browser.http_client, self);
@@ -449,6 +461,7 @@ pub fn init(self: *Frame, frame_id: u32, page: *Page, opts: InitOpts) !void {
     });
     errdefer browser.env.destroyContext(self.js);
     self.main_js = self.js;
+    try self.js.installConsole();
     self.window._performance.attach(self.js);
 
     const location = try Location.init("about:blank", self);
@@ -574,6 +587,7 @@ pub fn deinit(self: *Frame) void {
 
     self._script_manager.deinit();
     self._style_manager.deinit();
+    self._layout.deinit();
 
     self._call_arena.release();
     self._local_arena.release();
@@ -640,7 +654,7 @@ pub fn siteForCookies(self: *const Frame) Cookie.SiteForCookies {
 
 pub fn getTitle(self: *Frame) !?[]const u8 {
     if (self.window._document.is(Document.HTMLDocument)) |html_doc| {
-        return try html_doc.getTitle(self);
+        return try Document.HTMLDocument.getTitle(html_doc.asDocument(), self);
     }
     return null;
 }
@@ -793,6 +807,17 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             try self.page_arena.dupeSentinel(u8, request_url, 0);
         self._requested_url = self.url;
 
+        if (is_about_blank) {
+            // A frame's first about:blank takes its creator's URL as is for
+            // its referrer, whatever the referrer policy (HTML "create a new
+            // browsing context"): Chrome 155 gives an iframe with no src, or
+            // src="about:blank", its parent's URL with the fragment. A later
+            // navigation to about:blank takes that navigation's referrer.
+            const initial_creator: ?*Frame = if (opts.reason == .initialFrameNavigation) self.parent else null;
+            const ref: ?[]const u8 = if (initial_creator) |creator| creator.url else opts.referer;
+            self._referrer = if (ref) |r| try self.page_arena.dupe(u8, r) else null;
+        }
+
         // even though about:blank navigations may share the same _data_, we
         // have to do this to make sure window.location is at a unique _address_.
         // If we don't do this, multiple window._location will have the same
@@ -827,6 +852,11 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
             self.origin = null;
         }
         try self.js.setOrigin(self.origin);
+
+        // about:blank and about:srcdoc documents inherit their creator's
+        // policy container, its embedder policy included.
+        self._coep = if (is_about_blank or is_srcdoc) (if (self.parent) |parent| parent._coep else false) else false;
+        try self.applyCrossOriginIsolation();
 
         // Assume we parsed the document.
         // It's important to force a reset during the following navigation.
@@ -1118,6 +1148,13 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
     }
 
     const session = target._session;
+
+    if (target.parent != null and is_about_something == false and session.load_resources.iframe == false) {
+        // The iframe has a window, but nothing gets loaded in it.
+        target.page.status.noteSkipped(.iframe);
+        arena.release();
+        return;
+    }
 
     // Per the HTML "navigate" steps, this is a fragment navigation only when
     // there's no document resource (no POST body), url equals the document's
@@ -1544,6 +1581,7 @@ fn _documentIsLoaded(self: *Frame) !void {
         event,
     );
     perf.markNavigation(.dom_content_loaded_event_end);
+    try self.schedulePaints();
 
     self._session.notification.dispatch(.frame_dom_content_loaded, &.{
         .req_id = self._req_id,
@@ -1770,6 +1808,13 @@ fn frameHeaderDoneCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.
         self.origin = try URL.getOrigin(self.page_arena, self.url);
     }
 
+    if (comptime lp.build_config.api_trace) {
+        // -Dapi_trace: response headers that turn a document's features on or off.
+        inline for (.{ "origin-trial", "server-timing", "cross-origin-opener-policy", "cross-origin-embedder-policy", "permissions-policy", "document-policy", "origin-agent-cluster" }) |name| {
+            if (transfer.responseHeader(name)) |value| std.debug.print("API-HDR {s} {s}: {s}\n", .{ self.url, name, value });
+        }
+    }
+
     if (self.parent != null and framing.allowed(self, transfer) == false) {
         log.debug(.frame, "x-frame-options blocked", .{ .url = self.url });
         // give this an opaque origin so that any request to the error page
@@ -1782,6 +1827,13 @@ fn frameHeaderDoneCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.
         self.origin = null;
     }
     try self.js.setOrigin(self.origin);
+
+    self._coep = embedderPolicyIsolates(transfer.responseHeader("cross-origin-embedder-policy"));
+    if (self.parent == null) {
+        self.page.cross_origin_isolated = self._coep and openerPolicyIsolates(transfer.responseHeader("cross-origin-opener-policy"));
+    }
+    try self.applyCrossOriginIsolation();
+    if (comptime lp.build_config.api_trace) self.runInitScript();
 
     // After any redirect, drop the original method/body/header so a later
     // Page.reload doesn't re-POST form data to the redirect target. Conservative
@@ -1819,6 +1871,11 @@ fn frameHeaderDoneCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.
 
     self._http_status = transfer.responseStatus();
     self._bot_challenge = transfer.botChallenge();
+    if (self._bot_challenge == .cloudflare and self._session.solve_bot_challenges) {
+        // The challenge script only reaches the clickable widget when its
+        // worker runs; enable it before the page's scripts start.
+        self._session.load_resources.worker = true;
+    }
     for (transfer.responseHeaders()) |hdr| {
         try self._http_headers.append(self.page_arena, .{
             .name = try self.page_arena.dupe(u8, hdr.name),
@@ -2248,13 +2305,15 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
     if (iframe._executed) {
         return;
     }
-    if (self._session.load_resources.iframe == false) {
-        self.page.status.noteSkipped(.iframe);
-        iframe._executed = true;
-        return;
-    }
 
     const src = blk: {
+        if (self._session.load_resources.iframe == false and iframe.hasContent()) {
+            // Only the content is skipped. Every connected iframe has a window,
+            // which scripts use without checking (iframe.contentWindow.eval).
+            self.page.status.noteSkipped(.iframe);
+            break :blk "about:blank";
+        }
+
         if (iframe.hasSrcdoc()) {
             // srcdoc takes precedence over src, even when empty
             break :blk "about:srcdoc";
@@ -2399,14 +2458,96 @@ pub fn iframeAddedCallback(self: *Frame, iframe: *IFrame) !void {
 
     // So we added a frame into a sorted list. If this frame is sorted relative
     // to the last frame, it's still sorted
-    const iframe_a = self.child_frames.items[frames_len - 2].iframe.?;
-    const iframe_b = self.child_frames.items[frames_len - 1].iframe.?;
-
-    if (iframe_a.asNode().compareDocumentPosition(iframe_b.asNode()) & 0x04 != 0) {
-        // b follows a (& 0x04 == 0x04), so the appended frame is in document
-        // order relative to the previous tail — the list is still sorted.
+    const tail = self.child_frames.items[frames_len - 2];
+    const appended = self.child_frames.items[frames_len - 1];
+    if (childFrameLessThan({}, tail, appended) or (!tail.isDocumentTreeFrame() and !appended.isDocumentTreeFrame())) {
         self.child_frames_sorted = true;
     }
+}
+
+/// window.crossOriginIsolated: the browsing context group is cross-origin
+/// isolated, this document sent a Cross-Origin-Embedder-Policy too, and its
+/// permissions policy allows cross-origin-isolated (a cross-origin iframe
+/// needs allow="cross-origin-isolated").
+pub fn isCrossOriginIsolated(self: *Frame) bool {
+    if (!self.page.cross_origin_isolated or !self._coep) return false;
+    return PermissionsPolicy.frameAllows(self, "cross-origin-isolated");
+}
+
+// -Dapi_trace: the file LP_INIT_SCRIPT runs in each document whose URL
+// holds LP_INIT_HOST, before any of its own scripts, to make a page's
+// choices repeatable (a seeded Math.random) for comparison with Chrome.
+fn runInitScript(self: *Frame) void {
+    const path = std.c.getenv("LP_INIT_SCRIPT") orelse return;
+    const host = std.mem.span(std.c.getenv("LP_INIT_HOST") orelse "");
+    if (std.mem.find(u8, self.url, host) == null) return;
+    const source = std.Io.Dir.cwd().readFileAlloc(lp.io, std.mem.span(path), self.page_arena, .limited(1 << 20)) catch |err| {
+        log.warn(.frame, "init script", .{ .err = err });
+        return;
+    };
+    var ls: JS.Local.Scope = undefined;
+    self.js.localScope(&ls);
+    defer ls.deinit();
+    ls.local.eval(source, null) catch |err| {
+        log.warn(.frame, "init script", .{ .err = err });
+    };
+}
+
+// What a cross-origin isolated document gets in Chrome 155: its finer clock
+// (5us rather than 100us) and the SharedArrayBuffer global, which V8 adds
+// after the context is set up, so last among the global's properties.
+fn applyCrossOriginIsolation(self: *Frame) !void {
+    const isolated = self.isCrossOriginIsolated();
+    self.window._performance._cross_origin_isolated = isolated;
+    if (!isolated) return;
+    var ls: JS.Local.Scope = undefined;
+    self.js.localScope(&ls);
+    defer ls.deinit();
+    ls.local.eval(
+        \\Object.defineProperty(globalThis, 'SharedArrayBuffer', {
+        \\  value: new WebAssembly.Memory({ initial: 0, maximum: 0, shared: true }).buffer.constructor,
+        \\  writable: true, enumerable: false, configurable: true,
+        \\});
+    , null) catch |err| {
+        log.debug(.frame, "SharedArrayBuffer global", .{ .err = err });
+    };
+}
+
+// A structured header's token, without its parameters.
+fn headerToken(value: ?[]const u8) []const u8 {
+    const raw = value orelse return "";
+    const end = std.mem.findScalar(u8, raw, ';') orelse raw.len;
+    return std.mem.trim(u8, raw[0..end], " \t");
+}
+
+fn embedderPolicyIsolates(value: ?[]const u8) bool {
+    const token = headerToken(value);
+    return std.mem.eql(u8, token, "require-corp") or std.mem.eql(u8, token, "credentialless");
+}
+
+fn openerPolicyIsolates(value: ?[]const u8) bool {
+    return std.mem.eql(u8, headerToken(value), "same-origin");
+}
+
+/// One of HTML's document-tree child navigables, which window.length and
+/// window[i] expose: Chrome 155 leaves out a frame whose iframe is in a
+/// shadow tree.
+pub fn isDocumentTreeFrame(self: *Frame) bool {
+    const iframe = self.iframe orelse return true;
+    return !iframe.asNode().isInShadowTree();
+}
+
+/// The order window[i] indexes child frames in: the document tree's frames
+/// in tree order, then those in shadow trees, which are never indexed.
+pub fn childFrameLessThan(_: void, a: *Frame, b: *Frame) bool {
+    const tree_a = a.isDocumentTreeFrame();
+    if (tree_a != b.isDocumentTreeFrame()) return tree_a;
+    if (!tree_a) return false;
+
+    const iframe_a = a.iframe orelse return false;
+    const iframe_b = b.iframe orelse return true;
+    // FOLLOWING bit: b follows a
+    return iframe_a.asNode().compareDocumentPosition(iframe_b.asNode()) & 0x04 != 0;
 }
 
 const OpenPopupOpts = struct {
@@ -2621,6 +2762,89 @@ fn queueEvent(self: *Frame, event: QueuedEvent) !void {
             }
         }.cleanup, 0, .{ .name = "frame.dispatchQueuedEvents" });
     }
+}
+
+// Chrome paints a document's first frame a few milliseconds after
+// DOMContentLoaded and presents it some 50ms later, which is when the paint
+// entries appear. A document with nothing to show yet paints once a script
+// gives it content, often in a shadow tree, as a widget does.
+fn schedulePaints(self: *Frame) !void {
+    const perf = self.window._performance;
+    if (perf._painted) return;
+    if (self.hasContent()) return self.queuePaints();
+
+    const Watch = struct {
+        frame: *Frame,
+        checks: u16 = 0,
+        // a check each frame-ish for 30s
+        const interval_ms = 50;
+        const max_checks = 600;
+        fn run(ctx: *anyopaque) !?u32 {
+            const watch: *@This() = @ptrCast(@alignCast(ctx));
+            const frame = watch.frame;
+            watch.checks += 1;
+            const done = frame.window._performance._painted or watch.checks >= max_checks;
+            if (!done and !frame.hasContent()) return interval_ms;
+            frame._factory.destroy(watch);
+            if (!done) try frame.queuePaints();
+            return null;
+        }
+        fn cancelled(ctx: *anyopaque) void {
+            const watch: *@This() = @ptrCast(@alignCast(ctx));
+            watch.frame._factory.destroy(watch);
+        }
+    };
+    const watch = try self._factory.create(Watch{ .frame = self });
+    errdefer self._factory.destroy(watch);
+    try self.js.scheduler.add(watch, Watch.run, Watch.interval_ms, .{ .name = "frame.paintWatch", .finalizer = Watch.cancelled });
+}
+
+fn queuePaints(self: *Frame) !void {
+    const perf = self.window._performance;
+    const Paint = struct {
+        frame: *Frame,
+        paint_time: f64,
+        fn run(ctx: *anyopaque) !?u32 {
+            const paint: *@This() = @ptrCast(@alignCast(ctx));
+            const frame = paint.frame;
+            const paint_time = paint.paint_time;
+            frame._factory.destroy(paint);
+            try frame.window._performance.addPaints(paint_time);
+            return null;
+        }
+        fn cancelled(ctx: *anyopaque) void {
+            const paint: *@This() = @ptrCast(@alignCast(ctx));
+            paint.frame._factory.destroy(paint);
+        }
+    };
+    const paint = try self._factory.create(Paint{ .frame = self, .paint_time = @round((perf.now() + 4.5) * 10) / 10 });
+    errdefer self._factory.destroy(paint);
+    try self.js.scheduler.add(paint, Paint.run, 50, .{ .name = "frame.firstPaint", .finalizer = Paint.cancelled });
+}
+
+// Text that isn't only whitespace, or an image, canvas, svg, video or form
+// control, in the flat tree (shadow trees included, unslotted children not):
+// what makes Chrome's first contentful paint.
+fn hasContent(self: *Frame) bool {
+    var walker = TreeWalker.Flat.init(self.document.asNode(), .{ .frame = self });
+    while (walker.next()) |node| {
+        if (node.is(Node.CData.Text)) |text| {
+            const data = text.asCData()._data.str();
+            if (std.mem.trim(u8, data, " \t\n\r\x0C").len == 0) continue;
+            const parent = node.flatTreeParentElement(self) orelse continue;
+            const parent_tag = parent.getTagNameLower();
+            inline for (.{ "script", "style", "title", "template", "noscript", "head" }) |hidden| {
+                if (std.mem.eql(u8, parent_tag, hidden)) break;
+            } else return true;
+            continue;
+        }
+        const element = node.is(Element) orelse continue;
+        const tag = element.getTagNameLower();
+        inline for (.{ "img", "canvas", "svg", "video", "input", "button", "select", "textarea", "iframe", "object", "embed" }) |name| {
+            if (std.mem.eql(u8, tag, name)) return true;
+        }
+    }
+    return false;
 }
 
 // An element that becomes inert can't stay focused. Fire its blur on the next tick
@@ -3169,6 +3393,26 @@ pub fn removeNode(self: *Frame, parent: *Node, child: *Node, opts: RemoveNodeOpt
         }
     }
     self.disconnectShadowIFrames(&shadow_roots);
+    // After the iframes: their walk adds the shadow roots nested in these.
+    self.disconnectShadowStyles(shadow_roots.items);
+}
+
+// A removed host's shadow trees leave with it: the sheets of their <style>
+// elements leave the cascade, as a light-tree <style>'s does.
+fn disconnectShadowStyles(self: *Frame, shadow_roots: []const *ShadowRoot) void {
+    for (shadow_roots) |shadow| {
+        var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow.asNode(), .{});
+        while (tw.next()) |el| {
+            const style = el.is(Element.Html.Style) orelse continue;
+            const sheet = style._sheet orelse continue;
+            const sheet_owner = el.ownerFrame(self);
+            removeStyleSheet(sheet_owner, sheet);
+            style._sheet = null;
+            if (sheet_owner) |owner| {
+                owner._style_manager.sheetModified();
+            }
+        }
+    }
 }
 
 fn removeStyleSheet(owner: ?*Frame, sheet: *CSSStyleSheet) void {
@@ -3388,7 +3632,9 @@ fn _insertNodeRelative(self: *Frame, comptime from_parser: bool, parent: *Node, 
     // The parser path does its own (limited) notification and
     // connected-callback work, then returns.
     if (comptime from_parser) {
-        // Not domChanged: live collections keep their cursors mid-parse.
+        // Not domChanged: the parser caches root lookups on dom_version.
+        // Live collections watch parse_version too, so they still see it.
+        self.page.parse_version +%= 1;
         self.styleChanged();
 
         // Main-document parser insertions notify per node: scripts running
@@ -3528,6 +3774,7 @@ pub fn attributeChange(self: *Frame, element: *Element, name: String, value: Str
     }
 
     observers.notifyAttributeChange(self, element, name, old_value);
+    Element.aria_elements.attributeChanged(element, name.str(), self);
 
     // Handle slot assignment changes
     if (name.eql(comptime .wrap("slot"))) {
@@ -3567,6 +3814,7 @@ pub fn attributeRemove(self: *Frame, element: *Element, name: String, old_value:
     }
 
     observers.notifyAttributeChange(self, element, name, old_value);
+    Element.aria_elements.attributeChanged(element, name.str(), self);
 
     // Handle slot assignment changes
     if (name.eql(comptime .wrap("slot"))) {
@@ -3639,6 +3887,15 @@ pub fn updateRangesForSplitText(self: *Frame, target: *Node, new_node: *Node, of
     while (it) |link| : (it = link.next) {
         const ar: *AbstractRange = @fieldParentPtr("_range_link", link);
         ar.updateForSplitText(target, new_node, offset, parent, node_index);
+    }
+}
+
+/// Update all live ranges for a Text node normalize() merges into `node`.
+pub fn updateRangesForNormalize(self: *Frame, node: *Node, current: *Node, parent: *Node, current_index: u32, length: u32) void {
+    var it: ?*std.DoublyLinkedList.Node = self._live_ranges.first;
+    while (it) |link| : (it = link.next) {
+        const ar: *AbstractRange = @fieldParentPtr("_range_link", link);
+        ar.updateForNormalize(node, current, parent, current_index, length);
     }
 }
 
@@ -4263,6 +4520,8 @@ test "WebApi: Frame" {
 
 test "WebApi: Frames" {
     try testing.htmlRunner("frames", .{});
+    testing.expectLog(&.{.disabled});
+    try testing.htmlRunner("frames_disabled.html", .{ .load_resources = .{ .iframe = false } });
 }
 
 test "WebApi: Frame Blob" {

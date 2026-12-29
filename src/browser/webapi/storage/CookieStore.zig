@@ -541,12 +541,13 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "CookieStore";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "set";
     };
 
+    pub const delete = bridge.function(CookieStore.delete, .{});
     pub const get = bridge.function(CookieStore.get, .{});
     pub const getAll = bridge.function(CookieStore.getAll, .{});
     pub const set = bridge.function(CookieStore.set, .{});
-    pub const delete = bridge.function(CookieStore.delete, .{});
     pub const onchange = EventTarget.handlerAccessor(CookieStore, "change");
 };
 

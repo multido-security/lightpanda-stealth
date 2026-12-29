@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
@@ -35,6 +36,10 @@ _delta_x: f64,
 _delta_y: f64,
 _delta_z: f64,
 _delta_mode: u32,
+// the legacy mousewheel deltas: given in the init dictionary, or else made
+// from deltaX and deltaY
+_wheel_delta_x: i32,
+_wheel_delta_y: i32,
 
 const DOM_DELTA_PIXEL: u32 = 0x00;
 const DOM_DELTA_LINE: u32 = 0x01;
@@ -45,7 +50,19 @@ const WheelEventOptions = struct {
     deltaX: f64 = 0.0,
     deltaY: f64 = 0.0,
     deltaZ: f64 = 0.0,
+    wheelDeltaX: i32 = 0,
+    wheelDeltaY: i32 = 0,
 };
+
+// A script's event takes deltaX/deltaY as they are (truncated), as Chrome 155
+// does. A wheel turned by the user reports the old IE units: 120 for each 100
+// pixels, and the opposite sign.
+fn legacyDelta(given: i32, delta: f64, trusted: bool) i32 {
+    if (given != 0) return given;
+    const value = if (trusted) -delta * 1.2 else delta;
+    if (!std.math.isFinite(value)) return 0;
+    return @intFromFloat(std.math.clamp(@trunc(value), -2147483648.0, 2147483647.0));
+}
 
 pub const Options = Event.inheritOptions(
     WheelEvent,
@@ -91,6 +108,8 @@ fn initWithTrusted(typ: []const u8, _opts: ?Options, trusted: bool, frame: *Fram
             ._delta_y = opts.deltaY,
             ._delta_z = opts.deltaZ,
             ._delta_mode = opts.deltaMode,
+            ._wheel_delta_x = legacyDelta(opts.wheelDeltaX, opts.deltaX, trusted),
+            ._wheel_delta_y = legacyDelta(opts.wheelDeltaY, opts.deltaY, trusted),
         },
     );
 
@@ -118,6 +137,18 @@ fn getDeltaMode(self: *const WheelEvent) u32 {
     return self._delta_mode;
 }
 
+fn getWheelDeltaX(self: *const WheelEvent) i32 {
+    return self._wheel_delta_x;
+}
+
+fn getWheelDeltaY(self: *const WheelEvent) i32 {
+    return self._wheel_delta_y;
+}
+
+fn getWheelDelta(self: *const WheelEvent) i32 {
+    return if (self._wheel_delta_y != 0) self._wheel_delta_y else self._wheel_delta_x;
+}
+
 pub const JsApi = struct {
     pub const bridge = js.Bridge(WheelEvent);
 
@@ -131,9 +162,14 @@ pub const JsApi = struct {
     pub const deltaY = bridge.accessor(WheelEvent.getDeltaY, null, .{});
     pub const deltaZ = bridge.accessor(WheelEvent.getDeltaZ, null, .{});
     pub const deltaMode = bridge.accessor(WheelEvent.getDeltaMode, null, .{});
+    pub const wheelDeltaX = bridge.accessor(WheelEvent.getWheelDeltaX, null, .{});
+    pub const wheelDeltaY = bridge.accessor(WheelEvent.getWheelDeltaY, null, .{});
+    pub const wheelDelta = bridge.accessor(WheelEvent.getWheelDelta, null, .{});
     pub const DOM_DELTA_PIXEL = bridge.property(WheelEvent.DOM_DELTA_PIXEL, .{ .template = true });
     pub const DOM_DELTA_LINE = bridge.property(WheelEvent.DOM_DELTA_LINE, .{ .template = true });
     pub const DOM_DELTA_PAGE = bridge.property(WheelEvent.DOM_DELTA_PAGE, .{ .template = true });
+    // no device here reports momentum scrolling
+    pub const momentum = bridge.fixed(false, .{});
 };
 
 const testing = @import("../../../testing.zig");

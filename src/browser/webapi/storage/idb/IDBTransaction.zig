@@ -777,15 +777,15 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const objectStoreNames = bridge.accessor(IDBTransaction.getObjectStoreNames, null, .{});
     pub const mode = bridge.accessor(IDBTransaction.getMode, null, .{});
     pub const durability = bridge.accessor(IDBTransaction.getDurability, null, .{});
     pub const db = bridge.accessor(IDBTransaction.getDb, null, .{});
-    pub const objectStoreNames = bridge.accessor(IDBTransaction.getObjectStoreNames, null, .{});
     pub const @"error" = bridge.accessor(IDBTransaction.getError, null, .{ .null_as_undefined = true });
-    pub const objectStore = bridge.function(IDBTransaction.objectStore, .{});
-    pub const abort = bridge.function(IDBTransaction.abort, .{});
-    pub const commit = bridge.function(IDBTransaction.commit, .{});
+    pub const onabort = EventTarget.handlerAccessor(IDBTransaction, "abort");
     pub const oncomplete = EventTarget.handlerAccessor(IDBTransaction, "complete");
     pub const onerror = EventTarget.handlerAccessor(IDBTransaction, "error");
-    pub const onabort = EventTarget.handlerAccessor(IDBTransaction, "abort");
+    pub const abort = bridge.function(IDBTransaction.abort, .{});
+    pub const commit = bridge.function(IDBTransaction.commit, .{});
+    pub const objectStore = bridge.function(IDBTransaction.objectStore, .{});
 };

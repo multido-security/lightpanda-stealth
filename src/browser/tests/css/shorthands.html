@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<head>
+  <script src="../testing.js"></script>
+</head>
+
+<!--
+  Shorthands in CSSStyleDeclaration: each one sets its longhands, and reads
+  back in its shortest form, or "" when the longhands can't make it. Every
+  expected value is what Chrome 155 gives for the same script.
+-->
+
+<script id=shorthands_chrome>
+{
+const R = {};
+function dump(st, sh) {
+  const items = [];
+  for (let i = 0; i < st.length; i++) { const n = st.item(i); items.push(n + '=' + st.getPropertyValue(n) + (st.getPropertyPriority(n) ? '!' : '')); }
+  return { len: st.length, items: items.join('; '), sh: sh ? st.getPropertyValue(sh) : undefined, pri: sh ? st.getPropertyPriority(sh) : undefined, css: st.cssText };
+}
+const cases = {
+  'margin': ['1px', '1px 2px', '1px 2px 3px', '1px 2px 3px 4px', '1px 1px 1px 1px', '1px 2px 1px 2px', '1px 2px 3px 2px', '0', 'auto', '1px auto', 'inherit', 'initial', 'unset', 'revert', 'calc(1px + 2px) 3%', '.5em', '-1px', '1PX', 'red', '1px 2px 3px 4px 5px', 'inherit 1px', 'var(--x)', '1px var(--x)', 'anchor-size(width)'],
+  'padding': ['1px 2px', '-1px', 'auto', '0 0', '5%'],
+  'inset': ['1px', 'auto', '1px 2px 3px', 'auto 0'],
+  'border-width': ['1px', 'thin medium', '1px 2px 3px 4px', 'thick', '-1px', 'red', '0'],
+  'border-style': ['solid', 'solid dashed', 'none dotted double groove', 'foo'],
+  'border-color': ['red', 'red blue', '#fff rgb(1,2,3) transparent currentcolor', 'RED', '#FFF', 'rgba(0,0,0,0.5)', '1px'],
+  'border-top': ['1px solid red', 'solid', 'red', '1px', 'red solid 2px', 'thin', 'none', '0', 'solid solid', '1px 2px', 'inherit'],
+  'border': ['1px solid red', 'solid', '1px', 'none', '0', 'red', 'inherit', '2px dashed rgb(1, 2, 3)', '1px solid red solid', 'medium none currentcolor', 'initial'],
+  'border-radius': ['5px', '5px 10px', '5px 10px 15px', '5px 10px 15px 20px', '5px / 10px', '1px 2px / 3px 4px 5px', '50%', '10px 10px / 10px 10px', '1px 2px 3px 4px / 1px 2px 3px 4px', '-1px', '1px / 2px / 3px'],
+  'outline': ['1px solid red', 'solid', 'red', '0', 'none', 'auto', 'red dotted thick', 'invert', '1px'],
+  'gap': ['10px', '10px 20px', 'normal', '10px normal', '5%', '-1px'],
+  'flex': ['1', 'auto', 'none', 'initial', '1 1', '1 2 3px', '2 2', '0', '10px', '1 0 auto', '0 0 0', 'content', '1 auto', 'auto 1', '0 1 auto', '1 1 0%', '2 3', '1 30%', '-1', 'inherit'],
+  'flex-flow': ['row', 'column wrap', 'wrap', 'wrap column', 'row nowrap', 'column-reverse wrap-reverse', 'nowrap'],
+  'place-items': ['center', 'center start', 'start end', 'baseline', 'first baseline', 'normal', 'last baseline center', 'stretch', 'normal legacy', 'auto'],
+  'place-content': ['center', 'center start', 'space-between', 'start space-around', 'baseline', 'normal', 'first baseline start', 'stretch'],
+  'place-self': ['auto', 'center', 'start end', 'auto auto', 'baseline', 'normal'],
+  'list-style': ['none', 'square', 'inside', 'square inside', 'url(a.png)', 'none inside', 'disc outside none', 'inherit', 'outside', 'none none', 'decimal'],
+  'text-decoration': ['underline', 'underline red', 'underline dotted red', 'none', 'underline 2px', 'line-through wavy blue 3px', 'red', 'underline overline', 'auto'],
+  'overflow': ['hidden', 'hidden auto', 'auto auto', 'clip visible'],
+  'columns': ['2', '100px', '2 100px', 'auto', 'auto auto', '100px 3', '2 auto'],
+  'inset-block': ['1px', '1px 2px', 'auto'],
+  'inset-inline': ['1px 1px', '1px auto'],
+  'margin-block': ['1px', '1px 2px', 'auto'],
+  'margin-inline': ['1px 2px', '0 auto'],
+  'padding-block': ['1px', '1px 2px'],
+  'padding-inline': ['3px 3px', '1px 2px'],
+};
+for (const [sh, vals] of Object.entries(cases)) {
+  for (const v of vals) {
+    const d = document.createElement('div');
+    d.style.setProperty(sh, v);
+    R['set ' + sh + ': ' + v] = dump(d.style, sh);
+  }
+}
+// important
+{ const d = document.createElement('div'); d.style.setProperty('margin', '1px 2px', 'important'); R['imp margin'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.setProperty('border', '1px solid red', 'important'); R['imp border'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.cssText = 'margin: 1px !important; margin-left: 2px'; R['block imp then normal'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.cssText = 'margin: 1px !important; margin-left: 2px !important'; R['block imp then imp'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.setProperty('margin', '1px', 'important'); d.style.setProperty('margin-left', '2px'); R['set imp then normal'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.margin = '1px'; d.style.setProperty('margin-left', '2px', 'important'); R['mixed priority'] = dump(d.style, 'margin'); }
+// order
+{ const d = document.createElement('div'); d.style.cssText = 'margin-left:5px; color:red; margin: 1px'; R['order cssText ml color margin'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.marginTop = '1px'; d.style.color = 'red'; d.style.marginTop = '2px'; R['order reset longhand'] = dump(d.style); }
+{ const d = document.createElement('div'); d.style.color = 'red'; d.style.marginLeft = '3px'; d.style.margin = '1px'; R['order shorthand over longhand'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.marginLeft = '3px'; d.style.color = 'red'; d.style.marginTop = '1px'; d.style.marginRight = '1px'; d.style.marginBottom = '1px'; R['order longhands split'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.cssText = 'margin: 1px; color: red; margin-top: 2px'; R['order block margin color mt'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.cssText = 'color: red; color: blue; margin: 1px; color: green'; R['order dup'] = dump(d.style); }
+{ const d = document.createElement('div'); d.setAttribute('style', 'margin: 1px 2px; color: red'); R['attr parse'] = dump(d.style, 'margin'); R['attr parse attr'] = d.getAttribute('style'); d.style.color = 'blue'; R['attr after set'] = d.getAttribute('style'); }
+// partial
+{ const d = document.createElement('div'); d.style.marginTop = '1px'; d.style.marginRight = '1px'; d.style.marginBottom = '1px'; R['partial 3'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.margin = '1px'; d.style.marginTop = 'inherit'; R['mixed keyword'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.margin = 'var(--x)'; d.style.marginTop = '1px'; R['pending then longhand'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.margin = 'var(--x)'; R['pending removeProperty longhand'] = [d.style.removeProperty('margin-top'), d.style.cssText]; }
+// removeProperty
+{ const d = document.createElement('div'); d.style.margin = '1px 2px'; d.style.color = 'red'; const r = d.style.removeProperty('margin'); R['remove margin'] = [r, d.style.cssText, d.style.length]; }
+{ const d = document.createElement('div'); d.style.marginTop = '1px'; d.style.marginLeft = '2px'; const r = d.style.removeProperty('margin'); R['remove partial margin'] = [r, d.style.cssText, d.style.length]; }
+{ const d = document.createElement('div'); d.style.margin = '1px'; const r = d.style.removeProperty('margin-top'); R['remove longhand'] = [r, d.style.cssText, d.style.margin]; }
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; const r = d.style.removeProperty('border-top'); R['remove border-top'] = [r, d.style.cssText, d.style.length]; }
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; const r = d.style.removeProperty('border-color'); R['remove border-color'] = [r, d.style.cssText, d.style.length]; }
+// invalid rejected whole keeps old
+{ const d = document.createElement('div'); d.style.margin = '1px'; d.style.margin = 'foo'; R['invalid keeps'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.margin = '1px'; d.style.margin = ''; R['empty removes'] = dump(d.style, 'margin'); }
+// border variants
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; d.style.borderTopColor = 'blue'; R['border one color diff'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; d.style.borderTopWidth = '2px'; d.style.borderTopColor = 'blue'; d.style.borderTopStyle = 'dashed'; R['border top diff'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.borderTop = '1px solid red'; d.style.borderRight = '1px solid red'; d.style.borderBottom = '1px solid red'; d.style.borderLeft = '1px solid red'; R['border 4 sides no image'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.borderWidth = '1px'; d.style.borderStyle = 'solid'; d.style.borderColor = 'red'; R['border wsc'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; d.style.borderImage = 'url(a.png) 30'; R['border with image'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.cssText = 'border-top: 1px solid red; border-bottom: 2px solid red'; R['border tb'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; d.style.borderLeftStyle = 'none'; R['border left style diff'] = dump(d.style, 'border-style'); }
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; R['border getters'] = ['border-top', 'border-width', 'border-style', 'border-color', 'border-image', 'border-left'].map(p => p + '=' + d.style.getPropertyValue(p)).join('; '); }
+{ const d = document.createElement('div'); d.style.borderRadius = '1px 2px / 3px'; R['radius getters'] = ['border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius'].map(p => p + '=' + d.style.getPropertyValue(p)).join('; '); }
+// camelCase getters
+{ const d = document.createElement('div'); d.style.flex = '1'; R['flex camel'] = [d.style.flex, d.style.flexGrow, d.style.flexShrink, d.style.flexBasis].join('|'); }
+{ const d = document.createElement('div'); d.style.overflow = 'hidden'; d.style.overflowX = 'auto'; R['overflow partial'] = dump(d.style, 'overflow'); }
+{ const d = document.createElement('div'); d.style.inset = '1px'; R['inset get insetBlock'] = [d.style.insetBlock, d.style.insetInline, d.style.insetBlockStart]; }
+{ const d = document.createElement('div'); d.style.marginBlock = '1px'; d.style.marginInline = '2px'; R['margin-block+inline'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.margin = '1px'; R['margin then block get'] = [d.style.marginBlock, d.style.marginInline, d.style.marginBlockStart]; }
+{ const d = document.createElement('div'); d.style.padding = '1px'; d.style.paddingInlineStart = '2px'; R['padding + inline-start'] = dump(d.style, 'padding'); }
+// rule style
+{ const s = document.createElement('style'); s.textContent = '.x { margin: 1px 2px; border: 1px solid red; flex: 1 }'; document.head.appendChild(s); const st = s.sheet.cssRules[0].style; R['rule style'] = dump(st, 'margin'); R['rule cssText'] = s.sheet.cssRules[0].cssText; }
+const expected = {
+  "set margin: 1px": {"len": 4, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=1px", "sh": "1px", "pri": "", "css": "margin: 1px;"},
+  "set margin: 1px 2px": {"len": 4, "items": "margin-top=1px; margin-right=2px; margin-bottom=1px; margin-left=2px", "sh": "1px 2px", "pri": "", "css": "margin: 1px 2px;"},
+  "set margin: 1px 2px 3px": {"len": 4, "items": "margin-top=1px; margin-right=2px; margin-bottom=3px; margin-left=2px", "sh": "1px 2px 3px", "pri": "", "css": "margin: 1px 2px 3px;"},
+  "set margin: 1px 2px 3px 4px": {"len": 4, "items": "margin-top=1px; margin-right=2px; margin-bottom=3px; margin-left=4px", "sh": "1px 2px 3px 4px", "pri": "", "css": "margin: 1px 2px 3px 4px;"},
+  "set margin: 1px 1px 1px 1px": {"len": 4, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=1px", "sh": "1px", "pri": "", "css": "margin: 1px;"},
+  "set margin: 1px 2px 1px 2px": {"len": 4, "items": "margin-top=1px; margin-right=2px; margin-bottom=1px; margin-left=2px", "sh": "1px 2px", "pri": "", "css": "margin: 1px 2px;"},
+  "set margin: 1px 2px 3px 2px": {"len": 4, "items": "margin-top=1px; margin-right=2px; margin-bottom=3px; margin-left=2px", "sh": "1px 2px 3px", "pri": "", "css": "margin: 1px 2px 3px;"},
+  "set margin: 0": {"len": 4, "items": "margin-top=0px; margin-right=0px; margin-bottom=0px; margin-left=0px", "sh": "0px", "pri": "", "css": "margin: 0px;"},
+  "set margin: auto": {"len": 4, "items": "margin-top=auto; margin-right=auto; margin-bottom=auto; margin-left=auto", "sh": "auto", "pri": "", "css": "margin: auto;"},
+  "set margin: 1px auto": {"len": 4, "items": "margin-top=1px; margin-right=auto; margin-bottom=1px; margin-left=auto", "sh": "1px auto", "pri": "", "css": "margin: 1px auto;"},
+  "set margin: inherit": {"len": 4, "items": "margin-top=inherit; margin-right=inherit; margin-bottom=inherit; margin-left=inherit", "sh": "inherit", "pri": "", "css": "margin: inherit;"},
+  "set margin: initial": {"len": 4, "items": "margin-top=initial; margin-right=initial; margin-bottom=initial; margin-left=initial", "sh": "initial", "pri": "", "css": "margin: initial;"},
+  "set margin: unset": {"len": 4, "items": "margin-top=unset; margin-right=unset; margin-bottom=unset; margin-left=unset", "sh": "unset", "pri": "", "css": "margin: unset;"},
+  "set margin: revert": {"len": 4, "items": "margin-top=revert; margin-right=revert; margin-bottom=revert; margin-left=revert", "sh": "revert", "pri": "", "css": "margin: revert;"},
+  "set margin: calc(1px + 2px) 3%": {"len": 4, "items": "margin-top=calc(3px); margin-right=3%; margin-bottom=calc(3px); margin-left=3%", "sh": "calc(3px) 3%", "pri": "", "css": "margin: calc(3px) 3%;"},
+  "set margin: .5em": {"len": 4, "items": "margin-top=0.5em; margin-right=0.5em; margin-bottom=0.5em; margin-left=0.5em", "sh": "0.5em", "pri": "", "css": "margin: 0.5em;"},
+  "set margin: -1px": {"len": 4, "items": "margin-top=-1px; margin-right=-1px; margin-bottom=-1px; margin-left=-1px", "sh": "-1px", "pri": "", "css": "margin: -1px;"},
+  "set margin: 1PX": {"len": 4, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=1px", "sh": "1px", "pri": "", "css": "margin: 1px;"},
+  "set margin: red": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set margin: 1px 2px 3px 4px 5px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set margin: inherit 1px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set margin: var(--x)": {"len": 4, "items": "margin-top=; margin-right=; margin-bottom=; margin-left=", "sh": "var(--x)", "pri": "", "css": "margin: var(--x);"},
+  "set margin: 1px var(--x)": {"len": 4, "items": "margin-top=; margin-right=; margin-bottom=; margin-left=", "sh": "1px var(--x)", "pri": "", "css": "margin: 1px var(--x);"},
+  "set margin: anchor-size(width)": {"len": 4, "items": "margin-top=anchor-size(width); margin-right=anchor-size(width); margin-bottom=anchor-size(width); margin-left=anchor-size(width)", "sh": "anchor-size(width)", "pri": "", "css": "margin: anchor-size(width);"},
+  "set padding: 1px 2px": {"len": 4, "items": "padding-top=1px; padding-right=2px; padding-bottom=1px; padding-left=2px", "sh": "1px 2px", "pri": "", "css": "padding: 1px 2px;"},
+  "set padding: -1px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set padding: auto": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set padding: 0 0": {"len": 4, "items": "padding-top=0px; padding-right=0px; padding-bottom=0px; padding-left=0px", "sh": "0px", "pri": "", "css": "padding: 0px;"},
+  "set padding: 5%": {"len": 4, "items": "padding-top=5%; padding-right=5%; padding-bottom=5%; padding-left=5%", "sh": "5%", "pri": "", "css": "padding: 5%;"},
+  "set inset: 1px": {"len": 4, "items": "top=1px; right=1px; bottom=1px; left=1px", "sh": "1px", "pri": "", "css": "inset: 1px;"},
+  "set inset: auto": {"len": 4, "items": "top=auto; right=auto; bottom=auto; left=auto", "sh": "auto", "pri": "", "css": "inset: auto;"},
+  "set inset: 1px 2px 3px": {"len": 4, "items": "top=1px; right=2px; bottom=3px; left=2px", "sh": "1px 2px 3px", "pri": "", "css": "inset: 1px 2px 3px;"},
+  "set inset: auto 0": {"len": 4, "items": "top=auto; right=0px; bottom=auto; left=0px", "sh": "auto 0px", "pri": "", "css": "inset: auto 0px;"},
+  "set border-width: 1px": {"len": 4, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px", "sh": "1px", "pri": "", "css": "border-width: 1px;"},
+  "set border-width: thin medium": {"len": 4, "items": "border-top-width=thin; border-right-width=medium; border-bottom-width=thin; border-left-width=medium", "sh": "thin medium", "pri": "", "css": "border-width: thin medium;"},
+  "set border-width: 1px 2px 3px 4px": {"len": 4, "items": "border-top-width=1px; border-right-width=2px; border-bottom-width=3px; border-left-width=4px", "sh": "1px 2px 3px 4px", "pri": "", "css": "border-width: 1px 2px 3px 4px;"},
+  "set border-width: thick": {"len": 4, "items": "border-top-width=thick; border-right-width=thick; border-bottom-width=thick; border-left-width=thick", "sh": "thick", "pri": "", "css": "border-width: thick;"},
+  "set border-width: -1px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-width: red": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-width: 0": {"len": 4, "items": "border-top-width=0px; border-right-width=0px; border-bottom-width=0px; border-left-width=0px", "sh": "0px", "pri": "", "css": "border-width: 0px;"},
+  "set border-style: solid": {"len": 4, "items": "border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid", "sh": "solid", "pri": "", "css": "border-style: solid;"},
+  "set border-style: solid dashed": {"len": 4, "items": "border-top-style=solid; border-right-style=dashed; border-bottom-style=solid; border-left-style=dashed", "sh": "solid dashed", "pri": "", "css": "border-style: solid dashed;"},
+  "set border-style: none dotted double groove": {"len": 4, "items": "border-top-style=none; border-right-style=dotted; border-bottom-style=double; border-left-style=groove", "sh": "none dotted double groove", "pri": "", "css": "border-style: none dotted double groove;"},
+  "set border-style: foo": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-color: red": {"len": 4, "items": "border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red", "sh": "red", "pri": "", "css": "border-color: red;"},
+  "set border-color: red blue": {"len": 4, "items": "border-top-color=red; border-right-color=blue; border-bottom-color=red; border-left-color=blue", "sh": "red blue", "pri": "", "css": "border-color: red blue;"},
+  "set border-color: #fff rgb(1,2,3) transparent currentcolor": {"len": 4, "items": "border-top-color=rgb(255, 255, 255); border-right-color=rgb(1, 2, 3); border-bottom-color=transparent; border-left-color=currentcolor", "sh": "rgb(255, 255, 255) rgb(1, 2, 3) transparent currentcolor", "pri": "", "css": "border-color: rgb(255, 255, 255) rgb(1, 2, 3) transparent currentcolor;"},
+  "set border-color: RED": {"len": 4, "items": "border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red", "sh": "red", "pri": "", "css": "border-color: red;"},
+  "set border-color: #FFF": {"len": 4, "items": "border-top-color=rgb(255, 255, 255); border-right-color=rgb(255, 255, 255); border-bottom-color=rgb(255, 255, 255); border-left-color=rgb(255, 255, 255)", "sh": "rgb(255, 255, 255)", "pri": "", "css": "border-color: rgb(255, 255, 255);"},
+  "set border-color: rgba(0,0,0,0.5)": {"len": 4, "items": "border-top-color=rgba(0, 0, 0, 0.5); border-right-color=rgba(0, 0, 0, 0.5); border-bottom-color=rgba(0, 0, 0, 0.5); border-left-color=rgba(0, 0, 0, 0.5)", "sh": "rgba(0, 0, 0, 0.5)", "pri": "", "css": "border-color: rgba(0, 0, 0, 0.5);"},
+  "set border-color: 1px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-top: 1px solid red": {"len": 3, "items": "border-top-width=1px; border-top-style=solid; border-top-color=red", "sh": "1px solid red", "pri": "", "css": "border-top: 1px solid red;"},
+  "set border-top: solid": {"len": 3, "items": "border-top-width=medium; border-top-style=solid; border-top-color=currentcolor", "sh": "solid", "pri": "", "css": "border-top: solid;"},
+  "set border-top: red": {"len": 3, "items": "border-top-width=medium; border-top-style=none; border-top-color=red", "sh": "red", "pri": "", "css": "border-top: red;"},
+  "set border-top: 1px": {"len": 3, "items": "border-top-width=1px; border-top-style=none; border-top-color=currentcolor", "sh": "1px", "pri": "", "css": "border-top: 1px;"},
+  "set border-top: red solid 2px": {"len": 3, "items": "border-top-width=2px; border-top-style=solid; border-top-color=red", "sh": "2px solid red", "pri": "", "css": "border-top: 2px solid red;"},
+  "set border-top: thin": {"len": 3, "items": "border-top-width=thin; border-top-style=none; border-top-color=currentcolor", "sh": "thin", "pri": "", "css": "border-top: thin;"},
+  "set border-top: none": {"len": 3, "items": "border-top-width=medium; border-top-style=none; border-top-color=currentcolor", "sh": "", "pri": "", "css": "border-top-width: medium; border-top-style: none; border-top-color: currentcolor;"},
+  "set border-top: 0": {"len": 3, "items": "border-top-width=0px; border-top-style=none; border-top-color=currentcolor", "sh": "0px", "pri": "", "css": "border-top: 0px;"},
+  "set border-top: solid solid": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-top: 1px 2px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-top: inherit": {"len": 3, "items": "border-top-width=inherit; border-top-style=inherit; border-top-color=inherit", "sh": "inherit", "pri": "", "css": "border-top: inherit;"},
+  "set border: 1px solid red": {"len": 17, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "1px solid red", "pri": "", "css": "border: 1px solid red;"},
+  "set border: solid": {"len": 17, "items": "border-top-width=medium; border-right-width=medium; border-bottom-width=medium; border-left-width=medium; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "solid", "pri": "", "css": "border: solid;"},
+  "set border: 1px": {"len": 17, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=none; border-right-style=none; border-bottom-style=none; border-left-style=none; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "1px", "pri": "", "css": "border: 1px;"},
+  "set border: none": {"len": 17, "items": "border-top-width=medium; border-right-width=medium; border-bottom-width=medium; border-left-width=medium; border-top-style=none; border-right-style=none; border-bottom-style=none; border-left-style=none; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "", "pri": "", "css": "border-width: medium; border-style: none; border-color: currentcolor; border-image: none;"},
+  "set border: 0": {"len": 17, "items": "border-top-width=0px; border-right-width=0px; border-bottom-width=0px; border-left-width=0px; border-top-style=none; border-right-style=none; border-bottom-style=none; border-left-style=none; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "0px", "pri": "", "css": "border: 0px;"},
+  "set border: red": {"len": 17, "items": "border-top-width=medium; border-right-width=medium; border-bottom-width=medium; border-left-width=medium; border-top-style=none; border-right-style=none; border-bottom-style=none; border-left-style=none; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "red", "pri": "", "css": "border: red;"},
+  "set border: inherit": {"len": 17, "items": "border-top-color=inherit; border-top-style=inherit; border-top-width=inherit; border-right-color=inherit; border-right-style=inherit; border-right-width=inherit; border-bottom-color=inherit; border-bottom-style=inherit; border-bottom-width=inherit; border-left-color=inherit; border-left-style=inherit; border-left-width=inherit; border-image-source=inherit; border-image-slice=inherit; border-image-width=inherit; border-image-outset=inherit; border-image-repeat=inherit", "sh": "inherit", "pri": "", "css": "border: inherit;"},
+  "set border: 2px dashed rgb(1, 2, 3)": {"len": 17, "items": "border-top-width=2px; border-right-width=2px; border-bottom-width=2px; border-left-width=2px; border-top-style=dashed; border-right-style=dashed; border-bottom-style=dashed; border-left-style=dashed; border-top-color=rgb(1, 2, 3); border-right-color=rgb(1, 2, 3); border-bottom-color=rgb(1, 2, 3); border-left-color=rgb(1, 2, 3); border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "2px dashed rgb(1, 2, 3)", "pri": "", "css": "border: 2px dashed rgb(1, 2, 3);"},
+  "set border: 1px solid red solid": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border: medium none currentcolor": {"len": 17, "items": "border-top-width=medium; border-right-width=medium; border-bottom-width=medium; border-left-width=medium; border-top-style=none; border-right-style=none; border-bottom-style=none; border-left-style=none; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "", "pri": "", "css": "border-width: medium; border-style: none; border-color: currentcolor; border-image: none;"},
+  "set border: initial": {"len": 17, "items": "border-top-color=initial; border-top-style=initial; border-top-width=initial; border-right-color=initial; border-right-style=initial; border-right-width=initial; border-bottom-color=initial; border-bottom-style=initial; border-bottom-width=initial; border-left-color=initial; border-left-style=initial; border-left-width=initial; border-image-source=initial; border-image-slice=initial; border-image-width=initial; border-image-outset=initial; border-image-repeat=initial", "sh": "initial", "pri": "", "css": "border: initial;"},
+  "set border-radius: 5px": {"len": 4, "items": "border-top-left-radius=5px; border-top-right-radius=5px; border-bottom-right-radius=5px; border-bottom-left-radius=5px", "sh": "5px", "pri": "", "css": "border-radius: 5px;"},
+  "set border-radius: 5px 10px": {"len": 4, "items": "border-top-left-radius=5px; border-top-right-radius=10px; border-bottom-right-radius=5px; border-bottom-left-radius=10px", "sh": "5px 10px", "pri": "", "css": "border-radius: 5px 10px;"},
+  "set border-radius: 5px 10px 15px": {"len": 4, "items": "border-top-left-radius=5px; border-top-right-radius=10px; border-bottom-right-radius=15px; border-bottom-left-radius=10px", "sh": "5px 10px 15px", "pri": "", "css": "border-radius: 5px 10px 15px;"},
+  "set border-radius: 5px 10px 15px 20px": {"len": 4, "items": "border-top-left-radius=5px; border-top-right-radius=10px; border-bottom-right-radius=15px; border-bottom-left-radius=20px", "sh": "5px 10px 15px 20px", "pri": "", "css": "border-radius: 5px 10px 15px 20px;"},
+  "set border-radius: 5px / 10px": {"len": 4, "items": "border-top-left-radius=5px 10px; border-top-right-radius=5px 10px; border-bottom-right-radius=5px 10px; border-bottom-left-radius=5px 10px", "sh": "5px / 10px", "pri": "", "css": "border-radius: 5px / 10px;"},
+  "set border-radius: 1px 2px / 3px 4px 5px": {"len": 4, "items": "border-top-left-radius=1px 3px; border-top-right-radius=2px 4px; border-bottom-right-radius=1px 5px; border-bottom-left-radius=2px 4px", "sh": "1px 2px / 3px 4px 5px", "pri": "", "css": "border-radius: 1px 2px / 3px 4px 5px;"},
+  "set border-radius: 50%": {"len": 4, "items": "border-top-left-radius=50%; border-top-right-radius=50%; border-bottom-right-radius=50%; border-bottom-left-radius=50%", "sh": "50%", "pri": "", "css": "border-radius: 50%;"},
+  "set border-radius: 10px 10px / 10px 10px": {"len": 4, "items": "border-top-left-radius=10px; border-top-right-radius=10px; border-bottom-right-radius=10px; border-bottom-left-radius=10px", "sh": "10px", "pri": "", "css": "border-radius: 10px;"},
+  "set border-radius: 1px 2px 3px 4px / 1px 2px 3px 4px": {"len": 4, "items": "border-top-left-radius=1px; border-top-right-radius=2px; border-bottom-right-radius=3px; border-bottom-left-radius=4px", "sh": "1px 2px 3px 4px", "pri": "", "css": "border-radius: 1px 2px 3px 4px;"},
+  "set border-radius: -1px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-radius: 1px / 2px / 3px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set outline: 1px solid red": {"len": 3, "items": "outline-color=red; outline-style=solid; outline-width=1px", "sh": "red solid 1px", "pri": "", "css": "outline: red solid 1px;"},
+  "set outline: solid": {"len": 3, "items": "outline-color=initial; outline-style=solid; outline-width=initial", "sh": "solid", "pri": "", "css": "outline: solid;"},
+  "set outline: red": {"len": 3, "items": "outline-color=red; outline-style=initial; outline-width=initial", "sh": "red", "pri": "", "css": "outline: red;"},
+  "set outline: 0": {"len": 3, "items": "outline-color=initial; outline-style=initial; outline-width=0px", "sh": "0px", "pri": "", "css": "outline: 0px;"},
+  "set outline: none": {"len": 3, "items": "outline-color=initial; outline-style=none; outline-width=initial", "sh": "none", "pri": "", "css": "outline: none;"},
+  "set outline: auto": {"len": 3, "items": "outline-color=initial; outline-style=auto; outline-width=initial", "sh": "auto", "pri": "", "css": "outline: auto;"},
+  "set outline: red dotted thick": {"len": 3, "items": "outline-color=red; outline-style=dotted; outline-width=thick", "sh": "red dotted thick", "pri": "", "css": "outline: red dotted thick;"},
+  "set outline: invert": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set outline: 1px": {"len": 3, "items": "outline-color=initial; outline-style=initial; outline-width=1px", "sh": "1px", "pri": "", "css": "outline: 1px;"},
+  "set gap: 10px": {"len": 2, "items": "row-gap=10px; column-gap=10px", "sh": "10px", "pri": "", "css": "gap: 10px;"},
+  "set gap: 10px 20px": {"len": 2, "items": "row-gap=10px; column-gap=20px", "sh": "10px 20px", "pri": "", "css": "gap: 10px 20px;"},
+  "set gap: normal": {"len": 2, "items": "row-gap=normal; column-gap=normal", "sh": "normal", "pri": "", "css": "gap: normal;"},
+  "set gap: 10px normal": {"len": 2, "items": "row-gap=10px; column-gap=normal", "sh": "10px normal", "pri": "", "css": "gap: 10px normal;"},
+  "set gap: 5%": {"len": 2, "items": "row-gap=5%; column-gap=5%", "sh": "5%", "pri": "", "css": "gap: 5%;"},
+  "set gap: -1px": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set flex: 1": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=0%", "sh": "1 1 0%", "pri": "", "css": "flex: 1 1 0%;"},
+  "set flex: auto": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=auto", "sh": "1 1 auto", "pri": "", "css": "flex: 1 1 auto;"},
+  "set flex: none": {"len": 3, "items": "flex-grow=0; flex-shrink=0; flex-basis=auto", "sh": "0 0 auto", "pri": "", "css": "flex: 0 0 auto;"},
+  "set flex: initial": {"len": 3, "items": "flex-grow=initial; flex-shrink=initial; flex-basis=initial", "sh": "initial", "pri": "", "css": "flex: initial;"},
+  "set flex: 1 1": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=0%", "sh": "1 1 0%", "pri": "", "css": "flex: 1 1 0%;"},
+  "set flex: 1 2 3px": {"len": 3, "items": "flex-grow=1; flex-shrink=2; flex-basis=3px", "sh": "1 2 3px", "pri": "", "css": "flex: 1 2 3px;"},
+  "set flex: 2 2": {"len": 3, "items": "flex-grow=2; flex-shrink=2; flex-basis=0%", "sh": "2 2 0%", "pri": "", "css": "flex: 2 2 0%;"},
+  "set flex: 0": {"len": 3, "items": "flex-grow=0; flex-shrink=1; flex-basis=0%", "sh": "0 1 0%", "pri": "", "css": "flex: 0 1 0%;"},
+  "set flex: 10px": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=10px", "sh": "1 1 10px", "pri": "", "css": "flex: 1 1 10px;"},
+  "set flex: 1 0 auto": {"len": 3, "items": "flex-grow=1; flex-shrink=0; flex-basis=auto", "sh": "1 0 auto", "pri": "", "css": "flex: 1 0 auto;"},
+  "set flex: 0 0 0": {"len": 3, "items": "flex-grow=0; flex-shrink=0; flex-basis=0px", "sh": "0 0 0px", "pri": "", "css": "flex: 0 0 0px;"},
+  "set flex: content": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=content", "sh": "1 1 content", "pri": "", "css": "flex: 1 1 content;"},
+  "set flex: 1 auto": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=auto", "sh": "1 1 auto", "pri": "", "css": "flex: 1 1 auto;"},
+  "set flex: auto 1": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=auto", "sh": "1 1 auto", "pri": "", "css": "flex: 1 1 auto;"},
+  "set flex: 0 1 auto": {"len": 3, "items": "flex-grow=0; flex-shrink=1; flex-basis=auto", "sh": "0 1 auto", "pri": "", "css": "flex: 0 1 auto;"},
+  "set flex: 1 1 0%": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=0%", "sh": "1 1 0%", "pri": "", "css": "flex: 1 1 0%;"},
+  "set flex: 2 3": {"len": 3, "items": "flex-grow=2; flex-shrink=3; flex-basis=0%", "sh": "2 3 0%", "pri": "", "css": "flex: 2 3 0%;"},
+  "set flex: 1 30%": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=30%", "sh": "1 1 30%", "pri": "", "css": "flex: 1 1 30%;"},
+  "set flex: -1": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set flex: inherit": {"len": 3, "items": "flex-grow=inherit; flex-shrink=inherit; flex-basis=inherit", "sh": "inherit", "pri": "", "css": "flex: inherit;"},
+  "set flex-flow: row": {"len": 2, "items": "flex-direction=row; flex-wrap=nowrap", "sh": "row", "pri": "", "css": "flex-flow: row;"},
+  "set flex-flow: column wrap": {"len": 2, "items": "flex-direction=column; flex-wrap=wrap", "sh": "column wrap", "pri": "", "css": "flex-flow: column wrap;"},
+  "set flex-flow: wrap": {"len": 2, "items": "flex-direction=row; flex-wrap=wrap", "sh": "wrap", "pri": "", "css": "flex-flow: wrap;"},
+  "set flex-flow: wrap column": {"len": 2, "items": "flex-direction=column; flex-wrap=wrap", "sh": "column wrap", "pri": "", "css": "flex-flow: column wrap;"},
+  "set flex-flow: row nowrap": {"len": 2, "items": "flex-direction=row; flex-wrap=nowrap", "sh": "row", "pri": "", "css": "flex-flow: row;"},
+  "set flex-flow: column-reverse wrap-reverse": {"len": 2, "items": "flex-direction=column-reverse; flex-wrap=wrap-reverse", "sh": "column-reverse wrap-reverse", "pri": "", "css": "flex-flow: column-reverse wrap-reverse;"},
+  "set flex-flow: nowrap": {"len": 2, "items": "flex-direction=row; flex-wrap=nowrap", "sh": "row", "pri": "", "css": "flex-flow: row;"},
+  "set place-items: center": {"len": 2, "items": "align-items=center; justify-items=center", "sh": "center", "pri": "", "css": "place-items: center;"},
+  "set place-items: center start": {"len": 2, "items": "align-items=center; justify-items=start", "sh": "center start", "pri": "", "css": "place-items: center start;"},
+  "set place-items: start end": {"len": 2, "items": "align-items=start; justify-items=end", "sh": "start end", "pri": "", "css": "place-items: start end;"},
+  "set place-items: baseline": {"len": 2, "items": "align-items=baseline; justify-items=baseline", "sh": "baseline", "pri": "", "css": "place-items: baseline;"},
+  "set place-items: first baseline": {"len": 2, "items": "align-items=baseline; justify-items=baseline", "sh": "baseline", "pri": "", "css": "place-items: baseline;"},
+  "set place-items: normal": {"len": 2, "items": "align-items=normal; justify-items=normal", "sh": "normal", "pri": "", "css": "place-items: normal;"},
+  "set place-items: last baseline center": {"len": 2, "items": "align-items=last baseline; justify-items=center", "sh": "last baseline center", "pri": "", "css": "place-items: last baseline center;"},
+  "set place-items: stretch": {"len": 2, "items": "align-items=stretch; justify-items=stretch", "sh": "stretch", "pri": "", "css": "place-items: stretch;"},
+  "set place-items: normal legacy": {"len": 2, "items": "align-items=normal; justify-items=legacy", "sh": "normal legacy", "pri": "", "css": "place-items: normal legacy;"},
+  "set place-items: auto": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set place-content: center": {"len": 2, "items": "align-content=center; justify-content=center", "sh": "center", "pri": "", "css": "place-content: center;"},
+  "set place-content: center start": {"len": 2, "items": "align-content=center; justify-content=start", "sh": "center start", "pri": "", "css": "place-content: center start;"},
+  "set place-content: space-between": {"len": 2, "items": "align-content=space-between; justify-content=space-between", "sh": "space-between", "pri": "", "css": "place-content: space-between;"},
+  "set place-content: start space-around": {"len": 2, "items": "align-content=start; justify-content=space-around", "sh": "start space-around", "pri": "", "css": "place-content: start space-around;"},
+  "set place-content: baseline": {"len": 2, "items": "align-content=baseline; justify-content=start", "sh": "baseline start", "pri": "", "css": "place-content: baseline start;"},
+  "set place-content: normal": {"len": 2, "items": "align-content=normal; justify-content=normal", "sh": "normal", "pri": "", "css": "place-content: normal;"},
+  "set place-content: first baseline start": {"len": 2, "items": "align-content=baseline; justify-content=start", "sh": "baseline start", "pri": "", "css": "place-content: baseline start;"},
+  "set place-content: stretch": {"len": 2, "items": "align-content=stretch; justify-content=stretch", "sh": "stretch", "pri": "", "css": "place-content: stretch;"},
+  "set place-self: auto": {"len": 2, "items": "align-self=auto; justify-self=auto", "sh": "auto", "pri": "", "css": "place-self: auto;"},
+  "set place-self: center": {"len": 2, "items": "align-self=center; justify-self=center", "sh": "center", "pri": "", "css": "place-self: center;"},
+  "set place-self: start end": {"len": 2, "items": "align-self=start; justify-self=end", "sh": "start end", "pri": "", "css": "place-self: start end;"},
+  "set place-self: auto auto": {"len": 2, "items": "align-self=auto; justify-self=auto", "sh": "auto", "pri": "", "css": "place-self: auto;"},
+  "set place-self: baseline": {"len": 2, "items": "align-self=baseline; justify-self=baseline", "sh": "baseline", "pri": "", "css": "place-self: baseline;"},
+  "set place-self: normal": {"len": 2, "items": "align-self=normal; justify-self=normal", "sh": "normal", "pri": "", "css": "place-self: normal;"},
+  "set list-style: none": {"len": 3, "items": "list-style-position=initial; list-style-image=initial; list-style-type=none", "sh": "none", "pri": "", "css": "list-style: none;"},
+  "set list-style: square": {"len": 3, "items": "list-style-position=initial; list-style-image=initial; list-style-type=square", "sh": "square", "pri": "", "css": "list-style: square;"},
+  "set list-style: inside": {"len": 3, "items": "list-style-position=inside; list-style-image=initial; list-style-type=initial", "sh": "inside", "pri": "", "css": "list-style: inside;"},
+  "set list-style: square inside": {"len": 3, "items": "list-style-position=inside; list-style-image=initial; list-style-type=square", "sh": "inside square", "pri": "", "css": "list-style: inside square;"},
+  "set list-style: url(a.png)": {"len": 3, "items": "list-style-position=initial; list-style-image=url(\"a.png\"); list-style-type=initial", "sh": "url(\"a.png\")", "pri": "", "css": "list-style: url(\"a.png\");"},
+  "set list-style: none inside": {"len": 3, "items": "list-style-position=inside; list-style-image=initial; list-style-type=none", "sh": "inside none", "pri": "", "css": "list-style: inside none;"},
+  "set list-style: disc outside none": {"len": 3, "items": "list-style-position=outside; list-style-image=none; list-style-type=disc", "sh": "outside none disc", "pri": "", "css": "list-style: outside none disc;"},
+  "set list-style: inherit": {"len": 3, "items": "list-style-position=inherit; list-style-image=inherit; list-style-type=inherit", "sh": "inherit", "pri": "", "css": "list-style: inherit;"},
+  "set list-style: outside": {"len": 3, "items": "list-style-position=outside; list-style-image=initial; list-style-type=initial", "sh": "outside", "pri": "", "css": "list-style: outside;"},
+  "set list-style: none none": {"len": 3, "items": "list-style-position=initial; list-style-image=none; list-style-type=none", "sh": "none none", "pri": "", "css": "list-style: none none;"},
+  "set list-style: decimal": {"len": 3, "items": "list-style-position=initial; list-style-image=initial; list-style-type=decimal", "sh": "decimal", "pri": "", "css": "list-style: decimal;"},
+  "set text-decoration: underline": {"len": 4, "items": "text-decoration-line=underline; text-decoration-thickness=initial; text-decoration-style=initial; text-decoration-color=initial", "sh": "underline", "pri": "", "css": "text-decoration: underline;"},
+  "set text-decoration: underline red": {"len": 4, "items": "text-decoration-line=underline; text-decoration-thickness=initial; text-decoration-style=initial; text-decoration-color=red", "sh": "underline red", "pri": "", "css": "text-decoration: underline red;"},
+  "set text-decoration: underline dotted red": {"len": 4, "items": "text-decoration-line=underline; text-decoration-thickness=initial; text-decoration-style=dotted; text-decoration-color=red", "sh": "underline dotted red", "pri": "", "css": "text-decoration: underline dotted red;"},
+  "set text-decoration: none": {"len": 4, "items": "text-decoration-line=none; text-decoration-thickness=initial; text-decoration-style=initial; text-decoration-color=initial", "sh": "none", "pri": "", "css": "text-decoration: none;"},
+  "set text-decoration: underline 2px": {"len": 4, "items": "text-decoration-line=underline; text-decoration-thickness=2px; text-decoration-style=initial; text-decoration-color=initial", "sh": "underline 2px", "pri": "", "css": "text-decoration: underline 2px;"},
+  "set text-decoration: line-through wavy blue 3px": {"len": 4, "items": "text-decoration-line=line-through; text-decoration-thickness=3px; text-decoration-style=wavy; text-decoration-color=blue", "sh": "line-through 3px wavy blue", "pri": "", "css": "text-decoration: line-through 3px wavy blue;"},
+  "set text-decoration: red": {"len": 4, "items": "text-decoration-line=initial; text-decoration-thickness=initial; text-decoration-style=initial; text-decoration-color=red", "sh": "red", "pri": "", "css": "text-decoration: red;"},
+  "set text-decoration: underline overline": {"len": 4, "items": "text-decoration-line=underline overline; text-decoration-thickness=initial; text-decoration-style=initial; text-decoration-color=initial", "sh": "underline overline", "pri": "", "css": "text-decoration: underline overline;"},
+  "set text-decoration: auto": {"len": 4, "items": "text-decoration-line=initial; text-decoration-thickness=auto; text-decoration-style=initial; text-decoration-color=initial", "sh": "none", "pri": "", "css": "text-decoration: none;"},
+  "set overflow: hidden": {"len": 2, "items": "overflow-x=hidden; overflow-y=hidden", "sh": "hidden", "pri": "", "css": "overflow: hidden;"},
+  "set overflow: hidden auto": {"len": 2, "items": "overflow-x=hidden; overflow-y=auto", "sh": "hidden auto", "pri": "", "css": "overflow: hidden auto;"},
+  "set overflow: auto auto": {"len": 2, "items": "overflow-x=auto; overflow-y=auto", "sh": "auto", "pri": "", "css": "overflow: auto;"},
+  "set overflow: clip visible": {"len": 2, "items": "overflow-x=clip; overflow-y=visible", "sh": "clip visible", "pri": "", "css": "overflow: clip visible;"},
+  "set columns: 2": {"len": 4, "items": "column-width=auto; column-count=2; column-height=auto; column-wrap=auto", "sh": "2", "pri": "", "css": "columns: 2;"},
+  "set columns: 100px": {"len": 4, "items": "column-width=100px; column-count=auto; column-height=auto; column-wrap=auto", "sh": "100px", "pri": "", "css": "columns: 100px;"},
+  "set columns: 2 100px": {"len": 4, "items": "column-width=100px; column-count=2; column-height=auto; column-wrap=auto", "sh": "100px 2", "pri": "", "css": "columns: 100px 2;"},
+  "set columns: auto": {"len": 4, "items": "column-width=auto; column-count=auto; column-height=auto; column-wrap=auto", "sh": "auto", "pri": "", "css": "columns: auto;"},
+  "set columns: auto auto": {"len": 4, "items": "column-width=auto; column-count=auto; column-height=auto; column-wrap=auto", "sh": "auto", "pri": "", "css": "columns: auto;"},
+  "set columns: 100px 3": {"len": 4, "items": "column-width=100px; column-count=3; column-height=auto; column-wrap=auto", "sh": "100px 3", "pri": "", "css": "columns: 100px 3;"},
+  "set columns: 2 auto": {"len": 4, "items": "column-width=auto; column-count=2; column-height=auto; column-wrap=auto", "sh": "2", "pri": "", "css": "columns: 2;"},
+  "set inset-block: 1px": {"len": 2, "items": "inset-block-start=1px; inset-block-end=1px", "sh": "1px", "pri": "", "css": "inset-block: 1px;"},
+  "set inset-block: 1px 2px": {"len": 2, "items": "inset-block-start=1px; inset-block-end=2px", "sh": "1px 2px", "pri": "", "css": "inset-block: 1px 2px;"},
+  "set inset-block: auto": {"len": 2, "items": "inset-block-start=auto; inset-block-end=auto", "sh": "auto", "pri": "", "css": "inset-block: auto;"},
+  "set inset-inline: 1px 1px": {"len": 2, "items": "inset-inline-start=1px; inset-inline-end=1px", "sh": "1px", "pri": "", "css": "inset-inline: 1px;"},
+  "set inset-inline: 1px auto": {"len": 2, "items": "inset-inline-start=1px; inset-inline-end=auto", "sh": "1px auto", "pri": "", "css": "inset-inline: 1px auto;"},
+  "set margin-block: 1px": {"len": 2, "items": "margin-block-start=1px; margin-block-end=1px", "sh": "1px", "pri": "", "css": "margin-block: 1px;"},
+  "set margin-block: 1px 2px": {"len": 2, "items": "margin-block-start=1px; margin-block-end=2px", "sh": "1px 2px", "pri": "", "css": "margin-block: 1px 2px;"},
+  "set margin-block: auto": {"len": 2, "items": "margin-block-start=auto; margin-block-end=auto", "sh": "auto", "pri": "", "css": "margin-block: auto;"},
+  "set margin-inline: 1px 2px": {"len": 2, "items": "margin-inline-start=1px; margin-inline-end=2px", "sh": "1px 2px", "pri": "", "css": "margin-inline: 1px 2px;"},
+  "set margin-inline: 0 auto": {"len": 2, "items": "margin-inline-start=0px; margin-inline-end=auto", "sh": "0px auto", "pri": "", "css": "margin-inline: 0px auto;"},
+  "set padding-block: 1px": {"len": 2, "items": "padding-block-start=1px; padding-block-end=1px", "sh": "1px", "pri": "", "css": "padding-block: 1px;"},
+  "set padding-block: 1px 2px": {"len": 2, "items": "padding-block-start=1px; padding-block-end=2px", "sh": "1px 2px", "pri": "", "css": "padding-block: 1px 2px;"},
+  "set padding-inline: 3px 3px": {"len": 2, "items": "padding-inline-start=3px; padding-inline-end=3px", "sh": "3px", "pri": "", "css": "padding-inline: 3px;"},
+  "set padding-inline: 1px 2px": {"len": 2, "items": "padding-inline-start=1px; padding-inline-end=2px", "sh": "1px 2px", "pri": "", "css": "padding-inline: 1px 2px;"},
+  "imp margin": {"len": 4, "items": "margin-top=1px!; margin-right=2px!; margin-bottom=1px!; margin-left=2px!", "sh": "1px 2px", "pri": "important", "css": "margin: 1px 2px !important;"},
+  "imp border": {"len": 17, "items": "border-top-width=1px!; border-right-width=1px!; border-bottom-width=1px!; border-left-width=1px!; border-top-style=solid!; border-right-style=solid!; border-bottom-style=solid!; border-left-style=solid!; border-top-color=red!; border-right-color=red!; border-bottom-color=red!; border-left-color=red!; border-image-source=none!; border-image-slice=100%!; border-image-width=1!; border-image-outset=0!; border-image-repeat=stretch!", "sh": "1px solid red", "pri": "important", "css": "border: 1px solid red !important;"},
+  "block imp then normal": {"len": 4, "items": "margin-top=1px!; margin-right=1px!; margin-bottom=1px!; margin-left=1px!", "sh": "1px", "pri": "important", "css": "margin: 1px !important;"},
+  "block imp then imp": {"len": 4, "items": "margin-top=1px!; margin-right=1px!; margin-bottom=1px!; margin-left=2px!", "sh": "1px 1px 1px 2px", "pri": "important", "css": "margin: 1px 1px 1px 2px !important;"},
+  "set imp then normal": {"len": 4, "items": "margin-top=1px!; margin-right=1px!; margin-bottom=1px!; margin-left=2px", "sh": "", "pri": "", "css": "margin-top: 1px !important; margin-right: 1px !important; margin-bottom: 1px !important; margin-left: 2px;"},
+  "mixed priority": {"len": 4, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=2px!", "sh": "", "pri": "", "css": "margin-top: 1px; margin-right: 1px; margin-bottom: 1px; margin-left: 2px !important;"},
+  "order cssText ml color margin": {"len": 5, "items": "color=red; margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=1px", "sh": "1px", "pri": "", "css": "color: red; margin: 1px;"},
+  "order reset longhand": {"len": 2, "items": "margin-top=2px; color=red", "css": "margin-top: 2px; color: red;"},
+  "order shorthand over longhand": {"len": 5, "items": "color=red; margin-left=1px; margin-top=1px; margin-right=1px; margin-bottom=1px", "sh": "1px", "pri": "", "css": "color: red; margin: 1px;"},
+  "order longhands split": {"len": 5, "items": "margin-left=3px; color=red; margin-top=1px; margin-right=1px; margin-bottom=1px", "sh": "1px 1px 1px 3px", "pri": "", "css": "margin: 1px 1px 1px 3px; color: red;"},
+  "order block margin color mt": {"len": 5, "items": "margin-right=1px; margin-bottom=1px; margin-left=1px; color=red; margin-top=2px", "sh": "2px 1px 1px", "pri": "", "css": "margin: 2px 1px 1px; color: red;"},
+  "order dup": {"len": 5, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=1px; color=green", "css": "margin: 1px; color: green;"},
+  "attr parse": {"len": 5, "items": "margin-top=1px; margin-right=2px; margin-bottom=1px; margin-left=2px; color=red", "sh": "1px 2px", "pri": "", "css": "margin: 1px 2px; color: red;"},
+  "attr parse attr": "margin: 1px 2px; color: red",
+  "attr after set": "margin: 1px 2px; color: blue;",
+  "partial 3": {"len": 3, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px", "sh": "", "pri": "", "css": "margin-top: 1px; margin-right: 1px; margin-bottom: 1px;"},
+  "mixed keyword": {"len": 4, "items": "margin-top=inherit; margin-right=1px; margin-bottom=1px; margin-left=1px", "sh": "", "pri": "", "css": "margin-top: inherit; margin-right: 1px; margin-bottom: 1px; margin-left: 1px;"},
+  "pending then longhand": {"len": 4, "items": "margin-top=1px; margin-right=; margin-bottom=; margin-left=", "sh": "", "pri": "", "css": "margin-top: 1px; margin-right: ; margin-bottom: ; margin-left: ;"},
+  "pending removeProperty longhand": ["", "margin-right: ; margin-bottom: ; margin-left: ;"],
+  "remove margin": ["", "color: red;", 1],
+  "remove partial margin": ["", "", 0],
+  "remove longhand": ["1px", "margin-right: 1px; margin-bottom: 1px; margin-left: 1px;", ""],
+  "remove border-top": ["", "border-right: 1px solid red; border-bottom: 1px solid red; border-left: 1px solid red; border-image: none;", 14],
+  "remove border-color": ["", "border-width: 1px; border-style: solid; border-image: none;", 13],
+  "invalid keeps": {"len": 4, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=1px", "sh": "1px", "pri": "", "css": "margin: 1px;"},
+  "empty removes": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "border one color diff": {"len": 17, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=blue; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "", "pri": "", "css": "border-width: 1px; border-style: solid; border-color: blue red red; border-image: none;"},
+  "border top diff": {"len": 17, "items": "border-top-width=2px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=dashed; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=blue; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "", "pri": "", "css": "border-width: 2px 1px 1px; border-style: dashed solid solid; border-color: blue red red; border-image: none;"},
+  "border 4 sides no image": {"len": 12, "items": "border-top-width=1px; border-top-style=solid; border-top-color=red; border-right-width=1px; border-right-style=solid; border-right-color=red; border-bottom-width=1px; border-bottom-style=solid; border-bottom-color=red; border-left-width=1px; border-left-style=solid; border-left-color=red", "sh": "", "pri": "", "css": "border-width: 1px; border-style: solid; border-color: red;"},
+  "border wsc": {"len": 12, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red", "sh": "", "pri": "", "css": "border-width: 1px; border-style: solid; border-color: red;"},
+  "border with image": {"len": 17, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=url(\"a.png\"); border-image-slice=30; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "", "pri": "", "css": "border-width: 1px; border-style: solid; border-color: red; border-image: url(\"a.png\") 30 / 1 / 0 stretch;"},
+  "border tb": {"len": 6, "items": "border-top-width=1px; border-top-style=solid; border-top-color=red; border-bottom-width=2px; border-bottom-style=solid; border-bottom-color=red", "sh": "", "pri": "", "css": "border-top: 1px solid red; border-bottom: 2px solid red;"},
+  "border left style diff": {"len": 17, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=none; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "solid solid solid none", "pri": "", "css": "border-width: 1px; border-style: solid solid solid none; border-color: red; border-image: none;"},
+  "border getters": "border-top=1px solid red; border-width=1px; border-style=solid; border-color=red; border-image=none; border-left=1px solid red",
+  "radius getters": "border-top-left-radius=1px 3px; border-top-right-radius=2px 3px; border-bottom-right-radius=1px 3px; border-bottom-left-radius=2px 3px",
+  "flex camel": "1 1 0%|1|1|0%",
+  "overflow partial": {"len": 2, "items": "overflow-x=auto; overflow-y=hidden", "sh": "auto hidden", "pri": "", "css": "overflow: auto hidden;"},
+  "inset get insetBlock": ["", "", ""],
+  "margin-block+inline": {"len": 4, "items": "margin-block-start=1px; margin-block-end=1px; margin-inline-start=2px; margin-inline-end=2px", "sh": "", "pri": "", "css": "margin-block: 1px; margin-inline: 2px;"},
+  "margin then block get": ["", "", ""],
+  "padding + inline-start": {"len": 5, "items": "padding-top=1px; padding-right=1px; padding-bottom=1px; padding-left=1px; padding-inline-start=2px", "sh": "1px", "pri": "", "css": "padding: 1px; padding-inline-start: 2px;"},
+  "rule style": {"len": 24, "items": "margin-top=1px; margin-right=2px; margin-bottom=1px; margin-left=2px; border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch; flex-grow=1; flex-shrink=1; flex-basis=0%", "sh": "1px 2px", "pri": "", "css": "margin: 1px 2px; border: 1px solid red; flex: 1 1 0%;"},
+  "rule cssText": ".x { margin: 1px 2px; border: 1px solid red; flex: 1 1 0%; }"
+};
+for (const [key, value] of Object.entries(expected)) {
+  testing.expectEqual(key + ' => ' + JSON.stringify(value), key + ' => ' + JSON.stringify(R[key]));
+}
+}
+</script>
+
+<script id=shorthands_chrome_edge_cases>
+{
+const R = {};
+function dump(st, sh) {
+  const items = [];
+  for (let i = 0; i < st.length; i++) { const n = st.item(i); items.push(n + '=' + st.getPropertyValue(n) + (st.getPropertyPriority(n) ? '!' : '')); }
+  return { len: st.length, items: items.join('; '), sh: sh ? st.getPropertyValue(sh) : undefined, pri: sh ? st.getPropertyPriority(sh) : undefined, css: st.cssText };
+}
+const cases = {
+  'grid-gap': ['1px', '1px 2px'],
+  '-webkit-border-radius': ['5px', '5px 10px'],
+  'border-block-width': ['1px', '1px 2px', 'thin'],
+  'border-inline-style': ['solid dashed'],
+  'border-block-color': ['red'],
+  'border-block-start': ['1px solid red', 'solid'],
+  'border-inline-end': ['red'],
+  'border-block': ['1px solid red'],
+  'border-inline': ['2px dotted'],
+  'scroll-margin': ['1px', '1px 2px', '5%'],
+  'scroll-padding': ['1px 2px', 'auto', '5%'],
+  'scroll-margin-block': ['1px 2px'],
+  'scroll-padding-inline': ['auto 3px'],
+  'overscroll-behavior': ['contain', 'auto none', 'none none'],
+  'margin': ['1.50px', '+3px', '1e1px', '01px', '0.0px', '-0px', '1.123456789px', '10PX 2EM', 'AUTO', 'Inherit', '1px/**/2px', ' 1px  2px ', 'calc( 1px + 2px )', 'min(1px, 2px)', '1px !important'],
+  'border-image': ['url(a.png) 30', 'none', 'url(a.png) 30 30 / 2px / 1 round', 'linear-gradient(red, blue) 10% fill / 1 / 0 repeat space', 'stretch', '30'],
+  'border': ['1px Solid RED', 'thick double #ABC', '1px solid rgb(0 0 0 / 50%)', 'solid 0.5em', 'calc(1px + 1px) solid'],
+  'outline': ['RED Solid 2PX', 'auto 1px'],
+  'flex': ['1.0', '.5', '2 1 calc(10px + 5%)', '1 1 0', '0 0', 'none 1', '1 2 3', 'max-content', '1 min-content'],
+  'column-rule': ['1px solid red'],
+  'list-style': ['URL(a.png) Inside SQUARE', 'url("b.png")', "url('c.png') none", 'symbols(cyclic "*")', '"-" inside'],
+  'text-decoration': ['UNDERLINE Wavy RED', 'underline from-font', 'line-through underline', 'blink'],
+  'place-items': ['safe center', 'center unsafe end', 'legacy left', 'center legacy right', 'anchor-center'],
+  'place-content': ['safe center unsafe start', 'space-evenly', 'center left', 'last baseline', 'stretch space-around'],
+  'place-self': ['last baseline', 'stretch auto', 'left'],
+  'columns': ['3 auto', 'auto 10em', '0', '1px 0', '-1'],
+};
+for (const [sh, vals] of Object.entries(cases)) {
+  for (const v of vals) {
+    const d = document.createElement('div');
+    d.style.setProperty(sh, v);
+    R['set ' + sh + ': ' + v] = dump(d.style, sh);
+  }
+}
+{ const d = document.createElement('div'); d.style.cssText = 'grid-gap: 1px'; R['alias grid-gap getters'] = [d.style.gap, d.style.gridGap, d.style.rowGap, d.style.gridRowGap, d.style.cssText]; }
+{ const d = document.createElement('div'); d.style.marginTop = '1.50px'; d.style.paddingTop = '+3px'; d.style.width = '1e1px'; d.style.marginLeft = '10PX'; d.style.height = 'AUTO'; R['longhand norm'] = d.style.cssText; }
+{ const d = document.createElement('div'); d.style.border = '1px solid red'; d.style.borderTopWidth = ''; R['border remove one longhand'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.borderTop = '1px solid red'; d.style.borderRight = '1px solid red'; d.style.borderBottom = '1px solid red'; d.style.borderLeft = '1px solid red'; d.style.borderImage = 'none'; R['border sides+image'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.borderTop = '1px solid red'; d.style.borderTopColor = 'blue'; R['getPropertyValue sides'] = [d.style.borderWidth, d.style.borderTop, d.style.borderColor]; }
+{ const d = document.createElement('div'); d.style.outline = '1px solid red'; d.style.outlineColor = 'initial'; R['outline explicit initial'] = dump(d.style, 'outline'); }
+{ const d = document.createElement('div'); d.style.outline = 'solid'; R['outline implicit cssText then set'] = d.style.cssText; d.style.outlineColor = 'red'; R['outline implicit then color'] = dump(d.style, 'outline'); }
+{ const d = document.createElement('div'); d.style.listStyle = 'square'; d.style.listStyleImage = 'none'; R['liststyle partial explicit'] = dump(d.style, 'list-style'); }
+{ const d = document.createElement('div'); d.style.margin = 'var(--a) 1px'; d.style.padding = 'var(--b)'; R['pending two'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.cssText = 'margin: var(--a); margin-top: 2px'; R['pending then longhand block'] = dump(d.style, 'margin'); }
+{ const d = document.createElement('div'); d.style.border = 'var(--b)'; R['pending border'] = [d.style.borderTop, d.style.borderWidth, d.style.border, d.style.length, d.style.cssText]; }
+{ const d = document.createElement('div'); d.style.borderWidth = 'var(--w)'; d.style.borderStyle = 'solid'; d.style.borderColor = 'red'; R['pending border-width + style'] = [d.style.border, d.style.borderWidth, d.style.cssText]; }
+{ const d = document.createElement('div'); d.style.setProperty('margin', '1px', 'important'); R['priority getters'] = [d.style.getPropertyPriority('margin'), d.style.getPropertyPriority('margin-top'), d.style.getPropertyPriority('padding')]; d.style.marginTop = '2px'; R['priority after normal set'] = [d.style.getPropertyPriority('margin'), d.style.cssText]; }
+{ const d = document.createElement('div'); d.style.margin = '1px'; d.style.setProperty('margin', 'foo', 'important'); R['invalid with priority'] = d.style.cssText; d.style.setProperty('margin', '2px', 'bogus'); R['bogus priority'] = d.style.cssText; }
+{ const d = document.createElement('div'); d.style.cssText = 'margin: 1px; margin: foo'; R['block invalid later'] = d.style.cssText; }
+{ const d = document.createElement('div'); d.style.cssText = 'flex: 1; flex-grow: 2'; R['flex then grow'] = dump(d.style, 'flex'); }
+{ const d = document.createElement('div'); d.style.cssText = 'border-top: 1px solid red; border: 2px dashed'; R['border-top then border'] = dump(d.style, 'border'); }
+{ const d = document.createElement('div'); d.style.cssText = 'margin: 0 auto; padding: 0; border: 0; outline: 0; background: none; font: inherit;'; R['reset style'] = d.style.cssText; }
+{ const d = document.createElement('div'); d.style.cssText = 'overflow: hidden; text-overflow: ellipsis; white-space: nowrap'; R['ellipsis'] = d.style.cssText; }
+{ const d = document.createElement('div'); d.style.cssText = 'inset: 0; position: absolute'; R['inset 0'] = d.style.cssText; }
+const expected = {
+  "set grid-gap: 1px": {"len": 2, "items": "row-gap=1px; column-gap=1px", "sh": "1px", "pri": "", "css": "gap: 1px;"},
+  "set grid-gap: 1px 2px": {"len": 2, "items": "row-gap=1px; column-gap=2px", "sh": "1px 2px", "pri": "", "css": "gap: 1px 2px;"},
+  "set -webkit-border-radius: 5px": {"len": 4, "items": "border-top-left-radius=5px; border-top-right-radius=5px; border-bottom-right-radius=5px; border-bottom-left-radius=5px", "sh": "5px", "pri": "", "css": "border-radius: 5px;"},
+  "set -webkit-border-radius: 5px 10px": {"len": 4, "items": "border-top-left-radius=5px 10px; border-top-right-radius=5px 10px; border-bottom-right-radius=5px 10px; border-bottom-left-radius=5px 10px", "sh": "5px / 10px", "pri": "", "css": "border-radius: 5px / 10px;"},
+  "set border-block-width: 1px": {"len": 2, "items": "border-block-start-width=1px; border-block-end-width=1px", "sh": "1px", "pri": "", "css": "border-block-width: 1px;"},
+  "set border-block-width: 1px 2px": {"len": 2, "items": "border-block-start-width=1px; border-block-end-width=2px", "sh": "1px 2px", "pri": "", "css": "border-block-width: 1px 2px;"},
+  "set border-block-width: thin": {"len": 2, "items": "border-block-start-width=thin; border-block-end-width=thin", "sh": "thin", "pri": "", "css": "border-block-width: thin;"},
+  "set border-inline-style: solid dashed": {"len": 2, "items": "border-inline-start-style=solid; border-inline-end-style=dashed", "sh": "solid dashed", "pri": "", "css": "border-inline-style: solid dashed;"},
+  "set border-block-color: red": {"len": 2, "items": "border-block-start-color=red; border-block-end-color=red", "sh": "red", "pri": "", "css": "border-block-color: red;"},
+  "set border-block-start: 1px solid red": {"len": 3, "items": "border-block-start-width=1px; border-block-start-style=solid; border-block-start-color=red", "sh": "1px solid red", "pri": "", "css": "border-block-start: 1px solid red;"},
+  "set border-block-start: solid": {"len": 3, "items": "border-block-start-width=initial; border-block-start-style=solid; border-block-start-color=initial", "sh": "solid", "pri": "", "css": "border-block-start: solid;"},
+  "set border-inline-end: red": {"len": 3, "items": "border-inline-end-width=initial; border-inline-end-style=initial; border-inline-end-color=red", "sh": "red", "pri": "", "css": "border-inline-end: red;"},
+  "set border-block: 1px solid red": {"len": 6, "items": "border-block-start-width=1px; border-block-end-width=1px; border-block-start-style=solid; border-block-end-style=solid; border-block-start-color=red; border-block-end-color=red", "sh": "1px solid red", "pri": "", "css": "border-block: 1px solid red;"},
+  "set border-inline: 2px dotted": {"len": 6, "items": "border-inline-start-width=2px; border-inline-end-width=2px; border-inline-start-style=dotted; border-inline-end-style=dotted; border-inline-start-color=currentcolor; border-inline-end-color=currentcolor", "sh": "2px dotted", "pri": "", "css": "border-inline: 2px dotted;"},
+  "set scroll-margin: 1px": {"len": 4, "items": "scroll-margin-top=1px; scroll-margin-right=1px; scroll-margin-bottom=1px; scroll-margin-left=1px", "sh": "1px", "pri": "", "css": "scroll-margin: 1px;"},
+  "set scroll-margin: 1px 2px": {"len": 4, "items": "scroll-margin-top=1px; scroll-margin-right=2px; scroll-margin-bottom=1px; scroll-margin-left=2px", "sh": "1px 2px", "pri": "", "css": "scroll-margin: 1px 2px;"},
+  "set scroll-margin: 5%": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set scroll-padding: 1px 2px": {"len": 4, "items": "scroll-padding-top=1px; scroll-padding-right=2px; scroll-padding-bottom=1px; scroll-padding-left=2px", "sh": "1px 2px", "pri": "", "css": "scroll-padding: 1px 2px;"},
+  "set scroll-padding: auto": {"len": 4, "items": "scroll-padding-top=auto; scroll-padding-right=auto; scroll-padding-bottom=auto; scroll-padding-left=auto", "sh": "auto", "pri": "", "css": "scroll-padding: auto;"},
+  "set scroll-padding: 5%": {"len": 4, "items": "scroll-padding-top=5%; scroll-padding-right=5%; scroll-padding-bottom=5%; scroll-padding-left=5%", "sh": "5%", "pri": "", "css": "scroll-padding: 5%;"},
+  "set scroll-margin-block: 1px 2px": {"len": 2, "items": "scroll-margin-block-start=1px; scroll-margin-block-end=2px", "sh": "1px 2px", "pri": "", "css": "scroll-margin-block: 1px 2px;"},
+  "set scroll-padding-inline: auto 3px": {"len": 2, "items": "scroll-padding-inline-start=auto; scroll-padding-inline-end=3px", "sh": "auto 3px", "pri": "", "css": "scroll-padding-inline: auto 3px;"},
+  "set overscroll-behavior: contain": {"len": 2, "items": "overscroll-behavior-x=contain; overscroll-behavior-y=contain", "sh": "contain", "pri": "", "css": "overscroll-behavior: contain;"},
+  "set overscroll-behavior: auto none": {"len": 2, "items": "overscroll-behavior-x=auto; overscroll-behavior-y=none", "sh": "auto none", "pri": "", "css": "overscroll-behavior: auto none;"},
+  "set overscroll-behavior: none none": {"len": 2, "items": "overscroll-behavior-x=none; overscroll-behavior-y=none", "sh": "none", "pri": "", "css": "overscroll-behavior: none;"},
+  "set margin: 1.50px": {"len": 4, "items": "margin-top=1.5px; margin-right=1.5px; margin-bottom=1.5px; margin-left=1.5px", "sh": "1.5px", "pri": "", "css": "margin: 1.5px;"},
+  "set margin: +3px": {"len": 4, "items": "margin-top=3px; margin-right=3px; margin-bottom=3px; margin-left=3px", "sh": "3px", "pri": "", "css": "margin: 3px;"},
+  "set margin: 1e1px": {"len": 4, "items": "margin-top=10px; margin-right=10px; margin-bottom=10px; margin-left=10px", "sh": "10px", "pri": "", "css": "margin: 10px;"},
+  "set margin: 01px": {"len": 4, "items": "margin-top=1px; margin-right=1px; margin-bottom=1px; margin-left=1px", "sh": "1px", "pri": "", "css": "margin: 1px;"},
+  "set margin: 0.0px": {"len": 4, "items": "margin-top=0px; margin-right=0px; margin-bottom=0px; margin-left=0px", "sh": "0px", "pri": "", "css": "margin: 0px;"},
+  "set margin: -0px": {"len": 4, "items": "margin-top=0px; margin-right=0px; margin-bottom=0px; margin-left=0px", "sh": "0px", "pri": "", "css": "margin: 0px;"},
+  "set margin: 1.123456789px": {"len": 4, "items": "margin-top=1.12346px; margin-right=1.12346px; margin-bottom=1.12346px; margin-left=1.12346px", "sh": "1.12346px", "pri": "", "css": "margin: 1.12346px;"},
+  "set margin: 10PX 2EM": {"len": 4, "items": "margin-top=10px; margin-right=2em; margin-bottom=10px; margin-left=2em", "sh": "10px 2em", "pri": "", "css": "margin: 10px 2em;"},
+  "set margin: AUTO": {"len": 4, "items": "margin-top=auto; margin-right=auto; margin-bottom=auto; margin-left=auto", "sh": "auto", "pri": "", "css": "margin: auto;"},
+  "set margin: Inherit": {"len": 4, "items": "margin-top=inherit; margin-right=inherit; margin-bottom=inherit; margin-left=inherit", "sh": "inherit", "pri": "", "css": "margin: inherit;"},
+  "set margin: 1px/**/2px": {"len": 4, "items": "margin-top=1px; margin-right=2px; margin-bottom=1px; margin-left=2px", "sh": "1px 2px", "pri": "", "css": "margin: 1px 2px;"},
+  "set margin:  1px  2px ": {"len": 4, "items": "margin-top=1px; margin-right=2px; margin-bottom=1px; margin-left=2px", "sh": "1px 2px", "pri": "", "css": "margin: 1px 2px;"},
+  "set margin: calc( 1px + 2px )": {"len": 4, "items": "margin-top=calc(3px); margin-right=calc(3px); margin-bottom=calc(3px); margin-left=calc(3px)", "sh": "calc(3px)", "pri": "", "css": "margin: calc(3px);"},
+  "set margin: min(1px, 2px)": {"len": 4, "items": "margin-top=calc(1px); margin-right=calc(1px); margin-bottom=calc(1px); margin-left=calc(1px)", "sh": "calc(1px)", "pri": "", "css": "margin: calc(1px);"},
+  "set margin: 1px !important": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set border-image: url(a.png) 30": {"len": 5, "items": "border-image-source=url(\"a.png\"); border-image-slice=30; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "url(\"a.png\") 30 / 1 / 0 stretch", "pri": "", "css": "border-image: url(\"a.png\") 30 / 1 / 0 stretch;"},
+  "set border-image: none": {"len": 5, "items": "border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "none", "pri": "", "css": "border-image: none;"},
+  "set border-image: url(a.png) 30 30 / 2px / 1 round": {"len": 5, "items": "border-image-source=url(\"a.png\"); border-image-slice=30; border-image-width=2px; border-image-outset=1; border-image-repeat=round", "sh": "url(\"a.png\") 30 / 2px / 1 round", "pri": "", "css": "border-image: url(\"a.png\") 30 / 2px / 1 round;"},
+  "set border-image: linear-gradient(red, blue) 10% fill / 1 / 0 repeat space": {"len": 5, "items": "border-image-source=linear-gradient(red, blue); border-image-slice=10% fill; border-image-width=1; border-image-outset=0; border-image-repeat=repeat space", "sh": "linear-gradient(red, blue) 10% fill / 1 / 0 repeat space", "pri": "", "css": "border-image: linear-gradient(red, blue) 10% fill / 1 / 0 repeat space;"},
+  "set border-image: stretch": {"len": 5, "items": "border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "none", "pri": "", "css": "border-image: none;"},
+  "set border-image: 30": {"len": 5, "items": "border-image-source=none; border-image-slice=30; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "none 30 / 1 / 0 stretch", "pri": "", "css": "border-image: none 30 / 1 / 0 stretch;"},
+  "set border: 1px Solid RED": {"len": 17, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "1px solid red", "pri": "", "css": "border: 1px solid red;"},
+  "set border: thick double #ABC": {"len": 17, "items": "border-top-width=thick; border-right-width=thick; border-bottom-width=thick; border-left-width=thick; border-top-style=double; border-right-style=double; border-bottom-style=double; border-left-style=double; border-top-color=rgb(170, 187, 204); border-right-color=rgb(170, 187, 204); border-bottom-color=rgb(170, 187, 204); border-left-color=rgb(170, 187, 204); border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "thick double rgb(170, 187, 204)", "pri": "", "css": "border: thick double rgb(170, 187, 204);"},
+  "set border: 1px solid rgb(0 0 0 / 50%)": {"len": 17, "items": "border-top-width=1px; border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=rgba(0, 0, 0, 0.5); border-right-color=rgba(0, 0, 0, 0.5); border-bottom-color=rgba(0, 0, 0, 0.5); border-left-color=rgba(0, 0, 0, 0.5); border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "1px solid rgba(0, 0, 0, 0.5)", "pri": "", "css": "border: 1px solid rgba(0, 0, 0, 0.5);"},
+  "set border: solid 0.5em": {"len": 17, "items": "border-top-width=0.5em; border-right-width=0.5em; border-bottom-width=0.5em; border-left-width=0.5em; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "0.5em solid", "pri": "", "css": "border: 0.5em solid;"},
+  "set border: calc(1px + 1px) solid": {"len": 17, "items": "border-top-width=calc(2px); border-right-width=calc(2px); border-bottom-width=calc(2px); border-left-width=calc(2px); border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "calc(2px) solid", "pri": "", "css": "border: calc(2px) solid;"},
+  "set outline: RED Solid 2PX": {"len": 3, "items": "outline-color=red; outline-style=solid; outline-width=2px", "sh": "red solid 2px", "pri": "", "css": "outline: red solid 2px;"},
+  "set outline: auto 1px": {"len": 3, "items": "outline-color=initial; outline-style=auto; outline-width=1px", "sh": "auto 1px", "pri": "", "css": "outline: auto 1px;"},
+  "set flex: 1.0": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=0%", "sh": "1 1 0%", "pri": "", "css": "flex: 1 1 0%;"},
+  "set flex: .5": {"len": 3, "items": "flex-grow=0.5; flex-shrink=1; flex-basis=0%", "sh": "0.5 1 0%", "pri": "", "css": "flex: 0.5 1 0%;"},
+  "set flex: 2 1 calc(10px + 5%)": {"len": 3, "items": "flex-grow=2; flex-shrink=1; flex-basis=calc(5% + 10px)", "sh": "2 1 calc(5% + 10px)", "pri": "", "css": "flex: 2 1 calc(5% + 10px);"},
+  "set flex: 1 1 0": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=0px", "sh": "1 1 0px", "pri": "", "css": "flex: 1 1 0px;"},
+  "set flex: 0 0": {"len": 3, "items": "flex-grow=0; flex-shrink=0; flex-basis=0%", "sh": "0 0 0%", "pri": "", "css": "flex: 0 0 0%;"},
+  "set flex: none 1": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set flex: 1 2 3": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set flex: max-content": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=max-content", "sh": "1 1 max-content", "pri": "", "css": "flex: 1 1 max-content;"},
+  "set flex: 1 min-content": {"len": 3, "items": "flex-grow=1; flex-shrink=1; flex-basis=min-content", "sh": "1 1 min-content", "pri": "", "css": "flex: 1 1 min-content;"},
+  "set column-rule: 1px solid red": {"len": 3, "items": "column-rule-width=1px; column-rule-style=solid; column-rule-color=red", "sh": "1px solid red", "pri": "", "css": "column-rule: 1px solid red;"},
+  "set list-style: URL(a.png) Inside SQUARE": {"len": 3, "items": "list-style-position=inside; list-style-image=url(\"a.png\"); list-style-type=square", "sh": "inside url(\"a.png\") square", "pri": "", "css": "list-style: inside url(\"a.png\") square;"},
+  "set list-style: url(\"b.png\")": {"len": 3, "items": "list-style-position=initial; list-style-image=url(\"b.png\"); list-style-type=initial", "sh": "url(\"b.png\")", "pri": "", "css": "list-style: url(\"b.png\");"},
+  "set list-style: url('c.png') none": {"len": 3, "items": "list-style-position=initial; list-style-image=url(\"c.png\"); list-style-type=none", "sh": "url(\"c.png\") none", "pri": "", "css": "list-style: url(\"c.png\") none;"},
+  "set list-style: symbols(cyclic \"*\")": {"len": 3, "items": "list-style-position=initial; list-style-image=initial; list-style-type=symbols(cyclic \"*\")", "sh": "symbols(cyclic \"*\")", "pri": "", "css": "list-style: symbols(cyclic \"*\");"},
+  "set list-style: \"-\" inside": {"len": 3, "items": "list-style-position=inside; list-style-image=initial; list-style-type=\"-\"", "sh": "inside \"-\"", "pri": "", "css": "list-style: inside \"-\";"},
+  "set text-decoration: UNDERLINE Wavy RED": {"len": 4, "items": "text-decoration-line=underline; text-decoration-thickness=initial; text-decoration-style=wavy; text-decoration-color=red", "sh": "underline wavy red", "pri": "", "css": "text-decoration: underline wavy red;"},
+  "set text-decoration: underline from-font": {"len": 4, "items": "text-decoration-line=underline; text-decoration-thickness=from-font; text-decoration-style=initial; text-decoration-color=initial", "sh": "underline from-font", "pri": "", "css": "text-decoration: underline from-font;"},
+  "set text-decoration: line-through underline": {"len": 4, "items": "text-decoration-line=underline line-through; text-decoration-thickness=initial; text-decoration-style=initial; text-decoration-color=initial", "sh": "underline line-through", "pri": "", "css": "text-decoration: underline line-through;"},
+  "set text-decoration: blink": {"len": 4, "items": "text-decoration-line=blink; text-decoration-thickness=initial; text-decoration-style=initial; text-decoration-color=initial", "sh": "blink", "pri": "", "css": "text-decoration: blink;"},
+  "set place-items: safe center": {"len": 2, "items": "align-items=safe center; justify-items=safe center", "sh": "safe center", "pri": "", "css": "place-items: safe center;"},
+  "set place-items: center unsafe end": {"len": 2, "items": "align-items=center; justify-items=unsafe end", "sh": "center unsafe end", "pri": "", "css": "place-items: center unsafe end;"},
+  "set place-items: legacy left": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set place-items: center legacy right": {"len": 2, "items": "align-items=center; justify-items=legacy right", "sh": "center legacy right", "pri": "", "css": "place-items: center legacy right;"},
+  "set place-items: anchor-center": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set place-content: safe center unsafe start": {"len": 2, "items": "align-content=safe center; justify-content=unsafe start", "sh": "safe center unsafe start", "pri": "", "css": "place-content: safe center unsafe start;"},
+  "set place-content: space-evenly": {"len": 2, "items": "align-content=space-evenly; justify-content=space-evenly", "sh": "space-evenly", "pri": "", "css": "place-content: space-evenly;"},
+  "set place-content: center left": {"len": 2, "items": "align-content=center; justify-content=left", "sh": "center left", "pri": "", "css": "place-content: center left;"},
+  "set place-content: last baseline": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set place-content: stretch space-around": {"len": 2, "items": "align-content=stretch; justify-content=space-around", "sh": "stretch space-around", "pri": "", "css": "place-content: stretch space-around;"},
+  "set place-self: last baseline": {"len": 2, "items": "align-self=last baseline; justify-self=last baseline", "sh": "last baseline", "pri": "", "css": "place-self: last baseline;"},
+  "set place-self: stretch auto": {"len": 2, "items": "align-self=stretch; justify-self=auto", "sh": "stretch auto", "pri": "", "css": "place-self: stretch auto;"},
+  "set place-self: left": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set columns: 3 auto": {"len": 4, "items": "column-width=auto; column-count=3; column-height=auto; column-wrap=auto", "sh": "3", "pri": "", "css": "columns: 3;"},
+  "set columns: auto 10em": {"len": 4, "items": "column-width=10em; column-count=auto; column-height=auto; column-wrap=auto", "sh": "10em", "pri": "", "css": "columns: 10em;"},
+  "set columns: 0": {"len": 4, "items": "column-width=0px; column-count=auto; column-height=auto; column-wrap=auto", "sh": "0px", "pri": "", "css": "columns: 0px;"},
+  "set columns: 1px 0": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "set columns: -1": {"len": 0, "items": "", "sh": "", "pri": "", "css": ""},
+  "alias grid-gap getters": ["1px", "1px", "1px", "1px", "gap: 1px;"],
+  "longhand norm": "margin-top: 1.5px; padding-top: 3px; width: 10px; margin-left: 10px; height: auto;",
+  "border remove one longhand": {"len": 16, "items": "border-right-width=1px; border-bottom-width=1px; border-left-width=1px; border-top-style=solid; border-right-style=solid; border-bottom-style=solid; border-left-style=solid; border-top-color=red; border-right-color=red; border-bottom-color=red; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "", "pri": "", "css": "border-right: 1px solid red; border-bottom: 1px solid red; border-left: 1px solid red; border-top-style: solid; border-top-color: red; border-image: none;"},
+  "border sides+image": {"len": 17, "items": "border-top-width=1px; border-top-style=solid; border-top-color=red; border-right-width=1px; border-right-style=solid; border-right-color=red; border-bottom-width=1px; border-bottom-style=solid; border-bottom-color=red; border-left-width=1px; border-left-style=solid; border-left-color=red; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "1px solid red", "pri": "", "css": "border: 1px solid red;"},
+  "getPropertyValue sides": ["", "1px solid blue", ""],
+  "outline explicit initial": {"len": 3, "items": "outline-color=initial; outline-style=solid; outline-width=1px", "sh": "solid 1px", "pri": "", "css": "outline: solid 1px;"},
+  "outline implicit cssText then set": "outline: solid;",
+  "outline implicit then color": {"len": 3, "items": "outline-color=red; outline-style=solid; outline-width=initial", "sh": "red solid", "pri": "", "css": "outline: red solid;"},
+  "liststyle partial explicit": {"len": 3, "items": "list-style-position=initial; list-style-image=none; list-style-type=square", "sh": "none square", "pri": "", "css": "list-style: none square;"},
+  "pending two": {"len": 8, "items": "margin-top=; margin-right=; margin-bottom=; margin-left=; padding-top=; padding-right=; padding-bottom=; padding-left=", "sh": "var(--a) 1px", "pri": "", "css": "margin: var(--a) 1px; padding: var(--b);"},
+  "pending then longhand block": {"len": 4, "items": "margin-right=; margin-bottom=; margin-left=; margin-top=2px", "sh": "", "pri": "", "css": "margin-right: ; margin-bottom: ; margin-left: ; margin-top: 2px;"},
+  "pending border": ["", "", "var(--b)", 17, "border: var(--b);"],
+  "pending border-width + style": ["", "var(--w)", "border-width: var(--w); border-style: solid; border-color: red;"],
+  "priority getters": ["important", "important", ""],
+  "priority after normal set": ["", "margin-top: 2px; margin-right: 1px !important; margin-bottom: 1px !important; margin-left: 1px !important;"],
+  "invalid with priority": "margin: 1px;",
+  "bogus priority": "margin: 1px;",
+  "block invalid later": "margin: 1px;",
+  "flex then grow": {"len": 3, "items": "flex-shrink=1; flex-basis=0%; flex-grow=2", "sh": "2 1 0%", "pri": "", "css": "flex: 2 1 0%;"},
+  "border-top then border": {"len": 17, "items": "border-top-width=2px; border-right-width=2px; border-bottom-width=2px; border-left-width=2px; border-top-style=dashed; border-right-style=dashed; border-bottom-style=dashed; border-left-style=dashed; border-top-color=currentcolor; border-right-color=currentcolor; border-bottom-color=currentcolor; border-left-color=currentcolor; border-image-source=none; border-image-slice=100%; border-image-width=1; border-image-outset=0; border-image-repeat=stretch", "sh": "2px dashed", "pri": "", "css": "border: 2px dashed;"},
+  "reset style": "margin: 0px auto; padding: 0px; border: 0px; outline: 0px; background: none; font: inherit;",
+  "ellipsis": "overflow: hidden; text-overflow: ellipsis; white-space: nowrap;",
+  "inset 0": "inset: 0px; position: absolute;"
+};
+for (const [key, value] of Object.entries(expected)) {
+  testing.expectEqual(key + ' => ' + JSON.stringify(value), key + ' => ' + JSON.stringify(R[key]));
+}
+}
+</script>

@@ -13,9 +13,10 @@
 </script>
 
 <script id=outer_size_and_screen_position>
-  testing.expectEqual(innerWidth, outerWidth);
-  // Chrome's tab strip and toolbar sit above the viewport.
-  testing.expectEqual(true, outerHeight > innerHeight);
+  // Chrome's tab strip and toolbar sit above the viewport, and its frame's
+  // shadow is around the window (Linux, restored).
+  testing.expectEqual(innerWidth + 24, outerWidth);
+  testing.expectEqual(innerHeight + 112, outerHeight);
   testing.expectEqual(0, screenX);
   testing.expectEqual(0, screenY);
   testing.expectEqual(0, screenLeft);
@@ -215,7 +216,7 @@
   testing.expectEqual(2560, screen.width);
   testing.expectEqual(1440, screen.height);
   testing.expectEqual(2560, screen.availWidth);
-  testing.expectEqual(true, screen.availHeight < screen.height);
+  testing.expectEqual(screen.height, screen.availHeight);
   testing.expectEqual(true, screen.availHeight >= outerHeight);
   testing.expectEqual(24, screen.colorDepth);
   testing.expectEqual(24, screen.pixelDepth);
@@ -391,7 +392,7 @@
   // Test that extracting a cached property getter and calling it with wrong `this`
   // doesn't crash (V8 internal field out of bounds). V8's Signature validation
   // should throw "Illegal invocation" for wrong receiver types.
-  const documentGetter = Object.getOwnPropertyDescriptor(Window.prototype, 'document').get;
+  const documentGetter = Object.getOwnPropertyDescriptor(window, 'document').get;
 
   // Verify we get an error with wrong this values
   let errorCount = 0;
@@ -451,16 +452,29 @@
 </script>
 
 <script id=global_flattening_own_props>
-  // WebIDL [Global] flattening: members of the Window interface (and the
-  // interfaces it inherits, e.g. EventTarget) must be OWN properties of the
-  // global object, not merely inherited via the prototype chain. Otherwise a
-  // top-level `var navigator = ...` shadows the inherited accessor with an own
-  // `undefined` (CreateGlobalVarBinding only skips when the name is already own).
+  // Web IDL [Global]: the Window interface's own members are OWN properties
+  // of the global object, not merely inherited via the prototype chain.
+  // Otherwise a top-level `var navigator = ...` shadows the inherited accessor
+  // with an own `undefined` (CreateGlobalVarBinding only skips when the name
+  // is already own). Inherited interfaces keep theirs on their prototype, as
+  // in Chrome: the chain is Window.prototype, WindowProperties,
+  // EventTarget.prototype.
   const hop = Object.prototype.hasOwnProperty;
   testing.expectEqual(true, hop.call(globalThis, 'navigator'));   // Window attribute
   testing.expectEqual(true, hop.call(globalThis, 'document'));    // Window attribute
   testing.expectEqual(true, hop.call(globalThis, 'location'));    // Window attribute
-  testing.expectEqual(true, hop.call(globalThis, 'addEventListener')); // inherited EventTarget method
+  testing.expectEqual(true, hop.call(globalThis, 'setTimeout'));  // Window operation
+  testing.expectEqual(false, hop.call(globalThis, 'addEventListener'));
+  testing.expectEqual(true, hop.call(EventTarget.prototype, 'addEventListener'));
+
+  const proto = Object.getPrototypeOf(window);
+  testing.expectEqual(Window.prototype, proto);
+  testing.expectEqual(Window, window.constructor);
+  testing.expectEqual(['PERSISTENT', 'TEMPORARY', 'constructor'], Object.getOwnPropertyNames(proto).sort());
+  const windowProperties = Object.getPrototypeOf(proto);
+  testing.expectEqual('[object WindowProperties]', Object.prototype.toString.call(windowProperties));
+  testing.expectEqual(false, hop.call(windowProperties, 'constructor'));
+  testing.expectEqual(EventTarget.prototype, Object.getPrototypeOf(windowProperties));
 
   // They still work when invoked on the global.
   testing.expectEqual(document, globalThis.document);
@@ -477,4 +491,18 @@
   testing.expectEqual(true, navigator === window.navigator);
   testing.expectEqual(true, typeof navigator.userAgent === 'string');
   testing.expectEqual(true, navigator.userAgent.length > 0);
+</script>
+
+<script id=offscreen_buffering>
+  {
+    // Chrome's legacy [Replaceable] attribute: on the window, but not among
+    // its enumerable keys.
+    testing.expectEqual(true, window.offscreenBuffering);
+    testing.expectFalse(Object.keys(window).includes('offscreenBuffering'));
+    const d = Object.getOwnPropertyDescriptor(window, 'offscreenBuffering');
+    testing.expectEqual(false, d.enumerable);
+    testing.expectEqual(true, d.configurable);
+    testing.expectEqual('function', typeof d.get);
+    testing.expectEqual('function', typeof d.set);
+  }
 </script>

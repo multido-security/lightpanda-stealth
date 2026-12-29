@@ -295,6 +295,7 @@ test "cdp.WebMCP: enable replays existing tools" {
         .session_id = "SID-M",
         .target_id = "TID-000000000M".*,
         .url = "cdp/webmcp_fixture.html",
+        .experimental_features = .{ .webmcp = true },
     });
     _ = bc;
 
@@ -330,6 +331,7 @@ test "cdp.WebMCP: register fires toolsAdded after enable" {
         .session_id = "SID-M",
         .target_id = "TID-000000000M".*,
         .url = "cdp/webmcp_fixture.html",
+        .experimental_features = .{ .webmcp = true },
     });
 
     try ctx.processMessage(.{ .id = 1, .method = "WebMCP.enable", .session_id = "SID-M" });
@@ -366,6 +368,7 @@ test "cdp.WebMCP: invokeTool fires toolInvoked + toolResponded" {
         .session_id = "SID-M",
         .target_id = "TID-000000000M".*,
         .url = "cdp/webmcp_fixture.html",
+        .experimental_features = .{ .webmcp = true },
     });
     const frame_id = id.toFrameId(bc.mainFrame().?._frame_id);
 
@@ -406,6 +409,7 @@ test "cdp.WebMCP: invokeTool unknown name" {
         .session_id = "SID-M",
         .target_id = "TID-000000000M".*,
         .url = "cdp/webmcp_fixture.html",
+        .experimental_features = .{ .webmcp = true },
     });
     const frame_id = id.toFrameId(bc.mainFrame().?._frame_id);
 
@@ -435,6 +439,7 @@ test "cdp.WebMCP: cancelInvocation" {
         .session_id = "SID-M",
         .target_id = "TID-000000000M".*,
         .url = "cdp/webmcp_fixture.html",
+        .experimental_features = .{ .webmcp = true },
     });
 
     try ctx.processMessage(.{ .id = 1, .method = "WebMCP.enable", .session_id = "SID-M" });

@@ -22,6 +22,8 @@ const lp = @import("lightpanda");
 const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
 const DOMMatrix = @import("DOMMatrix.zig");
+const DOMPoint = @import("DOMPoint.zig");
+const DOMPointInit = @import("DOMPointReadOnly.zig").DOMPointInit;
 
 const DOMMatrixReadOnly = @This();
 
@@ -648,6 +650,82 @@ fn getF(self: *const DOMMatrixReadOnly) f64 {
     return self._m[13];
 }
 
+// https://drafts.fxtf.org/geometry/#dom-dommatrixreadonly-tojson: the
+// attributes, in their IDL order.
+const Json = struct {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+    m11: f64,
+    m12: f64,
+    m13: f64,
+    m14: f64,
+    m21: f64,
+    m22: f64,
+    m23: f64,
+    m24: f64,
+    m31: f64,
+    m32: f64,
+    m33: f64,
+    m34: f64,
+    m41: f64,
+    m42: f64,
+    m43: f64,
+    m44: f64,
+    is2D: bool,
+    isIdentity: bool,
+};
+
+fn toJSON(self: *const DOMMatrixReadOnly) Json {
+    const m = self._m;
+    return .{
+        .a = m[0],
+        .b = m[1],
+        .c = m[4],
+        .d = m[5],
+        .e = m[12],
+        .f = m[13],
+        .m11 = m[0],
+        .m12 = m[1],
+        .m13 = m[2],
+        .m14 = m[3],
+        .m21 = m[4],
+        .m22 = m[5],
+        .m23 = m[6],
+        .m24 = m[7],
+        .m31 = m[8],
+        .m32 = m[9],
+        .m33 = m[10],
+        .m34 = m[11],
+        .m41 = m[12],
+        .m42 = m[13],
+        .m43 = m[14],
+        .m44 = m[15],
+        .is2D = self._is_2d,
+        .isIdentity = self.getIsIdentity(),
+    };
+}
+
+// https://drafts.fxtf.org/geometry/#dom-dommatrixreadonly-transformpoint
+fn transformPoint(self: *const DOMMatrixReadOnly, point_: ?DOMPointInit, page: *Page) !*DOMPoint {
+    const point: DOMPointInit = point_ orelse .{};
+    const m = self._m;
+    const x = point.x;
+    const y = point.y;
+    const z = point.z;
+    const w = point.w;
+    return DOMPoint.create(
+        m[0] * x + m[4] * y + m[8] * z + m[12] * w,
+        m[1] * x + m[5] * y + m[9] * z + m[13] * w,
+        m[2] * x + m[6] * y + m[10] * z + m[14] * w,
+        m[3] * x + m[7] * y + m[11] * z + m[15] * w,
+        page,
+    );
+}
+
 fn getIs2D(self: *const DOMMatrixReadOnly) bool {
     return self._is_2d;
 }
@@ -708,10 +786,14 @@ pub fn rotate(self: *const DOMMatrixReadOnly, rx_: ?f64, ry_: ?f64, rz_: ?f64, p
     if (ry_ == null and rz_ == null) {
         out = multiplyMatrix(out, rotateZMatrix(toRadians(rx_ orelse 0, .deg)));
     } else {
-        out = multiplyMatrix(out, rotateXMatrix(toRadians(rx_ orelse 0, .deg)));
-        out = multiplyMatrix(out, rotateYMatrix(toRadians(ry_ orelse 0, .deg)));
+        // https://drafts.fxtf.org/geometry/#dom-dommatrix-rotateself: z, then
+        // y, then x, each post-multiplied.
+        const rx = rx_ orelse 0;
+        const ry = ry_ orelse 0;
         out = multiplyMatrix(out, rotateZMatrix(toRadians(rz_ orelse 0, .deg)));
-        is_2d = false;
+        out = multiplyMatrix(out, rotateYMatrix(toRadians(ry, .deg)));
+        out = multiplyMatrix(out, rotateXMatrix(toRadians(rx, .deg)));
+        if (rx != 0 or ry != 0) is_2d = false;
     }
     return DOMMatrix.create(out, is_2d, page);
 }
@@ -841,7 +923,9 @@ pub const Parsed = struct {
                         return error.TypeError;
                     }
                     const str = try in.toStringSmart();
-                    try parseTransformList(str, &m, &is_2d);
+                    parseTransformList(str, &m, &is_2d) catch {
+                        return exec.js.fail(error.SyntaxError, "Failed to parse '{s}'.", .{str});
+                    };
                 }
             }
         }
@@ -972,21 +1056,20 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "DOMMatrixReadOnly";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "translate";
     };
 
     pub const constructor = bridge.constructor(DOMMatrixReadOnly.init, .{});
 
-    pub const fromMatrix = bridge.function(DOMMatrixReadOnly.fromMatrix, .{ .static = true });
     pub const fromFloat32Array = bridge.function(DOMMatrixReadOnly.fromFloat32Array, .{ .static = true });
     pub const fromFloat64Array = bridge.function(DOMMatrixReadOnly.fromFloat64Array, .{ .static = true });
-
+    pub const fromMatrix = bridge.function(DOMMatrixReadOnly.fromMatrix, .{ .static = true });
     pub const a = bridge.accessor(DOMMatrixReadOnly.getA, null, .{});
     pub const b = bridge.accessor(DOMMatrixReadOnly.getB, null, .{});
     pub const c = bridge.accessor(DOMMatrixReadOnly.getC, null, .{});
     pub const d = bridge.accessor(DOMMatrixReadOnly.getD, null, .{});
     pub const e = bridge.accessor(DOMMatrixReadOnly.getE, null, .{});
     pub const f = bridge.accessor(DOMMatrixReadOnly.getF, null, .{});
-
     pub const m11 = bridge.accessor(getM(0), null, .{});
     pub const m12 = bridge.accessor(getM(1), null, .{});
     pub const m13 = bridge.accessor(getM(2), null, .{});
@@ -1003,25 +1086,26 @@ pub const JsApi = struct {
     pub const m42 = bridge.accessor(getM(13), null, .{});
     pub const m43 = bridge.accessor(getM(14), null, .{});
     pub const m44 = bridge.accessor(getM(15), null, .{});
-
     pub const is2D = bridge.accessor(DOMMatrixReadOnly.getIs2D, null, .{});
     pub const isIdentity = bridge.accessor(DOMMatrixReadOnly.getIsIdentity, null, .{});
-
-    pub const translate = bridge.function(DOMMatrixReadOnly.translate, .{});
-    pub const scale = bridge.function(DOMMatrixReadOnly.scale, .{});
-    pub const scaleNonUniform = bridge.function(DOMMatrixReadOnly.scaleNonUniform, .{});
-    pub const scale3d = bridge.function(DOMMatrixReadOnly.scale3d, .{});
-    pub const rotate = bridge.function(DOMMatrixReadOnly.rotate, .{});
-    pub const rotateFromVector = bridge.function(DOMMatrixReadOnly.rotateFromVector, .{});
-    pub const rotateAxisAngle = bridge.function(DOMMatrixReadOnly.rotateAxisAngle, .{});
-    pub const skewX = bridge.function(DOMMatrixReadOnly.skewX, .{});
-    pub const skewY = bridge.function(DOMMatrixReadOnly.skewY, .{});
-    pub const multiply = bridge.function(DOMMatrixReadOnly.multiply, .{});
     pub const flipX = bridge.function(DOMMatrixReadOnly.flipX, .{});
     pub const flipY = bridge.function(DOMMatrixReadOnly.flipY, .{});
     pub const inverse = bridge.function(DOMMatrixReadOnly.inverse, .{});
+    pub const multiply = bridge.function(DOMMatrixReadOnly.multiply, .{});
+    pub const rotate = bridge.function(DOMMatrixReadOnly.rotate, .{});
+    pub const rotateAxisAngle = bridge.function(DOMMatrixReadOnly.rotateAxisAngle, .{});
+    pub const rotateFromVector = bridge.function(DOMMatrixReadOnly.rotateFromVector, .{});
+    pub const scale = bridge.function(DOMMatrixReadOnly.scale, .{});
+    pub const scale3d = bridge.function(DOMMatrixReadOnly.scale3d, .{});
+    pub const scaleNonUniform = bridge.function(DOMMatrixReadOnly.scaleNonUniform, .{});
+    pub const skewX = bridge.function(DOMMatrixReadOnly.skewX, .{});
+    pub const skewY = bridge.function(DOMMatrixReadOnly.skewY, .{});
     pub const toFloat32Array = bridge.function(DOMMatrixReadOnly.toFloat32Array, .{});
     pub const toFloat64Array = bridge.function(DOMMatrixReadOnly.toFloat64Array, .{});
+    pub const toJSON = bridge.function(DOMMatrixReadOnly.toJSON, .{});
+    pub const transformPoint = bridge.function(DOMMatrixReadOnly.transformPoint, .{});
+    pub const translate = bridge.function(DOMMatrixReadOnly.translate, .{});
+
     // The stringifier depends on CSS serialization and is Window-only.
     pub const toString = bridge.function(DOMMatrixReadOnly.toString, .{ .exposed = .window });
 

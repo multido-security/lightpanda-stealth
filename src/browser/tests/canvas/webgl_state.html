@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<script src="webgl_helpers.js"></script>
+
+<!-- WebGL 1 errors, link logs, uniforms and attributes, compared with Chrome 155.
+     Each check records a result; the last script compares them with what
+     Chrome gave for the same code (summarize() hashes long pixel dumps). -->
+<script id=draw>
+// 1. Cloudflare-like constant shader, 16x16
+// 2. highp precision probes: pixel i computes probe i (non-constant: from uniform), encoded in 4 bytes
+// 2b. constant-folded variant (what Cloudflare's second shader likely does), 4x1
+// 3. gradient triangle with per-vertex colors, 32x32 (FingerprintJS style)
+// 3b. perspective-correct: triangle with varying w
+// 4. blending
+// 5. points and lines
+// 6. textured quad
+// 7. drawElements
+// 8. render to framebuffer texture, then draw it
+// 9. depth test + cull
+// 10. scissor, colorMask, clear
+// 11. readPixels out of bounds + clear values rounding
+rec('readpix', () => {
+  const gl = mk(4, 4, 1);
+  gl.clearColor(0.5, 0.25, 1 / 3, 0.75); gl.clear(gl.COLOR_BUFFER_BIT);
+  const u = new Uint8Array(6 * 6 * 4).fill(7);
+  gl.readPixels(-1, -1, 6, 6, gl.RGBA, gl.UNSIGNED_BYTE, u);
+  const e1 = gl.getError();
+  const v = new Uint8Array(4).fill(9);
+  gl.readPixels(10, 10, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, v);
+  const e2 = gl.getError();
+  const f = new Float32Array(4); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, f); const e3 = gl.getError();
+  const s = new Uint8Array(3); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, s); const e4 = gl.getError();
+  const t = new Uint8Array(4); gl.readPixels(0, 0, 1, 1, gl.RGB, gl.UNSIGNED_BYTE, t); const e5 = gl.getError();
+  return { u: hex(u), e1, v: hex(v), e2, e3, e4, e5, t: hex(t) };
+});
+// 12. alpha:false / premultipliedAlpha:false / preserveDrawingBuffer
+// 13. errors
+rec('errors', () => {
+  const gl = mk(4, 4, 1);
+  const out = [];
+  gl.drawArrays(gl.TRIANGLES, 0, 3); out.push('drawNoProg=' + gl.getError());
+  gl.enable(0x1234); out.push('enableBad=' + gl.getError());
+  gl.clear(0x10); out.push('clearBadBit=' + gl.getError());
+  gl.viewport(0, 0, -1, 1); out.push('viewportNeg=' + gl.getError());
+  gl.bindBuffer(0x1234, null); out.push('bindBufBad=' + gl.getError());
+  gl.bufferData(gl.ARRAY_BUFFER, 4, gl.STATIC_DRAW); out.push('bufDataNoBuf=' + gl.getError());
+  gl.vertexAttribPointer(16, 2, gl.FLOAT, false, 0, 0); out.push('vapIdx16=' + gl.getError());
+  gl.vertexAttribPointer(0, 5, gl.FLOAT, false, 0, 0); out.push('vapSize5=' + gl.getError());
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); out.push('vapNoBuf=' + gl.getError());
+  gl.uniform1f(null, 1); out.push('uniformNull=' + gl.getError());
+  gl.useProgram(null); out.push('useNull=' + gl.getError());
+  const p = gl.createProgram(); gl.useProgram(p); out.push('useUnlinked=' + gl.getError());
+  gl.drawArrays(gl.TRIANGLES, -1, 3); out.push('drawNegFirst=' + gl.getError());
+  gl.drawArrays(0x99, 0, 3); out.push('drawBadMode=' + gl.getError());
+  gl.blendFunc(0x1234, gl.ONE); out.push('blendBad=' + gl.getError());
+  gl.depthFunc(0x1234); out.push('depthFuncBad=' + gl.getError());
+  gl.getParameter(0x1234); out.push('getParamBad=' + gl.getError());
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 3); out.push('alignment3=' + gl.getError());
+  gl.lineWidth(0); out.push('lineWidth0=' + gl.getError());
+  gl.activeTexture(gl.TEXTURE0 + 99); out.push('activeTex99=' + gl.getError());
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); out.push('texNoBind=' + gl.getError());
+  gl.getError(); out.push('clean=' + gl.getError());
+  gl.enable(0x1234); gl.depthFunc(0x9999); out.push('first=' + gl.getError() + ',then=' + gl.getError());
+  const vs = gl.createShader(gl.VERTEX_SHADER); out.push('createShaderBad=' + (gl.createShader(0x1234)) + ',' + gl.getError());
+  gl.attachShader(p, vs); gl.attachShader(p, vs); out.push('attachTwice=' + gl.getError());
+  const q = gl.createProgram();
+  const vs2 = sh(gl, gl.VERTEX_SHADER, VS_POS), fs2 = sh(gl, gl.FRAGMENT_SHADER, 'precision mediump float;void main(){gl_FragColor=vec4(1.0);}');
+  gl.attachShader(q, vs2); gl.attachShader(q, fs2); gl.linkProgram(q); gl.useProgram(q);
+  gl.drawArrays(gl.TRIANGLES, 0, 3); out.push('drawNoAttrib=' + gl.getError());
+  gl.enableVertexAttribArray(0); gl.drawArrays(gl.TRIANGLES, 0, 3); out.push('drawEnabledNoBuf=' + gl.getError());
+  const b = buf(gl, new Float32Array(4)); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 3); out.push('drawOOB=' + gl.getError());
+  gl.drawArrays(gl.TRIANGLES, 0, 2); out.push('drawOK=' + gl.getError());
+  gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0); out.push('drawElemNoBuf=' + gl.getError());
+  buf(gl, new Uint16Array([0, 1, 5]), gl.ELEMENT_ARRAY_BUFFER);
+  gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 0); out.push('drawElemOOB=' + gl.getError());
+  gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_SHORT, 1); out.push('drawElemMisaligned=' + gl.getError());
+  gl.drawElements(gl.TRIANGLES, 3, gl.UNSIGNED_INT, 0); out.push('drawElemUintNoExt=' + gl.getError());
+  gl.deleteProgram(q); out.push('cur=' + (gl.getParameter(gl.CURRENT_PROGRAM) === q) + ' del=' + gl.getProgramParameter(q, gl.DELETE_STATUS) + ' isProg=' + gl.isProgram(q) + ' ' + gl.getError());
+  gl.deleteBuffer(b); out.push('bound after delete=' + gl.getParameter(gl.ARRAY_BUFFER_BINDING) + ' isBuf=' + gl.isBuffer(b) + ' ' + gl.getError());
+  gl.bindBuffer(gl.ARRAY_BUFFER, b); out.push('bindDeleted=' + gl.getError());
+  const gl2 = mk(4, 4, 1); const foreign = gl2.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, foreign); out.push('bindForeign=' + gl.getError());
+  return out.join(' ');
+});
+rec('vattrib', () => {
+  const gl = mk(4, 4, 1);
+  const out = [];
+  gl.vertexAttrib3f(2, 1, 2, 3); out.push(Array.from(gl.getVertexAttrib(2, gl.CURRENT_VERTEX_ATTRIB)).join(','));
+  gl.vertexAttrib1fv(3, [5]); out.push(Array.from(gl.getVertexAttrib(3, gl.CURRENT_VERTEX_ATTRIB)).join(','));
+  const b = buf(gl, new Float32Array(8)); gl.vertexAttribPointer(1, 3, gl.SHORT, true, 8, 4); gl.enableVertexAttribArray(1);
+  out.push([gl.VERTEX_ATTRIB_ARRAY_ENABLED, gl.VERTEX_ATTRIB_ARRAY_SIZE, gl.VERTEX_ATTRIB_ARRAY_STRIDE, gl.VERTEX_ATTRIB_ARRAY_TYPE, gl.VERTEX_ATTRIB_ARRAY_NORMALIZED].map(e => gl.getVertexAttrib(1, e)).join(','));
+  out.push(gl.getVertexAttrib(1, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) === b);
+  out.push(gl.getVertexAttribOffset(1, gl.VERTEX_ATTRIB_ARRAY_POINTER));
+  return out.join(' | ');
+});
+// Window coords to NDC for a w x h canvas.
+// Coverage count: each primitive adds 0.25 red.
+// Lines in every octant, color red -> green along the line.
+// Points: sizes and fractional centers, gl_PointCoord as color.
+// Errors, each on a fresh context.
+errs('e_enable2', gl => { gl.enable(0x1234); gl.enable(0x1235); });
+errs('e_depth2', gl => { gl.depthFunc(0x9999); gl.depthFunc(0x9998); });
+errs('e_mix', gl => { gl.enable(0x1234); gl.depthFunc(0x9999); gl.viewport(0, 0, -1, 1); });
+errs('e_mix2', gl => { gl.viewport(0, 0, -1, 1); gl.enable(0x1234); gl.lineWidth(0); });
+errs('e_blend_then_enable', gl => { gl.blendFunc(0x1234, 1); gl.enable(0x1234); });
+errs('e_vap5_nobuf', gl => { gl.vertexAttribPointer(0, 5, gl.FLOAT, false, 0, 0); });
+errs('e_vap5_buf', gl => { buf(gl, new Float32Array(4)); gl.vertexAttribPointer(0, 5, gl.FLOAT, false, 0, 0); });
+errs('e_vap0_buf', gl => { buf(gl, new Float32Array(4)); gl.vertexAttribPointer(0, 0, gl.FLOAT, false, 0, 0); });
+errs('e_vap_type', gl => { buf(gl, new Float32Array(4)); gl.vertexAttribPointer(0, 2, 0x1234, false, 0, 0); });
+errs('e_vap_stride256', gl => { buf(gl, new Float32Array(4)); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 256, 0); });
+errs('e_vap_stride_neg', gl => { buf(gl, new Float32Array(4)); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, -4, 0); });
+errs('e_vap_misaligned', gl => { buf(gl, new Float32Array(4)); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 2); });
+errs('e_vap_offset_nobuf', gl => { gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 4); });
+errs('e_tex_bad_target', gl => { gl.bindTexture(0x1234, null); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); });
+errs('e_tex_npot_mip', gl => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 3, 3, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.generateMipmap(gl.TEXTURE_2D); });
+errs('e_tex_level_big', gl => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 1, gl.RGBA, 16384, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); });
+errs('e_tex_short_data', gl => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(15)); });
+errs('e_tex_wrong_view', gl => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint16Array(4)); });
+errs('e_tex_format_mismatch', gl => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); });
+errs('e_uniform_wrong_type', gl => { const p = prog(gl, VS_POS, 'precision mediump float;uniform float f;uniform sampler2D t;void main(){gl_FragColor=vec4(f)+texture2D(t,vec2(0.0));}'); gl.uniform2f(gl.getUniformLocation(p, 'f'), 1, 2); gl.uniform1f(gl.getUniformLocation(p, 't'), 1); gl.uniform1i(gl.getUniformLocation(p, 't'), 99); });
+errs('e_uniform_other_prog', gl => { const p = prog(gl, VS_POS, 'precision mediump float;uniform float f;void main(){gl_FragColor=vec4(f);}'); const l = gl.getUniformLocation(p, 'f'); prog(gl, VS_POS, 'precision mediump float;uniform float f;void main(){gl_FragColor=vec4(f);}'); gl.uniform1f(l, 1); });
+errs('e_uniform_relink', gl => { const p = prog(gl, VS_POS, 'precision mediump float;uniform float f;void main(){gl_FragColor=vec4(f);}'); const l = gl.getUniformLocation(p, 'f'); gl.linkProgram(p); gl.uniform1f(l, 1); });
+errs('e_fb_incomplete_draw', gl => { const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.clear(gl.COLOR_BUFFER_BIT); });
+errs('e_readpixels_fb_incomplete', gl => { const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); });
+errs('e_feedback_loop', gl => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); const p = prog(gl, VS_POS, 'precision mediump float;uniform sampler2D t;void main(){gl_FragColor=texture2D(t,vec2(0.5));}'); buf(gl, QUAD); attr(gl, p, 'p', 2); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); });
+// Link status and logs.
+rec('link', () => {
+  const gl = mk(4, 4, 1); const o = {};
+  const vs = sh(gl, gl.VERTEX_SHADER, VS_POS), fs = sh(gl, gl.FRAGMENT_SHADER, FS_COL);
+  const bad = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(bad, 'void main(){ x = 1; }'); gl.compileShader(bad);
+  const L = (name, shaders) => { const p = gl.createProgram(); for (const s of shaders) gl.attachShader(p, s); o[name + '_before'] = JSON.stringify(gl.getProgramInfoLog(p)); gl.linkProgram(p); o[name] = gl.getProgramParameter(p, gl.LINK_STATUS) + ' ' + JSON.stringify(gl.getProgramInfoLog(p)) + ' err=' + gl.getError(); return p; };
+  L('none', []); L('vs_only', [vs]); L('fs_only', [fs]); L('bad_fs', [vs, bad]);
+  const vv = sh(gl, gl.VERTEX_SHADER, 'attribute vec2 p;varying vec3 v;void main(){v=vec3(p,0.0);gl_Position=vec4(p,0.0,1.0);}');
+  const fv = sh(gl, gl.FRAGMENT_SHADER, 'precision mediump float;varying vec2 v;void main(){gl_FragColor=vec4(v,0.0,1.0);}');
+  L('varying_mismatch', [vv, fv]);
+  const fu = sh(gl, gl.FRAGMENT_SHADER, 'precision mediump float;varying vec2 w;void main(){gl_FragColor=vec4(w,0.0,1.0);}');
+  L('varying_missing', [vs, fu]);
+  const ok = L('ok', [vs, fs]);
+  gl.validateProgram(ok); o.validate = gl.getProgramParameter(ok, gl.VALIDATE_STATUS) + ' ' + JSON.stringify(gl.getProgramInfoLog(ok));
+  o.shaderlog = JSON.stringify(gl.getShaderInfoLog(bad));
+  o.attached = gl.getProgramParameter(ok, gl.ATTACHED_SHADERS) + ' ' + gl.getAttachedShaders(ok).length;
+  o.deleteStatus = gl.getProgramParameter(ok, gl.DELETE_STATUS);
+  return o;
+});
+// Active uniforms and attributes, getUniform values.
+rec('actives', () => {
+  const gl = mk(4, 4, 1); const o = {};
+  const p = prog(gl,
+    'attribute vec4 pos;attribute vec2 uv;attribute mat2 mm;uniform mat3 m;uniform float a[3];varying vec2 v;void main(){v=uv*mm[0]+a[2];gl_Position=pos+vec4(m[1],a[0]);}',
+    'precision mediump float;struct S{vec2 x;float y;};uniform S s;uniform sampler2D t;uniform bool b;uniform ivec3 iv;varying vec2 v;void main(){gl_FragColor=vec4(s.x,s.y,1.0)+texture2D(t,v)+(b?1.0:0.0)+float(iv.y);}');
+  const au = []; for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) { const u = gl.getActiveUniform(p, i); au.push(u.name + ':' + u.type + ':' + u.size); }
+  const aa = []; for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES); i++) { const u = gl.getActiveAttrib(p, i); aa.push(u.name + ':' + u.type + ':' + u.size + '@' + gl.getAttribLocation(p, u.name)); }
+  o.uniforms = au.join(' '); o.attribs = aa.join(' ');
+  o.locs = ['a', 'a[0]', 'a[1]', 'a[2]', 'a[3]', 's', 's.x', 's.y', 'm', 'm[0]', 't', 'b', 'iv', 'nope'].map(n => n + '=' + (gl.getUniformLocation(p, n) ? 'Y' : 'N')).join(' ');
+  gl.uniform1fv(gl.getUniformLocation(p, 'a'), [1, 2, 3, 4, 5]); o.e1 = gl.getError();
+  gl.uniform1fv(gl.getUniformLocation(p, 'a[1]'), [7, 8, 9]); o.e2 = gl.getError();
+  o.a = [0, 1, 2].map(i => gl.getUniform(p, gl.getUniformLocation(p, 'a[' + i + ']'))).join(',');
+  o.a_base = String(gl.getUniform(p, gl.getUniformLocation(p, 'a')));
+  gl.uniformMatrix3fv(gl.getUniformLocation(p, 'm'), false, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  o.m = Array.from(gl.getUniform(p, gl.getUniformLocation(p, 'm'))).join(',') + ' ' + gl.getUniform(p, gl.getUniformLocation(p, 'm')).constructor.name;
+  gl.uniform1i(gl.getUniformLocation(p, 'b'), 2); o.b = gl.getUniform(p, gl.getUniformLocation(p, 'b'));
+  gl.uniform3i(gl.getUniformLocation(p, 'iv'), 1, -2, 3); o.iv = Array.from(gl.getUniform(p, gl.getUniformLocation(p, 'iv'))).join(',') + ' ' + gl.getUniform(p, gl.getUniformLocation(p, 'iv')).constructor.name;
+  gl.uniform2f(gl.getUniformLocation(p, 's.x'), 0.5, 0.25); o.sx = Array.from(gl.getUniform(p, gl.getUniformLocation(p, 's.x'))).join(',');
+  o.t = gl.getUniform(p, gl.getUniformLocation(p, 't'));
+  o.err = gl.getError();
+  o.attrib_max = gl.getAttribLocation(p, 'nope');
+  return o;
+});
+// WebGL2: restart, instancing, VAO, MRT, int textures, blit, float readback.
+// Textures: mipmaps, NPOT, unpack flags, sub-image, copy, cube.
+// Stencil through an FBO with a DEPTH_STENCIL renderbuffer.
+// Depth: gl_FragCoord, depthRange, polygonOffset, near clipping, front facing.
+
+// Chrome's results for the same code.
+check({
+  "readpix": "{\"u\":\"fnv:14aef265\",\"e1\":0,\"v\":\"09090909\",\"e2\":0,\"e3\":1282,\"e4\":1282,\"e5\":1282,\"t\":\"00000000\"}",
+  "errors": "\"drawNoProg=1282 enableBad=1280 clearBadBit=1281 viewportNeg=1281 bindBufBad=1280 bufDataNoBuf=1282 vapIdx16=1281 vapSize5=0 vapNoBuf=0 uniformNull=0 useNull=0 useUnlinked=1282 drawNegFirst=1282 drawBadMode=1282 blendBad=1280 depthFuncBad=1280 getParamBad=1280 alignment3=1281 lineWidth0=1281 activeTex99=1280 texNoBind=1282 clean=0 first=1280,then=1280 createShaderBad=null,1280 attachTwice=1282 drawNoAttrib=0 drawEnabledNoBuf=1282 drawOOB=0 drawOK=0 drawElemNoBuf=1282 drawElemOOB=0 drawElemMisaligned=1282 drawElemUintNoExt=1280 cur=true del=true isProg=true 0 bound after delete=null isBuf=false 0 bindDeleted=1282 bindForeign=1282\"",
+  "vattrib": "\"1,2,3,1 | 5,0,0,1 | true,3,8,5122,true | true | 4\"",
+  "e_enable2": "\"1280,0,0,0\"",
+  "e_depth2": "\"1280,0,0,0\"",
+  "e_mix": "\"1280,1280,1281,0\"",
+  "e_mix2": "\"1280,1281,0,0\"",
+  "e_blend_then_enable": "\"1280,1280,0,0\"",
+  "e_vap5_nobuf": "\"0,0,0,0\"",
+  "e_vap5_buf": "\"1281,0,0,0\"",
+  "e_vap0_buf": "\"1281,0,0,0\"",
+  "e_vap_type": "\"1280,0,0,0\"",
+  "e_vap_stride256": "\"1281,0,0,0\"",
+  "e_vap_stride_neg": "\"1281,0,0,0\"",
+  "e_vap_misaligned": "\"1282,0,0,0\"",
+  "e_vap_offset_nobuf": "\"1282,0,0,0\"",
+  "e_tex_bad_target": "\"1280,1282,0,0\"",
+  "e_tex_npot_mip": "\"1282,0,0,0\"",
+  "e_tex_level_big": "\"1281,0,0,0\"",
+  "e_tex_short_data": "\"1282,0,0,0\"",
+  "e_tex_wrong_view": "\"1282,0,0,0\"",
+  "e_tex_format_mismatch": "\"1282,0,0,0\"",
+  "e_uniform_wrong_type": "\"1281,1282,0,0\"",
+  "e_uniform_other_prog": "\"1282,0,0,0\"",
+  "e_uniform_relink": "\"1282,0,0,0\"",
+  "e_fb_incomplete_draw": "\"1286,0,0,0\"",
+  "e_readpixels_fb_incomplete": "\"1286,0,0,0\"",
+  "e_feedback_loop": "\"1282,0,0,0\"",
+  "link": "{\"none_before\":\"\\\"\\\"\",\"none\":\"false \\\"No compiled shaders.\\\\n\\\" err=0\",\"vs_only_before\":\"\\\"\\\"\",\"vs_only\":\"false \\\"The program must contain objects to form both a vertex and fragment shader.\\\\n\\\" err=0\",\"fs_only_before\":\"\\\"\\\"\",\"fs_only\":\"false \\\"The program must contain objects to form both a vertex and fragment shader.\\\\n\\\" err=0\",\"bad_fs_before\":\"\\\"\\\"\",\"bad_fs\":\"false \\\"Fragment shader is not compiled.\\\\n\\\" err=0\",\"varying_mismatch_before\":\"\\\"\\\"\",\"varying_mismatch\":\"false \\\"Types of varying 'v' differ between VERTEX and FRAGMENT shaders.\\\\nFRAGMENT varying v does not match any VERTEX varying\\\\n\\\" err=0\",\"varying_missing_before\":\"\\\"\\\"\",\"varying_missing\":\"false \\\"FRAGMENT varying w does not match any VERTEX varying\\\\n\\\" err=0\",\"ok_before\":\"\\\"\\\"\",\"ok\":\"true \\\"\\\" err=0\",\"validate\":\"true \\\"\\\"\",\"shaderlog\":\"\\\"ERROR: 0:1: 'x' : undeclared identifier\\\\nERROR: 0:1: 'assign' : l-value required (can't modify a const)\\\\nERROR: 0:1: 'assign' : cannot convert from 'const int' to 'const highp float'\\\\n\\\"\",\"attached\":\"2 2\",\"deleteStatus\":false}",
+  "actives": "{\"uniforms\":\"m:35675:1 a[0]:5126:3 b:35670:1 iv:35668:1 s.x:35664:1 s.y:5126:1 t:35678:1\",\"attribs\":\"pos:35666:1@0 uv:35664:1@1 mm:35674:1@2\",\"locs\":\"a=Y a[0]=Y a[1]=Y a[2]=Y a[3]=N s=N s.x=Y s.y=Y m=Y m[0]=N t=Y b=Y iv=Y nope=N\",\"e1\":0,\"e2\":0,\"a\":\"1,7,8\",\"a_base\":\"1\",\"m\":\"1,2,3,4,5,6,7,8,9 Float32Array\",\"b\":true,\"iv\":\"1,-2,3 Int32Array\",\"sx\":\"0.5,0.25\",\"t\":0,\"err\":0,\"attrib_max\":-1}"
+});
+</script>

@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<!-- The window globals Lightpanda generates from a capture of Chrome 155's. -->
+
+<script id=aliases>
+{
+  testing.expectEqual(true, webkitURL === URL);
+  testing.expectEqual(true, webkitRTCPeerConnection === RTCPeerConnection);
+  testing.expectEqual(true, WebKitMutationObserver === MutationObserver);
+  testing.expectEqual(true, WebKitCSSMatrix === DOMMatrix);
+  testing.expectEqual(true, webkitMediaStream === MediaStream);
+  testing.expectEqual(true, webkitSpeechRecognition === SpeechRecognition);
+  testing.expectEqual('URL', webkitURL.name);
+  const desc = Object.getOwnPropertyDescriptor(window, 'webkitURL');
+  testing.expectEqual(true, desc.writable && desc.configurable && !desc.enumerable);
+}
+</script>
+
+<script id=shapeOnly>
+{
+  testing.expectEqual('function', typeof XRSession);
+  testing.expectEqual(true, Object.getPrototypeOf(XRSession.prototype) === EventTarget.prototype);
+  testing.expectEqual('[object XRSession]', Object.prototype.toString.call(XRSession.prototype));
+  testing.expectError("TypeError: Failed to construct 'XRSession': Illegal constructor", () => new XRSession());
+  testing.expectError('TypeError: Illegal invocation', () => XRSession.prototype.requestAnimationFrame(() => {}));
+  testing.expectEqual(1, XRSession.prototype.requestAnimationFrame.length);
+  testing.expectEqual(0, HTMLMenuElement.length);
+  testing.expectError("TypeError: Failed to construct 'HTMLMenuElement': Illegal constructor", () => new HTMLMenuElement());
+}
+</script>
+
+<script id=constantNamespaces>
+{
+  testing.expectEqual('object', typeof GPUBufferUsage);
+  testing.expectEqual(1, GPUBufferUsage.MAP_READ);
+  testing.expectEqual(512, GPUBufferUsage.QUERY_RESOLVE);
+  testing.expectEqual(15, GPUColorWrite.ALL);
+  testing.expectEqual('[object GPUBufferUsage]', Object.prototype.toString.call(GPUBufferUsage));
+  const desc = Object.getOwnPropertyDescriptor(GPUShaderStage, 'COMPUTE');
+  testing.expectEqual(true, desc.enumerable && !desc.writable && !desc.configurable);
+}
+</script>
+
+<script id=order>
+{
+  const keys = Object.getOwnPropertyNames(window);
+  const at = (name) => keys.indexOf(name);
+  // V8's builtins, then Blink's from console on, then WebAssembly, then the
+  // ones Chrome installs after V8 has added it.
+  testing.expectEqual(true, at('Object') < at('console'));
+  testing.expectEqual(true, at('console') < at('Event'));
+  testing.expectEqual(true, at('Event') < at('window'));
+  testing.expectEqual(true, at('window') < at('Temporal'));
+  testing.expectEqual(at('Temporal') + 1, at('WebAssembly'));
+  testing.expectEqual(true, at('WebAssembly') < at('cookieStore'));
+  testing.expectEqual(true, at('webkitURL') < at('URL'));
+}
+</script>
+
+<script id=temporal>
+{
+  // V8's Temporal, as Chrome 155 lays it out (Lightpanda's V8 is built
+  // without it; see js/Temporal.zig).
+  const d = Object.getOwnPropertyDescriptor(window, 'Temporal');
+  testing.expectEqual(true, d.writable);
+  testing.expectEqual(false, d.enumerable);
+  testing.expectEqual(true, d.configurable);
+  testing.expectEqual('[object Temporal]', Object.prototype.toString.call(Temporal));
+  testing.expectEqual('Now,PlainDate,PlainTime,PlainDateTime,ZonedDateTime,Duration,Instant,PlainYearMonth,PlainMonthDay',
+    Object.getOwnPropertyNames(Temporal).join(','));
+  testing.expectEqual('length,name,prototype,from,fromEpochMilliseconds,fromEpochNanoseconds,compare',
+    Object.getOwnPropertyNames(Temporal.Instant).join(','));
+  testing.expectEqual('function instant() { [native code] }', Temporal.Now.instant.toString());
+  testing.expectEqual('function PlainDate() { [native code] }', Temporal.PlainDate.toString());
+  const year = Object.getOwnPropertyDescriptor(Temporal.PlainDate.prototype, 'year');
+  testing.expectEqual('get year', year.get.name);
+  testing.expectEqual(undefined, year.set);
+  testing.expectEqual(3, Temporal.PlainDate.length);
+  testing.expectEqual(false, Object.hasOwn(Temporal.Now.instant, 'prototype'));
+  testing.expectError('TypeError', () => new Temporal.Now.instant());
+  testing.expectError('TypeError', () => Temporal.PlainDate(2020, 1, 1));
+  testing.expectError('TypeError', () => Temporal.PlainDate.from('2020-01-02') + 1);
+
+  const date = new Temporal.PlainDate(2020, 1, 2);
+  testing.expectEqual(Temporal.PlainDate.prototype, Object.getPrototypeOf(date));
+  testing.expectEqual(true, date instanceof Temporal.PlainDate);
+  testing.expectEqual('2020-02-01', date.add({ days: 30 }).toString());
+  testing.expectEqual(Temporal.PlainDate.prototype, Object.getPrototypeOf(date.add({ days: 1 })));
+  testing.expectEqual('P1DT1H', Temporal.Duration.from({ hours: 25 }).round({ largestUnit: 'day', relativeTo: '2020-01-01' }).toString());
+  testing.expectEqual('bigint', typeof Temporal.Now.instant().epochNanoseconds);
+  testing.expectEqual('1970-01-01T00:00:00Z', new Date(0).toTemporalInstant().toString());
+  testing.expectEqual('toTemporalInstant', Object.getOwnPropertyNames(Date.prototype).at(-1));
+
+  class Later extends Temporal.PlainDate {}
+  const later = new Later(2021, 3, 4);
+  testing.expectEqual(Later.prototype, Object.getPrototypeOf(later));
+  testing.expectEqual(2021, later.year);
+}
+</script>

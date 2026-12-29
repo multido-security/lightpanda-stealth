@@ -16,6 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+const std = @import("std");
 const lp = @import("lightpanda");
 const js = @import("../js/js.zig");
 
@@ -39,12 +40,14 @@ fn getRandomValues(_: *const Crypto, js_obj: js.Object, exec: *const js.Executio
     }
     if (value.isFloat16Array() or value.isFloat32Array() or value.isFloat64Array() or value.isTypedArray() == false) {
         // only integer TypedArrays are supported
-        return error.TypeMismatch;
+        const kind: []const u8 = if (value.isFloat16Array()) "Float16" else if (value.isFloat32Array()) "Float32" else if (value.isFloat64Array()) "Float64" else "DataView";
+        return exec.js.fail(error.TypeMismatch, "The provided ArrayBufferView is of type '{s}', which is not an integer array type.", .{kind});
     }
 
     const buf = (try js_obj.toZig(js.AllowSharedBufferSource)).bytes;
     if (buf.len > 65_536) {
-        return QuotaExceededError.throw(js_obj.local, exec);
+        const message = try std.fmt.allocPrint(exec.call_arena, "Failed to execute 'getRandomValues' on 'Crypto': The ArrayBufferView's byte length ({d}) exceeds the number of bytes of entropy available via this API (65536).", .{buf.len});
+        return QuotaExceededError.throwMessage(js_obj.local, exec, message);
     }
     lp.io.random(buf);
     return js_obj;
@@ -67,11 +70,12 @@ pub const JsApi = struct {
         pub const name = "Crypto";
         pub var class_id: bridge.ClassId = undefined;
         pub const empty_with_no_proto = true;
+        pub const constructor_after = "getRandomValues";
     };
 
     pub const getRandomValues = bridge.function(Crypto.getRandomValues, .{});
-    pub const randomUUID = bridge.function(Crypto.randomUUID, .{});
     pub const subtle = bridge.accessor(Crypto.getSubtle, null, .{});
+    pub const randomUUID = bridge.function(Crypto.randomUUID, .{});
 };
 
 const testing = @import("../../testing.zig");

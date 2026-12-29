@@ -59,10 +59,10 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const relList = bridge.accessor(A.getRelList, A.setRelList, .{ .ce_reactions = true });
+
     pub const href = bridge.accessor(_href, null, .{});
     fn _href(self: *A, frame: *Frame) !*AnimatedString {
         return AnimatedString.getOrCreate(self.asElement(), .href, frame);
     }
-
-    pub const relList = bridge.accessor(A.getRelList, A.setRelList, .{ .ce_reactions = true });
 };

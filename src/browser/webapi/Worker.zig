@@ -54,6 +54,8 @@ _arena: *lp.Arena,
 _worker_scope: *DedicatedWorkerGlobalScope,
 
 _url: [:0]const u8,
+// WorkerOptions.name, the worker global's `name`.
+_name: []const u8 = "",
 _type: WorkerType = .classic,
 _script_loaded: bool = false,
 _script_arena: ?*lp.Arena = null,
@@ -63,6 +65,7 @@ _http_transfer: ?*Transfer = null,
 // Event handlers
 
 const WorkerOptions = struct {
+    name: []const u8 = "",
     type: WorkerType = .classic,
 };
 
@@ -78,6 +81,7 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
         ._proto = undefined,
         ._frame = frame,
         ._url = resolved_url,
+        ._name = if (options) |o| try arena.allocator().dupe(u8, o.name) else "",
         ._type = if (options) |o| o.type else .classic,
         ._worker_scope = undefined,
         ._frame_id = session.nextFrameId(),
@@ -424,15 +428,14 @@ pub const JsApi = struct {
     pub const Meta = struct {
         pub const name = "Worker";
         pub var class_id: bridge.ClassId = undefined;
+        pub const constructor_after = "terminate";
     };
 
     pub const constructor = bridge.constructor(Worker.init, .{});
 
-    pub const terminate = bridge.function(Worker.terminate, .{});
-    pub const postMessage = bridge.function(Worker.postMessage, .{});
-
     pub const onmessage = EventTarget.handlerAccessor(Worker, "message");
-    pub const onmessageerror = EventTarget.handlerAccessor(Worker, "messageerror");
+    pub const postMessage = bridge.function(Worker.postMessage, .{});
+    pub const terminate = bridge.function(Worker.terminate, .{});
     pub const onerror = EventTarget.handlerAccessor(Worker, "error");
 };
 

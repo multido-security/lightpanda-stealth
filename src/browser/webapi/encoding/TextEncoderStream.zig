@@ -59,7 +59,7 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(TextEncoderStream.init, .{});
-    pub const encoding = bridge.property("utf-8", .{ .template = false });
+    pub const encoding = bridge.fixed("utf-8", .{});
     pub const readable = bridge.accessor(TextEncoderStream.getReadable, null, .{});
     pub const writable = bridge.accessor(TextEncoderStream.getWritable, null, .{});
 };

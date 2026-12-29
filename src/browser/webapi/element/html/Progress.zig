@@ -80,8 +80,8 @@ fn getPosition(self: *const Progress) f64 {
     return value / self.getMax();
 }
 
-fn getLabels(self: *Progress, frame: *Frame) !js.Array {
-    return @import("Label.zig").getControlLabels(self.asElement(), frame);
+fn getLabels(self: *Progress, frame: *Frame) !js.Value {
+    return @import("Label.zig").labelsList(self.asElement(), frame);
 }
 
 pub const JsApi = struct {
@@ -92,10 +92,9 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const max = bridge.accessor(Progress.getMax, Progress.setMax, .{ .ce_reactions = true });
     pub const value = bridge.accessor(Progress.getValue, Progress.setValue, .{ .ce_reactions = true });
+    pub const max = bridge.accessor(Progress.getMax, Progress.setMax, .{ .ce_reactions = true });
     pub const position = bridge.accessor(Progress.getPosition, null, .{});
-
     pub const labels = bridge.accessor(Progress.getLabels, null, .{});
 };
 

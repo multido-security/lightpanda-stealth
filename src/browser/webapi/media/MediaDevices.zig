@@ -97,12 +97,18 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
+    pub const ondevicechange = EventTarget.handlerAccessor(MediaDevices, "devicechange");
     pub const enumerateDevices = bridge.function(MediaDevices.enumerateDevices, .{});
+    pub const getSupportedConstraints = bridge.function(MediaDevices.getSupportedConstraints, .{});
     pub const getUserMedia = bridge.function(MediaDevices.getUserMedia, .{});
     pub const getDisplayMedia = bridge.function(MediaDevices.getDisplayMedia, .{});
-    pub const getSupportedConstraints = bridge.function(MediaDevices.getSupportedConstraints, .{});
-    pub const ondevicechange = EventTarget.handlerAccessor(MediaDevices, "devicechange");
+    pub const setCaptureHandleConfig = bridge.function(MediaDevices.setCaptureHandleConfig, .{});
 };
+
+// The handle a capturing page would see; nothing captures this one.
+fn setCaptureHandleConfig(_: *MediaDevices, config: ?js.Value) void {
+    _ = config;
+}
 
 // https://w3c.github.io/mediacapture-main/#device-info
 pub const MediaDeviceInfo = struct {

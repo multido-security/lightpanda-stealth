@@ -30,7 +30,7 @@ const String = lp.String;
 const Allocator = std.mem.Allocator;
 
 // translate a Selector error to a DOMException known type.
-pub fn mapErrorToDOM(err: anyerror) anyerror {
+pub fn mapErrorToDOM(err: anyerror, input: []const u8, frame: *const Frame) anyerror {
     return switch (err) {
         error.InvalidSelector,
         error.InvalidAttributeSelector,
@@ -40,7 +40,8 @@ pub fn mapErrorToDOM(err: anyerror) anyerror {
         error.InvalidTagSelector,
         error.InvalidPseudoClass,
         error.InvalidNthPattern,
-        => error.SyntaxError,
+        error.SyntaxError,
+        => frame.js.fail(error.SyntaxError, "'{s}' is not a valid selector.", .{input}),
         else => err,
     };
 }
@@ -347,6 +348,14 @@ pub const PseudoClass = union(enum) {
 
     // Custom elements
     defined,
+    state: []const u8, // :state(x), a custom element's CustomStateSet
+
+    // <details open>, <dialog open>
+    open,
+    dir: Direction,
+    // A pseudo-class for a state Lightpanda never enters (:autofill,
+    // :fullscreen, :user-invalid...): it matches nothing.
+    never,
 
     // Functional
     lang: []const u8,
@@ -355,6 +364,8 @@ pub const PseudoClass = union(enum) {
     where: []const Selector, // :where() - like :is() but with zero specificity
     has: []const Selector, // :has() - element containing descendants matching selector
 };
+
+pub const Direction = enum { ltr, rtl, other };
 
 pub const NthPattern = struct {
     a: i32, // coefficient (e.g., 2 in "2n+1")
@@ -444,6 +455,35 @@ pub const Selector = struct {
     pub fn hasPseudoElement(self: Selector) bool {
         const parts = self.rightmost().parts;
         return parts[parts.len - 1] == .pseudo_element;
+    }
+
+    /// Whether :has() is in it, at any depth.
+    pub fn hasHas(self: Selector) bool {
+        if (compoundHasHas(self.first)) return true;
+        for (self.segments) |segment| {
+            if (compoundHasHas(segment.compound)) return true;
+        }
+        return false;
+    }
+
+    fn compoundHasHas(compound: Compound) bool {
+        for (compound.parts) |part| {
+            const pc = switch (part) {
+                .pseudo_class => |pc| pc,
+                else => continue,
+            };
+            switch (pc) {
+                .has => return true,
+                .not, .is, .where => |nested| for (nested) |sel| {
+                    if (sel.hasHas()) return true;
+                },
+                .nth_child_of, .nth_last_child_of => |of| for (of.selectors) |sel| {
+                    if (sel.hasHas()) return true;
+                },
+                else => {},
+            }
+        }
+        return false;
     }
 
     pub fn format(self: Selector, writer: *std.Io.Writer) !void {

@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<head>
+  <script src="../testing.js"></script>
+<style>
+#a { margin-top: 3px; padding-left: 1em; top: 2px; }
+#b { margin: 3px 4px; padding: 1px 2px 3px; border: 2px solid red; position: relative; left: 5px; }
+.c { margin-left: 1px; }
+#c1.c { margin-left: 2px; }
+.c { margin-left: 3px; }
+.d { margin-left: 4px !important; }
+.d { margin-left: 5px; }
+#e { color: green; letter-spacing: 2px; font-weight: bold; text-align: center; cursor: pointer; line-height: 1.5; font-family: Arial, sans-serif; white-space: nowrap; }
+#e > span.x { margin-top: inherit; color: initial; letter-spacing: unset; }
+#f { font-size: 20px; padding-left: 2em; margin-left: 1rem; text-indent: 0.5em; }
+html { font-size: 10px; }
+#g { opacity: 0.5; z-index: 5; box-sizing: border-box; flex: 1; gap: 10px 2em; border-radius: 1em 2px; outline: 3px dashed blue; transform: rotate(90deg); background: red; overflow: hidden auto; }
+#h { border-top-width: 5px; outline-width: 4px; }
+#i { margin-left: 10%; padding-top: 5%; top: 10%; width: 50%; }
+#j { margin: 0 auto; width: 100px; }
+#k { inset: 1px 2px; position: absolute; }
+#l { min-width: 10px; max-width: 2em; min-height: calc(1em + 2px); }
+#m { background-color: rgba(0, 0, 0, 0.5); border-color: blue; border-style: solid; color: red; }
+#n { line-height: 20px; vertical-align: middle; text-decoration: underline red; list-style: square inside; }
+@media (min-width: 1px) { #o { margin-top: 7px; } }
+@media (max-width: 1px) { #o { margin-top: 8px; } }
+#p { margin-top: 1px !important; }
+#q { color: blue; }
+#r { word-spacing: 1em; font-style: italic; visibility: visible; }
+* { box-sizing: border-box; }
+#s { box-sizing: content-box; }
+div#t:not(.zz) { margin-bottom: 9px; }
+#u { margin-top: var(--m); --m: 6px; padding: var(--p, 3px); }
+#v { flex-basis: 10em; font-size: 2em; }
+#w { margin: inherit; }
+#x { border: 1px solid; color: lime; }
+.y { transition: opacity 1s; animation: spin 2s linear infinite; }
+</style>
+</head>
+
+<!--
+  getComputedStyle from the cascade: the rules, inline styles and UA
+  defaults, specificity, order, !important, @media, inheritance, the CSS-wide
+  keywords, var() and relative lengths. Every expected value is what Chrome 155
+  gives for the same page (properties whose value is the most common one left out).
+-->
+
+<div id=a></div>
+<div id=b></div>
+<div id=c1 class=c></div>
+<div id=d1 class=d></div>
+<div id=e><span id=e1>x</span><span id=e2 class=x>y</span></div>
+<div id=f><span id=f1></span></div>
+<div id=g></div>
+<div id=h></div>
+<div id=i></div>
+<div id=j></div>
+<div id=k></div>
+<div id=l></div>
+<div id=m></div>
+<div id=n></div>
+<div id=o></div>
+<div id=p style="margin-top: 2px"></div>
+<div id=q style="color: red"></div>
+<div id=q2 style="color: red !important"></div>
+<div id=r></div>
+<div id=s></div>
+<div id=t></div>
+<div id=u></div>
+<div id=v></div>
+<div id=w2 style="margin: 4px"><div id=w></div></div>
+<div id=x></div>
+<div id=y class=y></div>
+<p id=pp>para</p>
+<h1 id=h1>head</h1>
+<ul id=ul><li id=li>x</li></ul>
+<b id=bb>b</b><strong id=st>s</strong><em id=em>e</em><a id=aa href="#">a</a><small id=sm>s</small><code id=co>c</code>
+
+<script id=computed_cascade>
+{
+const R = {};
+const props = ['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left', 'top', 'right', 'bottom', 'left', 'border-top-width', 'border-top-style', 'border-top-color', 'border-left-width', 'outline-width', 'outline-style', 'outline-color', 'color', 'letter-spacing', 'font-weight', 'text-align', 'cursor', 'line-height', 'font-family', 'white-space', 'font-size', 'text-indent', 'opacity', 'z-index', 'box-sizing', 'flex-grow', 'flex-shrink', 'flex-basis', 'row-gap', 'column-gap', 'border-top-left-radius', 'border-top-right-radius', 'transform', 'background-color', 'background-image', 'overflow-x', 'overflow-y', 'min-width', 'max-width', 'min-height', 'vertical-align', 'text-decoration-line', 'text-decoration-color', 'list-style-type', 'list-style-position', 'word-spacing', 'font-style', 'visibility', 'transition-duration', 'transition-property', 'animation-name', 'animation-duration', 'display', 'position'];
+const shorts = ['margin', 'padding', 'border', 'border-top', 'border-width', 'border-style', 'border-color', 'border-radius', 'outline', 'inset', 'gap', 'flex', 'flex-flow', 'place-items', 'place-content', 'place-self', 'overflow', 'list-style', 'text-decoration', 'background', 'font', 'transition', 'animation', 'columns', 'margin-block', 'margin-inline', 'padding-inline', 'inset-block', 'border-block', 'border-inline-start'];
+const defaults = getComputedStyle(document.createElement('div'));
+for (const el of document.querySelectorAll('[id]')) {
+  if (el.tagName === 'STYLE' || el.tagName === 'SCRIPT') continue;
+  const cs = getComputedStyle(el);
+  const out = [];
+  const ref = getComputedStyle(document.body);
+  for (const p of props) {
+    const v = cs.getPropertyValue(p);
+    out.push(p + '=' + v);
+  }
+  R[el.id] = out.join('; ');
+}
+{ const cs = getComputedStyle(document.getElementById('b')); R['b.shorts'] = shorts.map(p => p + '=' + cs.getPropertyValue(p)).join('; '); }
+{ const cs = getComputedStyle(document.getElementById('g')); R['g.shorts'] = shorts.map(p => p + '=' + cs.getPropertyValue(p)).join('; '); }
+{ const cs = getComputedStyle(document.getElementById('a')); R['a.shorts'] = shorts.map(p => p + '=' + cs.getPropertyValue(p)).join('; '); }
+{ const cs = getComputedStyle(document.getElementById('y')); R['y.shorts'] = shorts.map(p => p + '=' + cs.getPropertyValue(p)).join('; '); }
+{ const cs = getComputedStyle(document.body); R['body'] = ['margin-top', 'margin-left', 'display', 'font-size', 'line-height', 'color', 'font-family'].map(p => p + '=' + cs.getPropertyValue(p)).join('; '); }
+{ const d = document.createElement('div'); const cs = getComputedStyle(d); R['detached'] = ['margin-top', 'color', 'display', 'font-size', 'width', 'line-height', 'margin'].map(p => p + '=' + cs.getPropertyValue(p)).join('; '); }
+// dynamic: rule inserted after
+{ const s = document.createElement('style'); s.textContent = '#a { margin-right: 11px }'; document.head.appendChild(s); R['dyn'] = getComputedStyle(document.getElementById('a')).marginRight; s.sheet.insertRule('#a { margin-bottom: 12px }', 1); R['dyn insert'] = getComputedStyle(document.getElementById('a')).marginBottom; s.remove(); R['dyn removed'] = getComputedStyle(document.getElementById('a')).marginRight; }
+{ const a = document.getElementById('a'); a.style.marginTop = '20px'; R['inline over rule'] = getComputedStyle(a).marginTop; a.style.marginTop = ''; }
+// "p=v; p=v" strings, one key per property
+const flat = {};
+for (const [key, value] of Object.entries(R)) {
+  if (typeof value === 'string' && value.includes('=') && value.includes('; ')) {
+    for (const part of value.split('; ')) {
+      const at = part.indexOf('=');
+      flat[key + '.' + part.slice(0, at)] = part.slice(at + 1);
+    }
+  } else {
+    flat[key] = value;
+  }
+}
+const expected = {
+  "a.margin-top": "3px",
+  "a.padding-left": "10px",
+  "a.top": "2px",
+  "b.margin-top": "3px",
+  "b.margin-right": "4px",
+  "b.margin-bottom": "3px",
+  "b.margin-left": "4px",
+  "b.padding-top": "1px",
+  "b.padding-right": "2px",
+  "b.padding-bottom": "3px",
+  "b.padding-left": "2px",
+  "b.top": "0px",
+  "b.right": "-5px",
+  "b.bottom": "0px",
+  "b.left": "5px",
+  "b.border-top-width": "2px",
+  "b.border-top-style": "solid",
+  "b.border-top-color": "rgb(255, 0, 0)",
+  "b.border-left-width": "2px",
+  "b.position": "relative",
+  "c1.margin-left": "2px",
+  "d1.margin-left": "4px",
+  "e.border-top-color": "rgb(0, 128, 0)",
+  "e.outline-color": "rgb(0, 128, 0)",
+  "e.color": "rgb(0, 128, 0)",
+  "e.letter-spacing": "2px",
+  "e.font-weight": "700",
+  "e.text-align": "center",
+  "e.cursor": "pointer",
+  "e.line-height": "15px",
+  "e.font-family": "Arial, sans-serif",
+  "e.white-space": "nowrap",
+  "e.text-decoration-color": "rgb(0, 128, 0)",
+  "e1.border-top-color": "rgb(0, 128, 0)",
+  "e1.outline-color": "rgb(0, 128, 0)",
+  "e1.color": "rgb(0, 128, 0)",
+  "e1.letter-spacing": "2px",
+  "e1.font-weight": "700",
+  "e1.text-align": "center",
+  "e1.cursor": "pointer",
+  "e1.line-height": "15px",
+  "e1.font-family": "Arial, sans-serif",
+  "e1.white-space": "nowrap",
+  "e1.text-decoration-color": "rgb(0, 128, 0)",
+  "e1.display": "inline",
+  "e2.letter-spacing": "2px",
+  "e2.font-weight": "700",
+  "e2.text-align": "center",
+  "e2.cursor": "pointer",
+  "e2.line-height": "15px",
+  "e2.font-family": "Arial, sans-serif",
+  "e2.white-space": "nowrap",
+  "e2.display": "inline",
+  "f.margin-left": "10px",
+  "f.padding-left": "40px",
+  "f.font-size": "20px",
+  "f.text-indent": "10px",
+  "f1.font-size": "20px",
+  "f1.text-indent": "10px",
+  "f1.display": "inline",
+  "g.outline-style": "dashed",
+  "g.outline-color": "rgb(0, 0, 255)",
+  "g.opacity": "0.5",
+  "g.z-index": "5",
+  "g.flex-grow": "1",
+  "g.flex-basis": "0%",
+  "g.row-gap": "10px",
+  "g.column-gap": "20px",
+  "g.border-top-left-radius": "10px",
+  "g.border-top-right-radius": "2px",
+  "g.transform": "matrix(0, 1, -1, 0, 0, 0)",
+  "g.background-color": "rgb(255, 0, 0)",
+  "g.overflow-x": "hidden",
+  "g.overflow-y": "auto",
+  "h.outline-width": "4px",
+  "i.top": "10%",
+  "k.top": "1px",
+  "k.right": "2px",
+  "k.bottom": "1px",
+  "k.left": "2px",
+  "k.position": "absolute",
+  "l.min-width": "10px",
+  "l.max-width": "20px",
+  "l.min-height": "12px",
+  "m.border-top-width": "3px",
+  "m.border-top-style": "solid",
+  "m.border-top-color": "rgb(0, 0, 255)",
+  "m.border-left-width": "3px",
+  "m.outline-color": "rgb(255, 0, 0)",
+  "m.color": "rgb(255, 0, 0)",
+  "m.background-color": "rgba(0, 0, 0, 0.5)",
+  "m.text-decoration-color": "rgb(255, 0, 0)",
+  "n.line-height": "20px",
+  "n.vertical-align": "middle",
+  "n.text-decoration-line": "underline",
+  "n.text-decoration-color": "rgb(255, 0, 0)",
+  "n.list-style-type": "square",
+  "n.list-style-position": "inside",
+  "o.margin-top": "7px",
+  "p.margin-top": "1px",
+  "q.border-top-color": "rgb(255, 0, 0)",
+  "q.outline-color": "rgb(255, 0, 0)",
+  "q.color": "rgb(255, 0, 0)",
+  "q.text-decoration-color": "rgb(255, 0, 0)",
+  "q2.border-top-color": "rgb(255, 0, 0)",
+  "q2.outline-color": "rgb(255, 0, 0)",
+  "q2.color": "rgb(255, 0, 0)",
+  "q2.text-decoration-color": "rgb(255, 0, 0)",
+  "r.word-spacing": "10px",
+  "r.font-style": "italic",
+  "s.box-sizing": "content-box",
+  "t.margin-bottom": "9px",
+  "u.margin-top": "6px",
+  "u.padding-top": "3px",
+  "u.padding-right": "3px",
+  "u.padding-bottom": "3px",
+  "u.padding-left": "3px",
+  "v.font-size": "20px",
+  "v.flex-basis": "200px",
+  "w2.margin-top": "4px",
+  "w2.margin-right": "4px",
+  "w2.margin-bottom": "4px",
+  "w2.margin-left": "4px",
+  "w.margin-top": "4px",
+  "w.margin-right": "4px",
+  "w.margin-bottom": "4px",
+  "w.margin-left": "4px",
+  "x.border-top-width": "1px",
+  "x.border-top-style": "solid",
+  "x.border-top-color": "rgb(0, 255, 0)",
+  "x.border-left-width": "1px",
+  "x.outline-color": "rgb(0, 255, 0)",
+  "x.color": "rgb(0, 255, 0)",
+  "x.text-decoration-color": "rgb(0, 255, 0)",
+  "y.transition-duration": "1s",
+  "y.transition-property": "opacity",
+  "y.animation-name": "spin",
+  "y.animation-duration": "2s",
+  "pp.margin-top": "10px",
+  "pp.margin-bottom": "10px",
+  "h1.margin-top": "13.4px",
+  "h1.margin-bottom": "13.4px",
+  "h1.font-weight": "700",
+  "h1.font-size": "20px",
+  "ul.margin-top": "10px",
+  "ul.margin-bottom": "10px",
+  "ul.padding-left": "40px",
+  "li.display": "list-item",
+  "bb.font-weight": "700",
+  "bb.display": "inline",
+  "st.font-weight": "700",
+  "st.display": "inline",
+  "em.font-style": "italic",
+  "em.display": "inline",
+  "aa.border-top-color": "rgb(0, 0, 238)",
+  "aa.outline-color": "rgb(0, 0, 238)",
+  "aa.color": "rgb(0, 0, 238)",
+  "aa.cursor": "pointer",
+  "aa.text-decoration-line": "underline",
+  "aa.text-decoration-color": "rgb(0, 0, 238)",
+  "aa.display": "inline",
+  "sm.font-size": "8.33333px",
+  "sm.display": "inline",
+  "co.font-family": "monospace",
+  "co.display": "inline",
+  "b.shorts.margin": "3px 4px",
+  "b.shorts.padding": "1px 2px 3px",
+  "b.shorts.border": "2px solid rgb(255, 0, 0)",
+  "b.shorts.border-top": "2px solid rgb(255, 0, 0)",
+  "b.shorts.border-width": "2px",
+  "b.shorts.border-style": "solid",
+  "b.shorts.border-color": "rgb(255, 0, 0)",
+  "b.shorts.inset": "0px -5px 0px 5px",
+  "b.shorts.margin-block": "3px",
+  "b.shorts.margin-inline": "4px",
+  "b.shorts.padding-inline": "2px",
+  "b.shorts.inset-block": "0px",
+  "b.shorts.border-block": "2px solid rgb(255, 0, 0)",
+  "b.shorts.border-inline-start": "2px solid rgb(255, 0, 0)",
+  "g.shorts.border-radius": "10px 2px",
+  "g.shorts.outline": "rgb(0, 0, 255) dashed 3px",
+  "g.shorts.gap": "10px 20px",
+  "g.shorts.flex": "1 1 0%",
+  "g.shorts.overflow": "hidden auto",
+  "g.shorts.background": "rgb(255, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box",
+  "a.shorts.margin": "3px 0px 0px",
+  "a.shorts.padding": "0px 0px 0px 10px",
+  "a.shorts.inset": "2px auto auto",
+  "a.shorts.margin-block": "3px 0px",
+  "a.shorts.padding-inline": "10px 0px",
+  "a.shorts.inset-block": "2px auto",
+  "y.shorts.transition": "opacity 1s",
+  "y.shorts.animation": "2s linear infinite spin",
+  "body.margin-top": "8px",
+  "body.margin-left": "8px",
+  "detached.margin-top": "",
+  "detached.color": "",
+  "detached.display": "",
+  "detached.font-size": "",
+  "detached.line-height": "",
+  "dyn": "11px",
+  "dyn insert": "12px",
+  "dyn removed": "0px",
+  "inline over rule": "20px"
+};
+for (const [key, value] of Object.entries(expected)) {
+  testing.expectEqual(key + ' => ' + JSON.stringify(value), key + ' => ' + JSON.stringify(flat[key]));
+}
+}
+</script>

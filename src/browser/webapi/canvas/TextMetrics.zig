@@ -20,24 +20,31 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const Page = @import("../../Page.zig");
-const text_measure = @import("../../text_measure.zig");
 
 const Execution = js.Execution;
 
-/// Metrics from the deterministic text model in text_measure.zig.
+/// https://html.spec.whatwg.org/multipage/canvas.html#textmetrics
+/// Every value is measured when the object is made (measureText).
 const TextMetrics = @This();
 
 _rc: lp.RC = .{},
-_width: f64,
-_ascent: f64,
-_descent: f64,
+_values: Values,
 
-pub fn init(width: f64, font_size: f64, exec: *const Execution) !*TextMetrics {
-    return exec._factory.create(TextMetrics{
-        ._width = width,
-        ._ascent = font_size * text_measure.ASCENT,
-        ._descent = font_size * text_measure.DESCENT,
-    });
+pub const Values = struct {
+    width: f64,
+    actual_left: f64,
+    actual_right: f64,
+    actual_ascent: f64,
+    actual_descent: f64,
+    font_ascent: f64,
+    font_descent: f64,
+    hanging: f64,
+    alphabetic: f64,
+    ideographic: f64,
+};
+
+pub fn init(values: Values, exec: *const Execution) !*TextMetrics {
+    return exec._factory.create(TextMetrics{ ._values = values });
 }
 
 pub fn deinit(self: *TextMetrics, page: *Page) void {
@@ -52,20 +59,14 @@ pub fn releaseRef(self: *TextMetrics, page: *Page) void {
     self._rc.release(self, page);
 }
 
-pub fn getWidth(self: *const TextMetrics) f64 {
-    return self._width;
-}
-
-fn getAscent(self: *const TextMetrics) f64 {
-    return self._ascent;
-}
-
-fn getDescent(self: *const TextMetrics) f64 {
-    return self._descent;
-}
-
-fn getIdeographicBaseline(self: *const TextMetrics) f64 {
-    return -self._descent;
+fn getter(comptime field: []const u8) fn (*const TextMetrics) f64 {
+    return struct {
+        fn get(self: *const TextMetrics) f64 {
+            // Blink keeps the metrics as floats.
+            const v: f32 = @floatCast(@field(self._values, field));
+            return v;
+        }
+    }.get;
 }
 
 pub const JsApi = struct {
@@ -76,16 +77,15 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    pub const width = bridge.accessor(TextMetrics.getWidth, null, .{});
-    pub const actualBoundingBoxLeft = bridge.property(0.0, .{ .template = false });
-    pub const actualBoundingBoxRight = bridge.accessor(TextMetrics.getWidth, null, .{});
-    pub const actualBoundingBoxAscent = bridge.accessor(TextMetrics.getAscent, null, .{});
-    pub const actualBoundingBoxDescent = bridge.accessor(TextMetrics.getDescent, null, .{});
-    pub const fontBoundingBoxAscent = bridge.accessor(TextMetrics.getAscent, null, .{});
-    pub const fontBoundingBoxDescent = bridge.accessor(TextMetrics.getDescent, null, .{});
-    pub const emHeightAscent = bridge.accessor(TextMetrics.getAscent, null, .{});
-    pub const emHeightDescent = bridge.accessor(TextMetrics.getDescent, null, .{});
-    pub const hangingBaseline = bridge.accessor(TextMetrics.getAscent, null, .{});
-    pub const alphabeticBaseline = bridge.property(0.0, .{ .template = false });
-    pub const ideographicBaseline = bridge.accessor(TextMetrics.getIdeographicBaseline, null, .{});
+    pub const width = bridge.accessor(getter("width"), null, .{});
+    pub const actualBoundingBoxLeft = bridge.accessor(getter("actual_left"), null, .{});
+    pub const actualBoundingBoxRight = bridge.accessor(getter("actual_right"), null, .{});
+    // In Chrome's order.
+    pub const fontBoundingBoxAscent = bridge.accessor(getter("font_ascent"), null, .{});
+    pub const fontBoundingBoxDescent = bridge.accessor(getter("font_descent"), null, .{});
+    pub const actualBoundingBoxAscent = bridge.accessor(getter("actual_ascent"), null, .{});
+    pub const actualBoundingBoxDescent = bridge.accessor(getter("actual_descent"), null, .{});
+    pub const hangingBaseline = bridge.accessor(getter("hanging"), null, .{});
+    pub const alphabeticBaseline = bridge.accessor(getter("alphabetic"), null, .{});
+    pub const ideographicBaseline = bridge.accessor(getter("ideographic"), null, .{});
 };

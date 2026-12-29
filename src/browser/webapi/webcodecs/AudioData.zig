@@ -443,6 +443,7 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(AudioData.init, .{});
+
     pub const format = bridge.accessor(AudioData.getFormat, null, .{});
     pub const sampleRate = bridge.accessor(AudioData.getSampleRate, null, .{});
     pub const numberOfFrames = bridge.accessor(AudioData.getNumberOfFrames, null, .{});
@@ -450,9 +451,9 @@ pub const JsApi = struct {
     pub const duration = bridge.accessor(AudioData.getDuration, null, .{});
     pub const timestamp = bridge.accessor(AudioData.getTimestamp, null, .{});
     pub const allocationSize = bridge.function(AudioData.allocationSize, .{});
-    pub const copyTo = bridge.function(AudioData.copyTo, .{});
     pub const clone = bridge.function(AudioData.clone, .{});
     pub const close = bridge.function(AudioData.close, .{});
+    pub const copyTo = bridge.function(AudioData.copyTo, .{});
 };
 
 const testing = @import("../../../testing.zig");

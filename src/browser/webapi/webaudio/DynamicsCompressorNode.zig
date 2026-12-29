@@ -150,10 +150,11 @@ pub const JsApi = struct {
     };
 
     pub const constructor = bridge.constructor(DynamicsCompressorNode.constructor, .{});
+
     pub const threshold = bridge.accessor(DynamicsCompressorNode.getThreshold, null, .{});
     pub const knee = bridge.accessor(DynamicsCompressorNode.getKnee, null, .{});
     pub const ratio = bridge.accessor(DynamicsCompressorNode.getRatio, null, .{});
+    pub const reduction = bridge.accessor(DynamicsCompressorNode.getReduction, null, .{});
     pub const attack = bridge.accessor(DynamicsCompressorNode.getAttack, null, .{});
     pub const release = bridge.accessor(DynamicsCompressorNode.getRelease, null, .{});
-    pub const reduction = bridge.accessor(DynamicsCompressorNode.getReduction, null, .{});
 };
