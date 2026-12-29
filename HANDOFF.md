@@ -64,7 +64,12 @@ What lands on stderr:
   - `API-ENC`: TextEncoder input, which is what the challenge hashes.
   - `API-BYTES`: FontFace binary sources.
   - `API-HDR`: selected response headers.
+  - `API-PAINT dcl|content|painted`: a document's DOMContentLoaded (and whether it has content), the paint watch finding content, and the paint with its time.
+  - `API-DOM <when> URL ... API-DOM-END`: the document without scripts and styles at those points, up to 12 kB.
+  - `API-LOAF @ms start= dur= render= scripts= URL`: each long animation frame a window gets, then one `API-LOAF   type invoker ms src:pos` line per script.
+  - `API-RES @ms start= end= initiator name`: each resource entry as its window gets it. `start`/`end` are on that document's clock, `@ms` on the process's.
 - **`LP_SCRIPT_DUMP`:** writes every executed script to `NNN.js`.
+- **Cost:** the trace prints every TextEncoder input, and the challenge's Worker.onmessage handlers encode hundreds of strings, so traced tasks run long. topps61 used the plain debug build (`zig-out/debug`) and failed the same way, so the overhead isn't what decides it.
 
 The default `--wait-ms 5000` allows only one challenge round. Use 20000 to see all three.
 
@@ -140,6 +145,7 @@ Open leads, in the order I'd chase them:
    - The timer step itself matches Chrome (0.1 ms, checked with `timeres.html` in a page and a worker).
    - `.775` fits an average of 0.1 ms values, so this may not be a difference.
    - Chrome's 11 ping payloads were 16-18 characters long. Not yet compared value by value.
+6. **Slow steps in the iframe** (see "Later on 2026-12-29"): the `di` preload comes about 800 ms later than Chrome's, after long Worker.onmessage tasks, and the iframe's performance list has three more LoAF entries than Chrome's. Next: find which calls those handlers spend their time in, with a plain debug build, since the trace's own printing inflates them.
 
 Experiment on 2026-12-28: Chrome's clearance cookie doesn't carry over.
 
@@ -164,6 +170,33 @@ The challenge's verdict is server-side, so these come from what Chrome sends rat
   - Checked with a local Node HTTP/2 server. `tests/net/header_order.html` checks the HTTP/1.1 side.
 - **HTTP/3 ruled out** (2026-12-29): a fresh, unseeded Chrome 155 with `--disable-quic`, launched exactly like the passing baseline, went all-HTTP/2 and still passed without a click. It made 2 iframe `flow` POSTs (2801 and 69 425 B), a 5321 B topps POST, then the site loaded. It opened no WebSocket, and its first topps POST was 945 B. Lightpanda's round 1 on the same protocol: 945, 2785 and 70 433 B, then the checkbox. The challenge does read `nextHopProtocol` and the `cfL4` Server-Timing (proto, RTT), but h2 alone doesn't fail.
 - Ruled out on the way: the `brunhild.challenges.cloudflare.com` fetch fails in Chrome too (no A record; Chrome skips AAAA without IPv6). The `pat` request is a 401 in both.
+
+## Later on 2026-12-29: performance timeline, load timing, connections
+
+topps57 to topps61, with everything below, were still challenged in the same 3-round pattern.
+
+- **Long animation frames** (`browser/LongAnimationFrames.zig`, 3e20c62e0): the challenge serializes `performance.getEntries()`, and Chrome's list has two LoAF entries after `visibility-state`. Lightpanda had none. Chrome 155's monitor is modelled: frames over 50 ms, the render after a DOM-changing task, blockingDuration, and scripts with Chrome's invoker names and V8's script origin.
+- **Paints presented during a long task** (827d387ed): Chrome's compositor presents while the main thread runs the next task, so first-paint keeps the time it was queued with. Before, first-paint followed the challenge's XHR in the list; now the order is Chrome's.
+- **The tab's icon** (9a11c8431, `frame/resource_load.zig` `favicon`): Chrome's challenge serialized `https://www.topps.com/favicon.ico` among the top page's resource names. After the top document's load event Chrome fetches every icon candidate in turn: the head's `rel~=icon` links, last first, or `/favicon.ico` when there are none. Each is a resource entry with initiatorType `other`, a 404's too, and frames fetch none. Tests: `tests/performance_favicon*.html`.
+- **The load event waits for a script a zero timer inserts** (f960d7722, `ScriptManager.zig` `checkLoadSoon`): Blink checks for the load event on a task after an async script runs, so a `setTimeout(0)` that script queued runs first. chl_page inserts api.js that way, and in Chrome the top page's load waits for it. Test: `tests/element/html/script/load_after_timer.html`.
+- **Connections by network partition** (77cc56e08, `http.Partition`, `Transfer.partitionKey`): Chrome keeps connections, DNS and TLS sessions apart by top-level site, cross-site frame and credentials. In its NetLog, api.js (`crossorigin=anonymous`) goes out on a connection of its own, and the Turnstile iframe gets a new one with a full handshake, shared by its flow, pat and di requests. Lightpanda sent all of them on one. Test: `tests/net/partition.html`, with the test server's `/connection-id`.
+- **`cdp_enc.mjs`** now hides its own `/__lpenc` fetches from the performance getters. Earlier Chrome captures (`enc_chrome50`) list them as resource entries, which are capture artifacts.
+
+What the comparison shows now, Chrome's no-QUIC NetLog against topps60 (ms since the iframe's navigation started):
+
+| step | Chrome | Lightpanda |
+|---|---|---|
+| iframe `flow` #1 | 334 | ~310 |
+| `pat` | 785 | ~750 |
+| `di` image preload | 964 | ~1750 |
+| `flow` #2 | 2527 | ~2730 |
+
+- Between `pat` and `di`, Lightpanda runs long tasks of 155, 118 and 379 ms, all Worker.onmessage or setTimeout handlers in the iframe. So the iframe's serialized list differs after the first XHR. Chrome: `xhr, LoAF, mark`. Lightpanda: `xhr, LoAF, LoAF, LoAF, link (di), LoAF, mark`. A local probe shows Chrome lists a `link` preload's entry like Lightpanda does; the difference is when the steps run.
+- Ruled out on the way:
+  - **Chrome's new www.topps.com connection for the XHR:** pool-wide "going away" flushes at 265 and 2181 ms, which look like component updates in a fresh profile.
+  - **The second `https://www.topps.com/` name in Chrome's capture:** not in its NetLog.
+  - **The CSS cascade test:** it reads only `title` and `contains`.
+- **Not pursued:** the window and screen numbers. Chrome's capture had 1853x1048 in a 1920x1080 screen; Lightpanda reports 1944x1192 in 2560x1440. Both are plausible, and nothing shows the challenge scoring them.
 
 ## Pointer events (2026-12-29, from the pointer probe)
 
@@ -245,4 +278,4 @@ This branch carries several sessions of uncommitted work, by area:
 
 ## Tests
 
-`make test` passed 2310 of 2310 (9 skipped) with everything in the main commit; the canvas tests (103 of 103) also pass with the second commit. With the pointer-event commit, 2316 of 2318 passed. The two failures, `WebApi: Frames` and `server: HTTP command errors`, are timing-dependent: the second deletes a session while page creation is still running. Both pass when run alone. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.
+`make test` passes 2319 of 2319 with everything up to 77cc56e08. Earlier, two tests failed now and then on timing (`WebApi: Frames`, and `server: HTTP command errors`, which deletes a session while page creation is still running); both pass when run alone. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.
