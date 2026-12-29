@@ -34,7 +34,7 @@ pub fn main(init: std.process.Init) !void {
     // allocator
     // - in Debug mode we use the SafeAllocator to detect memory leaks
     // - in Release mode we use the c allocator
-    var gpa_instance: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 10 });
+    var gpa_instance: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = allocStackFrames() });
     const gpa = if (lp.IS_DEBUG) gpa_instance.allocator() else std.heap.c_allocator;
 
     defer if (lp.IS_DEBUG) {
@@ -57,6 +57,16 @@ pub fn main(init: std.process.Init) !void {
         log.fatal(.app, "exit", .{ .err = err });
         std.process.exit(1);
     };
+}
+
+/// Debug builds: how many frames the SafeAllocator records with each
+/// allocation, for its leak reports. Each one is a DWARF unwind, which makes
+/// allocation-heavy work (layout, styles, atob) several times slower than in a
+/// release build, and so shifts a page's task timings. LP_ALLOC_STACK_FRAMES=0
+/// keeps leak detection without the traces.
+fn allocStackFrames() usize {
+    const value = std.c.getenv("LP_ALLOC_STACK_FRAMES") orelse return 10;
+    return std.fmt.parseInt(usize, std.mem.span(value), 10) catch 10;
 }
 
 fn run(allocator: Allocator, main_arena: Allocator, proc_args: std.process.Args) !void {

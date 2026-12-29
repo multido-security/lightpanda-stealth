@@ -42,6 +42,9 @@ const Caller = @This();
 local: Local,
 prev_local: ?*const js.Local,
 prev_context: *Context,
+// -Dapi_trace: when init() started, for api_prof, and what the call was.
+prof_start: if (lp.build_config.api_trace) ?i96 else void = if (lp.build_config.api_trace) null else {},
+prof_label: if (lp.build_config.api_trace) []const u8 else void = if (lp.build_config.api_trace) "(host callback)" else {},
 
 // Takes the raw v8 isolate and extracts the context from it.
 // Returns false if the context has been destroyed (e.g., navigated-away iframe),
@@ -55,6 +58,7 @@ pub fn init(self: *Caller, v8_isolate: *v8.Isolate) bool {
         return false;
     }
     initWithContext(self, ctx, v8_context);
+    if (comptime lp.build_config.api_trace) self.prof_start = api_prof.beginOptional();
     return true;
 }
 
@@ -103,6 +107,9 @@ pub fn initFromHandle(self: *Caller, handle: ?*const v8.FunctionCallbackInfo) bo
 }
 
 pub fn deinit(self: *Caller) void {
+    if (comptime lp.build_config.api_trace) {
+        if (self.prof_start) |start| api_prof.endLabel(self.prof_label, start);
+    }
     const ctx = self.local.ctx;
     const call_depth = ctx.call_depth - 1;
     ctx.call_depth = call_depth;
@@ -163,6 +170,8 @@ pub fn constructor(self: *Caller, comptime T: type, func: anytype, handle: *cons
 
     if (comptime lp.build_config.api_trace) {
         api_trace.note(v8.v8__FunctionCallbackInfo__GetIsolate(handle).?, handle);
+        // init() started the clock; deinit() stops it.
+        self.prof_label = comptime api_prof.typeLabel(T, "constructor");
     }
 
     if (!info.isConstructCall()) {
@@ -219,6 +228,7 @@ fn _constructor(self: *Caller, func: anytype, info: FunctionCallbackInfo, compti
 }
 
 pub fn getIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "index get");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -241,6 +251,7 @@ fn _getIndex(comptime T: type, local: *const Local, func: anytype, idx: u32, inf
 }
 
 pub fn getNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "named get");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -263,6 +274,7 @@ fn _getNamedIndex(comptime T: type, local: *const Local, func: anytype, name: *c
 }
 
 pub fn setIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, js_value: *const v8.Value, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "index set");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -286,6 +298,7 @@ fn _setIndex(comptime T: type, local: *const Local, func: anytype, idx: u32, js_
 }
 
 pub fn deleteOrDefineIndex(self: *Caller, comptime T: type, func: anytype, idx: u32, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "index delete/define");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -308,6 +321,7 @@ fn _deleteOrDefineIndex(comptime T: type, local: *const Local, func: anytype, id
 }
 
 pub fn setNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, js_value: *const v8.Value, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "named set");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -331,6 +345,7 @@ fn _setNamedIndex(comptime T: type, local: *const Local, func: anytype, name: *c
 }
 
 pub fn deleteOrDefineNamedIndex(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "named delete/define");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -353,6 +368,7 @@ fn _deleteOrDefineNamedIndex(comptime T: type, local: *const Local, func: anytyp
 }
 
 pub fn getEnumerator(self: *Caller, comptime T: type, func: anytype, handle: *const v8.PropertyCallbackInfo, comptime opts: CallOpts) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "enumerate");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -374,6 +390,7 @@ fn _getEnumerator(comptime T: type, local: *const Local, func: anytype, info: Pr
 }
 
 pub fn getIndexQuery(self: *Caller, comptime T: type, func: anytype, idx: u32, handle: *const v8.PropertyCallbackInfo) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "index query");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -395,6 +412,7 @@ fn _getIndexQuery(comptime T: type, local: *const Local, func: anytype, idx: u32
 }
 
 pub fn getNamedQuery(self: *Caller, comptime T: type, func: anytype, name: *const v8.Name, handle: *const v8.PropertyCallbackInfo) u32 {
+    if (comptime lp.build_config.api_trace) self.prof_label = comptime api_prof.typeLabel(T, "named query");
     const local = &self.local;
 
     const info = PropertyCallbackInfo{ .handle = handle };
@@ -907,6 +925,8 @@ pub const Function = struct {
         if (comptime lp.build_config.api_trace) {
             api_trace.note(v8_isolate, info_handle);
         }
+        const prof_start = if (comptime lp.build_config.api_trace) api_prof.begin() else {};
+        defer if (comptime lp.build_config.api_trace) api_prof.end(v8_isolate, info_handle, prof_start);
         const ctx, const v8_context = Context.fromIsolate(.{ .handle = v8_isolate }) orelse {
             throwDetachedError(v8_isolate);
             return;
@@ -1325,6 +1345,168 @@ pub fn apiTraceTag(context: *const v8.Context) u32 {
 /// as API* lines, so a loop's every step shows.
 pub var api_trace_burst: std.atomic.Value(u32) = .init(0);
 
+/// -Dapi_trace with LP_API_TRACE_PROF set: the time each thread spends in Web
+/// API callbacks, by callback, so a long task can show where its time went
+/// (LongAnimationFrames prints it as API-PROF). Only the outermost callback
+/// is timed: one that runs JS (dispatchEvent, a setter that fires an event)
+/// counts that JS too.
+pub const api_prof = struct {
+    const capacity = 1024;
+    const label_max = 56;
+
+    const Slot = struct {
+        hash: u64 = 0,
+        len: u8 = 0,
+        label: [label_max]u8 = undefined,
+        ns: u64 = 0,
+        count: u32 = 0,
+    };
+
+    const Table = struct {
+        slots: [capacity]Slot = @splat(.{}),
+        used: u32 = 0,
+        total_ns: u64 = 0,
+        calls: u32 = 0,
+    };
+
+    threadlocal var table: ?*Table = null;
+    threadlocal var depth: u32 = 0;
+    var state: std.atomic.Value(enum(u8) { unknown, off, on }) = .init(.unknown);
+
+    fn enabled() bool {
+        return switch (state.load(.monotonic)) {
+            .on => true,
+            .off => false,
+            .unknown => {
+                const on = std.c.getenv("LP_API_TRACE_PROF") != null;
+                state.store(if (on) .on else .off, .monotonic);
+                return on;
+            },
+        };
+    }
+
+    fn now() i96 {
+        return std.Io.Clock.boot.now(lp.io).toNanoseconds();
+    }
+
+    /// Before a callback runs: 0 when it isn't timed.
+    fn begin() i96 {
+        if (!enabled()) return 0;
+        depth += 1;
+        if (depth > 1) return 0;
+        return now();
+    }
+
+    /// begin() for a Caller: null when profiling is off, so deinit knows.
+    fn beginOptional() ?i96 {
+        if (!enabled()) return null;
+        return begin();
+    }
+
+    /// "CSSStyleDeclaration [named get]".
+    fn typeLabel(comptime T: type, comptime kind: []const u8) []const u8 {
+        const name = @typeName(T);
+        const dot = comptime std.mem.findScalarLast(u8, name, '.');
+        return (if (dot) |d| name[d + 1 ..] else name) ++ " [" ++ kind ++ "]";
+    }
+
+    fn end(isolate: *v8.Isolate, info_handle: *const v8.FunctionCallbackInfo, start: i96) void {
+        if (!enabled()) return;
+        if (start == 0) {
+            depth -|= 1;
+            return;
+        }
+        var buf: [label_max]u8 = undefined;
+        const data = v8.v8__FunctionCallbackInfo__Data(info_handle) orelse {
+            endLabel("?", start);
+            return;
+        };
+        const len: usize = if (v8.v8__Value__IsString(data))
+            @intCast(v8.v8__String__WriteUtf8(@ptrCast(data), isolate, &buf, label_max, v8.WRITE_REPLACE_INVALID_UTF8, null))
+        else
+            0;
+        endLabel(buf[0..len], start);
+    }
+
+    fn endLabel(label_in: []const u8, start: i96) void {
+        if (!enabled()) return;
+        depth -|= 1;
+        if (start == 0) return;
+        const ns: u64 = @intCast(@max(now() - start, 0));
+        const t = table orelse blk: {
+            const created = std.heap.page_allocator.create(Table) catch return;
+            created.* = .{};
+            table = created;
+            break :blk created;
+        };
+        t.total_ns += ns;
+        t.calls += 1;
+
+        const label = label_in[0..@min(label_in.len, label_max)];
+        const len = label.len;
+        const hash = std.hash.Wyhash.hash(0, label) | 1;
+        var i: usize = @intCast(hash % capacity);
+        for (0..capacity) |_| {
+            const slot = &t.slots[i];
+            if (slot.hash == 0) {
+                if (t.used >= capacity / 2) return;
+                slot.* = .{ .hash = hash, .len = @intCast(len) };
+                @memcpy(slot.label[0..len], label);
+                t.used += 1;
+            }
+            if (slot.hash == hash and std.mem.eql(u8, slot.label[0..slot.len], label)) {
+                slot.ns += ns;
+                slot.count += 1;
+                return;
+            }
+            i = (i + 1) % capacity;
+        }
+    }
+
+    /// A task starts on this thread.
+    pub fn taskStarted() void {
+        if (!enabled()) return;
+        const t = table orelse return;
+        t.* = .{};
+    }
+
+    /// A long task ended on this thread: its callbacks' time, the most first.
+    /// A promise job that runs long on its own counts what ran since the last
+    /// task started.
+    pub fn taskEnded(task_us: u64, url: []const u8) void {
+        if (!enabled()) return;
+        const t = table orelse return;
+        var top: [12]*const Slot = undefined;
+        var n: usize = 0;
+        for (&t.slots) |*slot| {
+            if (slot.hash == 0) continue;
+            var at = n;
+            while (at > 0 and top[at - 1].ns < slot.ns) : (at -= 1) {}
+            if (at >= top.len) continue;
+            if (n < top.len) n += 1;
+            var k = n - 1;
+            while (k > at) : (k -= 1) top[k] = top[k - 1];
+            top[at] = slot;
+        }
+        if (t.calls == 0) return;
+        defer t.* = .{};
+        mutex.lockUncancelable(lp.io);
+        defer mutex.unlock(lp.io);
+        std.debug.print("API-PROF @{d} task={d:.1}ms callbacks={d:.1}ms calls={d} {s}\n", .{
+            log.elapsedMs(),
+            @as(f64, @floatFromInt(task_us)) / 1000.0,
+            @as(f64, @floatFromInt(t.total_ns)) / 1e6,
+            t.calls,
+            url,
+        });
+        for (top[0..n]) |slot| {
+            std.debug.print("API-PROF   {d:.2}ms x{d} {s}\n", .{ @as(f64, @floatFromInt(slot.ns)) / 1e6, slot.count, slot.label[0..slot.len] });
+        }
+    }
+
+    const mutex = &api_trace.mutex;
+};
+
 /// -Dapi_trace: prints each Web API member, by the label Snapshot gave its
 /// callback, the first time each document or worker calls it with a given set
 /// of arguments. Primitive arguments are shown (strings cut at 80 bytes);
@@ -1334,7 +1516,26 @@ const api_trace = struct {
     var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
     var tags: std.AutoHashMapUnmanaged(u32, void) = .empty;
 
+    /// With LP_API_TRACE_QUIET set, no API, API-ENC or API-SOURCE lines:
+    /// printing them slows a page's tasks several times over, so their
+    /// long-frame and resource timings (API-LOAF, API-RES, API-RUN) read as a
+    /// plain build's would.
+    var quiet: std.atomic.Value(enum(u8) { unknown, off, on }) = .init(.unknown);
+
+    fn isQuiet() bool {
+        return switch (quiet.load(.monotonic)) {
+            .on => true,
+            .off => false,
+            .unknown => {
+                const on = std.c.getenv("LP_API_TRACE_QUIET") != null;
+                quiet.store(if (on) .on else .off, .monotonic);
+                return on;
+            },
+        };
+    }
+
     fn note(isolate: *v8.Isolate, info_handle: *const v8.FunctionCallbackInfo) void {
+        if (isQuiet()) return;
         const data = v8.v8__FunctionCallbackInfo__Data(info_handle) orelse return;
         if (!v8.v8__Value__IsString(data)) return;
         var buf: [512]u8 = undefined;

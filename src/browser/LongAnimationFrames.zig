@@ -221,6 +221,7 @@ pub fn enter(self: *LongAnimationFrames, ctx: *js.Context) Entry {
     }
     self._seq +%= 1;
     self._settled = null;
+    if (comptime lp.build_config.api_trace) js.Caller.api_prof.taskStarted();
 
     const frame = windowFrame(ctx) orelse return .{};
     if (frame._loaf_untimed) {
@@ -303,10 +304,16 @@ pub fn endCheckpoint(self: *LongAnimationFrames, cp: Checkpoint) void {
             // The checkpoint ending the task that just ran.
             task.end = end;
             if (task.script) |i| m.scripts.items[i].end = end;
+            if (comptime lp.build_config.api_trace) {
+                if (end -| task.start >= long_frame_us) js.Caller.api_prof.taskEnded(end -| task.start, frame.url);
+            }
             return;
         }
     }
     if (end - cp.start < idle_checkpoint_us) return;
+    if (comptime lp.build_config.api_trace) {
+        if (end - cp.start >= long_frame_us) js.Caller.api_prof.taskEnded(end - cp.start, frame.url);
+    }
 
     self._seq +%= 1;
     self.beginTask(m, frame, cp.start, false);
