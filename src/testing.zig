@@ -401,6 +401,10 @@ pub fn htmlRunner(comptime path: []const u8, opts: HtmlRunnerOpts) !void {
     test_session.force_open_shadow_roots = opts.force_open_shadow_roots;
     defer test_session.force_open_shadow_roots = false;
 
+    // What a page asked for with Accept-CH outlives it, as in Chrome, but a
+    // test's hints mustn't reach the tests after it on the shared origin.
+    defer test_session.client_hints.clear();
+
     const saved_headers = test_config.http_headers;
     if (opts.stealth) {
         _ = enableStealth();

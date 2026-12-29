@@ -93,11 +93,17 @@ pub fn init(allocator: Allocator) ClientHints {
 }
 
 pub fn deinit(self: *ClientHints) void {
+    self.clear();
+    self.origins.deinit(self.allocator);
+}
+
+/// Forgets every origin's hints.
+pub fn clear(self: *ClientHints) void {
     var it = self.origins.keyIterator();
     while (it.next()) |key| {
         self.allocator.free(key.*);
     }
-    self.origins.deinit(self.allocator);
+    self.origins.clearRetainingCapacity();
 }
 
 /// Remembers what a top-level document asks for with its Accept-CH headers. It
