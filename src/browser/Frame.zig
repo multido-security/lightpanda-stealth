@@ -2833,17 +2833,22 @@ fn schedulePaints(self: *Frame) !void {
     try self.js.scheduler.add(watch, Watch.run, Watch.interval_ms, .{ .name = "frame.paintWatch", .finalizer = Watch.cancelled });
 }
 
+// From the paint to its frame on screen.
+const presentation_delay_ms = 50;
+
 fn queuePaints(self: *Frame) !void {
     const perf = self.window._performance;
     const Paint = struct {
         frame: *Frame,
         paint_time: f64,
+        presentation_time: f64,
         fn run(ctx: *anyopaque) !?u32 {
             const paint: *@This() = @ptrCast(@alignCast(ctx));
             const frame = paint.frame;
             const paint_time = paint.paint_time;
+            const presentation_time = paint.presentation_time;
             frame._factory.destroy(paint);
-            try frame.window._performance.addPaints(paint_time);
+            try frame.window._performance.addPaints(paint_time, presentation_time);
             return null;
         }
         fn cancelled(ctx: *anyopaque) void {
@@ -2851,9 +2856,14 @@ fn queuePaints(self: *Frame) !void {
             paint.frame._factory.destroy(paint);
         }
     };
-    const paint = try self._factory.create(Paint{ .frame = self, .paint_time = @round((perf.now() + 4.5) * 10) / 10 });
+    const now = perf.now();
+    const paint = try self._factory.create(Paint{
+        .frame = self,
+        .paint_time = @round((now + 4.5) * 10) / 10,
+        .presentation_time = now + presentation_delay_ms,
+    });
     errdefer self._factory.destroy(paint);
-    try self.js.scheduler.add(paint, Paint.run, 50, .{ .name = "frame.firstPaint", .finalizer = Paint.cancelled });
+    try self.js.scheduler.add(paint, Paint.run, presentation_delay_ms, .{ .name = "frame.firstPaint", .finalizer = Paint.cancelled });
 }
 
 // Text that isn't only whitespace, or an image, canvas, svg, video or form

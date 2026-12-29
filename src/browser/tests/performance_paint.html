@@ -58,4 +58,25 @@
   });
 }
 </script>
+
+<script id=paint_presented_during_long_task type=module>
+{
+  // Chrome's compositor presents the first frame while the main thread runs
+  // a long task: the paint entries arrive after it, with the time the frame
+  // was presented, before the task's end.
+  const state = await testing.async();
+  const frame = document.createElement('iframe');
+  frame.srcdoc = "<body><script>setTimeout(() => { document.body.appendChild(document.createElement('p')).textContent = 'shown'; window.shownAt = performance.now(); setTimeout(() => { const t = performance.now(); while (performance.now() - t < 200) {} window.busyEnd = performance.now(); }, 40); }, 50)<\/script></body>";
+  document.body.append(frame);
+  setTimeout(() => {
+    const w = frame.contentWindow;
+    const fcp = w.performance.getEntriesByName('first-contentful-paint')[0];
+    state.resolve([fcp ? fcp.startTime : -1, w.shownAt, w.busyEnd]);
+  }, 900);
+  await state.done(([presented, shownAt, busyEnd]) => {
+    testing.expectEqual(true, presented > shownAt);
+    testing.expectEqual(true, presented < busyEnd - 100);
+  });
+}
+</script>
 </body>

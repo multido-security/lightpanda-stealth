@@ -464,11 +464,13 @@ pub fn addVisibilityState(self: *Performance) !void {
 }
 
 /// first-paint and first-contentful-paint, as Chrome reports its first frame
-/// of a document with content: painted at `paint_time`, presented now.
-pub fn addPaints(self: *Performance, paint_time: f64) !void {
+/// of a document with content: painted at `paint_time`, presented at
+/// `presentation_time`. Chrome's compositor presents a frame while the main
+/// thread runs a long task: the entries arrive after it, at their time.
+pub fn addPaints(self: *Performance, paint_time: f64, presentation_time: f64) !void {
     if (self._painted) return;
     self._painted = true;
-    const presented = @round(self.now());
+    const presented = @round(@min(presentation_time, self.now()));
     inline for (.{ "first-paint", "first-contentful-paint" }) |name| {
         const p = try self._factory.chained(.{
             Entry{ ._start_time = presented, ._name = name, ._type = undefined },
