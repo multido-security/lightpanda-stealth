@@ -2793,6 +2793,11 @@ fn queueEvent(self: *Frame, event: QueuedEvent) !void {
 fn schedulePaints(self: *Frame) !void {
     const perf = self.window._performance;
     if (perf._painted) return;
+    if (comptime lp.build_config.api_trace) {
+        // -Dapi_trace: when each document paints, beside the calls it makes.
+        std.debug.print("API-PAINT dcl @{d} content={} {s}\n", .{ log.elapsedMs(), self.hasContent(), self.url });
+        self.traceDom("dcl");
+    }
     if (self.hasContent()) return self.queuePaints();
 
     // Chrome paints at the frame after the task that gave the document
@@ -2820,7 +2825,13 @@ fn schedulePaints(self: *Frame) !void {
                 if (!frame.hasContent()) return interval_ms;
             }
             frame._factory.destroy(watch);
-            if (!done) try frame.queuePaints();
+            if (!done) {
+                if (comptime lp.build_config.api_trace) {
+                    std.debug.print("API-PAINT content @{d} {s}\n", .{ log.elapsedMs(), frame.url });
+                    frame.traceDom("content");
+                }
+                try frame.queuePaints();
+            }
             return null;
         }
         fn cancelled(ctx: *anyopaque) void {
@@ -2831,6 +2842,15 @@ fn schedulePaints(self: *Frame) !void {
     const watch = try self._factory.create(Watch{ .frame = self, .seen_version = self.page.style_version });
     errdefer self._factory.destroy(watch);
     try self.js.scheduler.add(watch, Watch.run, Watch.interval_ms, .{ .name = "frame.paintWatch", .finalizer = Watch.cancelled });
+}
+
+// -Dapi_trace: the document, without its scripts and styles, as it paints.
+fn traceDom(self: *Frame, comptime when: []const u8) void {
+    if (!std.mem.startsWith(u8, self.url, "http")) return;
+    var aw: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+    defer aw.deinit();
+    @import("dump.zig").root(self.document, .{ .strip = .{ .js = true, .css = true }, .max_bytes = 12000 }, &aw.writer, self) catch return;
+    std.debug.print("API-DOM " ++ when ++ " {s}\n{s}\nAPI-DOM-END\n", .{ self.url, aw.written() });
 }
 
 // From the paint to its frame on screen.
@@ -2848,6 +2868,9 @@ fn queuePaints(self: *Frame) !void {
             const paint_time = paint.paint_time;
             const presentation_time = paint.presentation_time;
             frame._factory.destroy(paint);
+            if (comptime lp.build_config.api_trace) {
+                std.debug.print("API-PAINT painted @{d} paintTime={d:.1} {s}\n", .{ log.elapsedMs(), paint_time, frame.url });
+            }
             try frame.window._performance.addPaints(paint_time, presentation_time);
             return null;
         }

@@ -506,6 +506,21 @@ fn report(m: *Monitor, start: u64, end: u64, blocking: u64) !void {
 
     for (receivers[0..count]) |receiver| {
         const performance = receiver.window._performance;
+        if (comptime lp.build_config.api_trace) {
+            // -Dapi_trace: each long frame, its window's times.
+            std.debug.print("API-LOAF @{d} start={d:.1} dur={d:.1} render={d:.1} scripts={d} {s}\n", .{
+                log.elapsedMs(),
+                performance.fromMonotonic(start),
+                @as(f64, @floatFromInt(end - start)) / 1000,
+                if (m.render_start != 0) performance.fromMonotonic(m.render_start) else 0,
+                m.scripts.items.len,
+                receiver.url,
+            });
+            for (m.scripts.items) |script| {
+                if (script.end -| script.start < long_script_us) continue;
+                std.debug.print("API-LOAF   {s} {s} {d:.1}ms {s}:{d}\n", .{ @tagName(script.invoker_type), script.invoker, @as(f64, @floatFromInt(script.end - script.start)) / 1000, script.source_url, script.char_position });
+            }
+        }
         var scripts: std.ArrayList(Performance.ScriptInfo) = .empty;
         const arena = performance._arena;
         for (m.scripts.items) |script| {

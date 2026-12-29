@@ -1,7 +1,9 @@
 // Loads a URL in a fresh headed Chrome and records every string the page's
 // scripts pass to TextEncoder.prototype.encode, in every frame and worker.
 // Values travel by fetch to <origin>/__lpenc, which the Fetch domain answers
-// locally (never the network). Clicks the Turnstile checkbox like a person.
+// locally (never the network); the performance timeline's getters leave
+// those fetches out, as the page would otherwise see and report them.
+// Clicks the Turnstile checkbox like a person.
 // usage: node cdp_enc.mjs URL OUT.json [seconds]
 // env: ENC_PROFILE  the profile dir, deleted and recreated (default: a temp dir)
 //      ENC_SEED     a used profile to copy `Local State` and Variations* from:
@@ -70,7 +72,21 @@ const HOOK = `(() => {
     if (n++ < 300000) q.push(args.length ? String(args[0]) : '');
     return apply(t, th, args);
   } });
-  Object.defineProperty(TextEncoder.prototype, 'encode', { value: P, writable: true, enumerable: true, configurable: true });${ENTRIES}
+  Object.defineProperty(TextEncoder.prototype, 'encode', { value: P, writable: true, enumerable: true, configurable: true });
+  const hide = (r) => {
+    let k = 0;
+    for (let i = 0; i < r.length; i++) if (String(r[i].name).indexOf('/__lpenc') < 0) r[k++] = r[i];
+    r.length = k;
+    return r;
+  };
+  for (const proto of [self.Performance && Performance.prototype, self.PerformanceObserverEntryList && PerformanceObserverEntryList.prototype]) {
+    if (!proto) continue;
+    for (const name of ['getEntries', 'getEntriesByType', 'getEntriesByName']) {
+      const orig = proto[name];
+      if (typeof orig !== 'function') continue;
+      Object.defineProperty(proto, name, { value: new Proxy(orig, { apply(t, th, args) { return hide(apply(t, th, args)); } }), writable: true, enumerable: true, configurable: true });
+    }
+  }${ENTRIES}
   const flush = () => {
     if (q.length) { const body = stringify({ c: ctx, v: q.splice(0, q.length) }); try { apply(F, self, [dest, { method: 'POST', body, credentials: 'omit' }]).catch(() => {}); } catch {} }
     ST(flush, 150);
