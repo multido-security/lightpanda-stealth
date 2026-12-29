@@ -174,7 +174,7 @@ fn _wait(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
                 if (elapsed >= timeout_ms) {
                     return .timeout;
                 }
-                _ = try self.http_client.tick(@min(timeout_ms - elapsed, 200));
+                _ = try self.http_client.tick(self.idleMs(@min(timeout_ms - elapsed, 200)));
                 break :done_blk 0;
             },
         };
@@ -200,6 +200,18 @@ pub fn tickForFrame(self: *Runner, frame_id: u32, timeout_ms: u32, opts: WaitFor
     try firstConditionError(&conditions);
     return result;
 }
+/// How long a wait on an idle page may sleep: `cap_ms`, or less when a task
+/// is due sooner. An interval doesn't keep a page busy, so an idle page can
+/// still have one due, and Chrome runs it on time.
+pub fn idleMs(self: *Runner, cap_ms: u32) u32 {
+    const next_ms = self.browser.msToNextTask() orelse return cap_ms;
+    return @intCast(@max(1, @min(cap_ms, next_ms)));
+}
+
+pub fn idleSleep(self: *Runner, cap_ms: u32) void {
+    lp.io.sleep(.fromMilliseconds(self.idleMs(cap_ms)), .awake) catch {};
+}
+
 pub fn tick(self: *Runner, timeout_ms: u32, conditions: []WaitCondition) !TickResult {
     return self._tick(false, timeout_ms, conditions);
 }
@@ -384,7 +396,7 @@ pub fn waitForSelector(self: *Runner, frame_id: u32, input: [:0]const u8, timeou
         }
         switch (try self.tickForFrame(frame_id, timeout_ms - elapsed, .{ .until = .done })) {
             // Idle: poll so `timeout_ms` means "wait up to N ms", not "fail now".
-            .done => lp.io.sleep(.fromMilliseconds(@intCast(@min(timeout_ms - elapsed, 50))), .awake) catch {},
+            .done => self.idleSleep(@min(timeout_ms - elapsed, 50)),
             .ok => |recommended_sleep_ms| {
                 if (recommended_sleep_ms > 0) {
                     lp.io.sleep(.fromMilliseconds(@intCast(recommended_sleep_ms)), .awake) catch {};
@@ -461,7 +473,7 @@ pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms
         }
         switch (try self.tickForFrame(frame_id, timeout_ms - elapsed, .{ .until = .done })) {
             // Idle: poll so `timeout_ms` means "wait up to N ms", not "fail now".
-            .done => lp.io.sleep(.fromMilliseconds(@intCast(@min(timeout_ms - elapsed, 50))), .awake) catch {},
+            .done => self.idleSleep(@min(timeout_ms - elapsed, 50)),
             .ok => |recommended_sleep_ms| {
                 if (recommended_sleep_ms > 0) {
                     lp.io.sleep(.fromMilliseconds(@intCast(recommended_sleep_ms)), .awake) catch {};
@@ -536,6 +548,18 @@ test "Runner: waitForScript" {
 
     var runner = page.session.runner(.{});
     try runner.waitForScript(page.frame_id, "document.querySelector('#sel1')", 10);
+}
+
+test "Runner: an idle page's interval runs on time" {
+    const page = try testing.pageTest("runner/interval.html", .{});
+    defer page.close();
+
+    // Sleeping a fixed 50 ms while idle took 550 ms or more for 12 ticks.
+    var runner = page.session.runner(.{});
+    const start: std.Io.Timestamp = .now(lp.io, .boot);
+    try runner.waitForScript(page.frame_id, "window.ticks >= 12", 5000);
+    const elapsed = start.untilNow(lp.io, .boot).toMilliseconds();
+    try testing.expect(elapsed < 450);
 }
 
 fn expectRunsLikeHtml(url: [:0]const u8) !void {

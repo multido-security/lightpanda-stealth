@@ -190,7 +190,7 @@ fn solve(runner: *Runner, frame_id: u32, timeout_ms: u32, pace: Pace) !bool {
         const tick_ms = @max(1, @min(remaining, 100, until_step));
         const tick = try runner.tickForFrame(frame_id, tick_ms, .{ .until = .done });
         if (tick == .done) {
-            lp.io.sleep(.fromMilliseconds(@min(20, until_step)), .awake) catch {};
+            runner.idleSleep(@min(20, until_step));
         }
     }
 }
