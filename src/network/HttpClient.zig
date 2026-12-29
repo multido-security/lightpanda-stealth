@@ -98,6 +98,10 @@ transfers: std.AutoHashMapUnmanaged(u32, *Transfer) = .empty,
 // Connections currently in this client's curl_multi.
 in_use: std.DoublyLinkedList = .{},
 
+// The network partitions this client's requests went out in, by
+// Transfer.partitionKey; see http.Partition.
+partitions: std.StringHashMapUnmanaged(http.Partition) = .empty,
+
 // Queue for request that are waiting an available connection (aka, easy)
 pending_queue: std.DoublyLinkedList = .{},
 
@@ -282,6 +286,14 @@ pub fn deinit(self: *Client) void {
     }
 
     self.handles.deinit();
+
+    // Every easy left its partition when it went back to the pool.
+    var partitions = self.partitions.iterator();
+    while (partitions.next()) |entry| {
+        entry.value_ptr.deinit();
+        self.allocator.free(entry.key_ptr.*);
+    }
+    self.partitions.deinit(self.allocator);
 
     self.clearUserAgentOverride();
     self.clearAcceptLanguageOverride();
@@ -2432,6 +2444,18 @@ fn releaseConn(self: *Client, conn: *http.Connection) void {
     self.network.releaseConnection(conn);
 }
 
+fn partition(self: *Client, key: []const u8) !*const http.Partition {
+    const gop = try self.partitions.getOrPut(self.allocator, key);
+    if (gop.found_existing == false) {
+        errdefer self.partitions.removeByPtr(gop.key_ptr);
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        gop.value_ptr.* = try http.Partition.init();
+        gop.key_ptr.* = owned;
+    }
+    return gop.value_ptr;
+}
+
 fn ensureNoActiveConnection(self: *const Client) !void {
     if (self.http_active > 0 or self.ws_active > 0) {
         return error.InflightConnection;
@@ -2557,6 +2581,10 @@ pub const Request = struct {
     // The origin of the document that started a navigation. null for a
     // navigation the user started (address bar, CDP).
     initiator_origin: ?[]const u8 = null,
+
+    // The network partition of a request with no owner of its own: a CORS
+    // preflight goes out in its request's (see Transfer.partitionKey).
+    partition_key: ?[]const u8 = null,
 
     // Requests that are internal to the browser and skip various layers,
     // these do not need to be deferred and do not obey robots.txt.
@@ -4237,6 +4265,42 @@ pub const Transfer = struct {
         self.res.materialized = true;
     }
 
+    // Chrome's network partition for the request, its NetworkAnonymizationKey
+    // and privacy mode: the top-level site, whether the frame's site is
+    // another one, and whether credentials go. Chrome keeps connections, the
+    // DNS cache and TLS sessions apart by it, so a cross-site iframe's
+    // requests never share its parent's connections, nor does a request
+    // without credentials share one that carried cookies. On www.topps.com
+    // Turnstile's api.js (crossorigin=anonymous), its iframe and the
+    // iframe's own requests use connections of their own. null: a request
+    // with no frame behind it, which uses the client-wide pool.
+    pub fn partitionKey(self: *const Transfer, allocator: Allocator, private: bool) !?[]const u8 {
+        const req = &self.req;
+        if (req.partition_key) |key| return key;
+        if (req.internal) return null;
+        const owner: *const Owner = self.owner orelse return null;
+        var top = owner;
+        while (top.parent) |parent| top = parent;
+
+        // A navigation is keyed by the document it loads; anything else by
+        // its frame's, or for a worker its creating document's.
+        const navigation = req.resource_type == .document;
+        const frame_url = if (navigation) req.url else owner.documentUrl() orelse req.url;
+        const top_url = if (navigation and top == owner) req.url else top.documentUrl() orelse frame_url;
+
+        const scheme = URL.getProtocol(top_url);
+        const top_host = URL.getHostname(top_url);
+        const cross_site = std.mem.eql(u8, scheme, URL.getProtocol(frame_url)) == false or
+            Cookie.areHostsSameSite(URL.getHostname(frame_url), top_host) == false;
+        const credentials = private == false and req.credentialsAllowed();
+        return try std.fmt.allocPrint(allocator, "{s}//{s} {s}{s}", .{
+            scheme,
+            Cookie.hostSite(top_host),
+            if (cross_site) "cross-site" else "same-site",
+            if (credentials) "" else " private",
+        });
+    }
+
     fn configureConn(self: *Transfer, conn: *http.Connection) anyerror!void {
         const client = self.client;
         const req = &self.req;
@@ -4248,6 +4312,10 @@ pub const Transfer = struct {
         try conn.setProxy(client.http_proxy);
         try conn.setTlsVerify(client.tls_verify, client.use_proxy);
         try conn.setHttpVersion(client.http_version);
+
+        if (try self.partitionKey(self.arena.allocator(), false)) |key| {
+            try conn.setPartition(try client.partition(key));
+        }
 
         try conn.setURL(req.url);
         try conn.setMethod(req.method);
@@ -5361,6 +5429,10 @@ pub const BotChallenge = enum {
 };
 
 const testing = @import("../testing.zig");
+
+test "HttpClient: connections by network partition" {
+    try testing.htmlRunner("net/partition.html", .{ .load_resources = .{ .iframe = true } });
+}
 
 // Only the transfer list, the url and the parent matter to the tests using
 // it: they build their transfers by hand and never go through newRequest.

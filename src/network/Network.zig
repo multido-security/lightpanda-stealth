@@ -193,6 +193,9 @@ pub fn releaseConnection(self: *Network, conn: *http.Connection) void {
             self.destroyWsConnection(conn);
         },
         else => {
+            conn.unsetPartition(self.dns_share) catch |err| {
+                lp.assert(false, "couldn't leave partition", .{ .err = err });
+            };
             conn.reset(self.config, self.certificates, self.ip_filter) catch |err| {
                 lp.assert(false, "couldn't reset curl easy", .{ .err = err });
             };

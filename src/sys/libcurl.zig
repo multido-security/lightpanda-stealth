@@ -777,6 +777,8 @@ pub fn curl_easy_nextheader(
 pub const CurlLockData = enum(c.curl_lock_data) {
     share = c.CURL_LOCK_DATA_SHARE,
     dns = c.CURL_LOCK_DATA_DNS,
+    ssl_session = c.CURL_LOCK_DATA_SSL_SESSION,
+    connect = c.CURL_LOCK_DATA_CONNECT,
     _,
 };
 

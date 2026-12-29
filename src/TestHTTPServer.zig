@@ -32,6 +32,11 @@ handler: Handler,
 
 const Handler = *const fn (req: *std.http.Server.Request) anyerror!void;
 
+// Each connection is served on a thread of its own, numbered from 1: a
+// handler tells which connection a request came in on by it.
+pub threadlocal var connection_id: u32 = 0;
+var next_connection_id: std.atomic.Value(u32) = .init(1);
+
 pub fn init(handler: Handler, port: u16) TestHTTPServer {
     return .{
         .port = port,
@@ -78,6 +83,7 @@ pub fn run(self: *TestHTTPServer, wg: *lp.WaitGroup) !void {
 
 fn handleConnection(self: *TestHTTPServer, conn: std.Io.net.Stream) !void {
     defer conn.close(lp.io);
+    connection_id = next_connection_id.fetchAdd(1, .monotonic);
 
     if (@hasDecl(posix.TCP, "NODELAY")) {
         posix.setsockopt(conn.socket.handle, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};

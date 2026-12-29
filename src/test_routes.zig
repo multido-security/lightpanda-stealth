@@ -145,6 +145,25 @@ pub fn handle(req: *std.http.Server.Request) !void {
         return req.respond("", .{});
     }
 
+    if (std.mem.startsWith(u8, path, "/connection-id")) {
+        // Which connection the request came in on, readable cross-origin
+        // with credentials.
+        var buf: [16]u8 = undefined;
+        const id = try std.fmt.bufPrint(&buf, "{d}", .{TestHTTPServer.connection_id});
+        var allow_origin: []const u8 = "*";
+        var it = req.iterateHeaders();
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "origin")) allow_origin = h.value;
+        }
+        return req.respond(id, .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/plain" },
+                .{ .name = "Access-Control-Allow-Origin", .value = allow_origin },
+                .{ .name = "Access-Control-Allow-Credentials", .value = "true" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/")) {
         return req.respond("<html><head></head><body></body></html>", .{
             .extra_headers = &.{

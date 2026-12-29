@@ -611,6 +611,8 @@ fn fetchThenResume(self: *CorsGate, transfer: *Transfer, authored_headers: []con
         .origin = transfer.req.origin,
         .credentials_mode = .omit,
         .request_mode = .cors,
+        // Chrome sends it in its request's partition, without credentials.
+        .partition_key = try transfer.partitionKey(arena.allocator(), true),
         .ctx = ctx,
         .header_callback = CorsPreflightContext.headerCallback,
         .done_callback = CorsPreflightContext.doneCallback,

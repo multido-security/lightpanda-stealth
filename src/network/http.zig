@@ -285,6 +285,10 @@ pub const Connection = struct {
     // perform; freed on reset/deinit or by the next clearHeaders.
     _header_list: ?*libcurl.CurlSList = null,
 
+    // Set while the easy uses a network partition's share in place of the
+    // DNS one (see setPartition).
+    _partitioned: bool = false,
+
     pub const Transport = union(enum) {
         none, // used for cases that manage their own connection, e.g. telemetry
         http: *@import("HttpClient.zig").Transfer,
@@ -308,6 +312,20 @@ pub const Connection = struct {
     // Survives curl_easy_reset, so once per easy is enough.
     pub fn setDnsShare(self: *const Connection, share: *const DnsShare) !void {
         try libcurl.curl_easy_setopt(self._easy, .share, share.handle);
+    }
+
+    // Until unsetPartition. Only while the easy isn't on a multi handle.
+    pub fn setPartition(self: *Connection, partition: *const Partition) !void {
+        try libcurl.curl_easy_setopt(self._easy, .share, partition.handle);
+        self._partitioned = true;
+    }
+
+    // Back on the shared DNS cache, before the easy goes back to the pool:
+    // a partition doesn't outlive its HttpClient.
+    pub fn unsetPartition(self: *Connection, share: *const DnsShare) !void {
+        if (self._partitioned == false) return;
+        self._partitioned = false;
+        try self.setDnsShare(share);
     }
 
     pub fn deinit(self: *Connection) void {
@@ -746,6 +764,32 @@ pub const Connection = struct {
     }
 };
 
+// One network partition's connections, DNS cache and TLS sessions: Chrome
+// keeps all three apart by the top-level site, whether the frame is
+// cross-site to it, and whether the request carries credentials (see
+// HttpClient.partitionKey). Only one HttpClient, so one thread, uses it:
+// libcurl doesn't support sharing a connection cache across threads, and
+// with one thread there's nothing to lock.
+pub const Partition = struct {
+    handle: *libcurl.CurlSH,
+
+    pub fn init() !Partition {
+        const handle = libcurl.curl_share_init() orelse return error.FailedToInitializeShare;
+        errdefer libcurl.curl_share_cleanup(handle) catch {};
+        try libcurl.curl_share_setopt(handle, .share, .connect);
+        try libcurl.curl_share_setopt(handle, .share, .dns);
+        try libcurl.curl_share_setopt(handle, .share, .ssl_session);
+        return .{ .handle = handle };
+    }
+
+    // Every easy using the partition must have left it first.
+    pub fn deinit(self: *const Partition) void {
+        libcurl.curl_share_cleanup(self.handle) catch |err| {
+            log.err(.http, "partition cleanup", .{ .err = err });
+        };
+    }
+};
+
 // A DNS cache, using curl_share. Connection sharing isn't support and TLS
 // is limited to 25 hosts (so caching it would be worse than then 25 host per
 // multi we currently have).
@@ -795,7 +839,7 @@ pub const DnsShare = struct {
             .dns => &self.dns_mutex,
             .share => &self.share_mutex,
             // curl only locks the types we share
-            _ => unreachable,
+            .ssl_session, .connect, _ => unreachable,
         };
     }
 };

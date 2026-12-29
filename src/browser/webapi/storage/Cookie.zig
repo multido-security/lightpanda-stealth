@@ -1080,6 +1080,11 @@ pub fn areHostsSameSite(target_host: []const u8, origin_host: []const u8) bool {
     return std.mem.eql(u8, findSecondLevelDomain(target_host), findSecondLevelDomain(origin_host));
 }
 
+// A host's registrable domain (an IP address is its own).
+pub fn hostSite(host: []const u8) []const u8 {
+    return findSecondLevelDomain(host);
+}
+
 // The site of a cookie domain or a host: its registrable domain, like
 // Chrome's CookieMonster key. A cookie only applies to hosts with its key.
 fn siteKey(domain: []const u8) []const u8 {

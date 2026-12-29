@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<!-- See net/partition.html. -->
+<script type=module>
+const top = location.origin.replace('localhost', '127.0.0.1');
+const id = async (url, opts) => (await fetch(url, opts)).text();
+const r = {};
+r.frameSame = await id('/connection-id?f');
+r.frameTop = await id(top + '/connection-id?g', { mode: 'cors', credentials: 'include' });
+r.frameSame2 = await id('/connection-id?f2');
+parent.postMessage(r, '*');
+</script>

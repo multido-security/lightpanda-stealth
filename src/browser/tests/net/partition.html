@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<script src="../testing.js"></script>
+<body></body>
+
+<!--
+  Run with load_resources = .{ .iframe = true } (see HttpClient.zig's test
+  decl). /connection-id answers with the number of the connection a request
+  came in on. Chrome 155 keeps connections apart by network partition: the
+  top-level site, whether the frame is cross-site to it, and whether the
+  request carries credentials. Within one, requests share a connection.
+-->
+
+<script id=connections_by_partition type=module>
+{
+  const state = await testing.async();
+  const cross = location.origin.replace('127.0.0.1', 'localhost');
+  const id = async (url, opts) => (await fetch(url, opts)).text();
+  const r = {};
+  r.a = await id('/connection-id?a');
+  r.b = await id('/connection-id?b');
+  r.corsAnon = await id(cross + '/connection-id?c', { mode: 'cors' });
+  r.corsCred = await id(cross + '/connection-id?d', { mode: 'cors', credentials: 'include' });
+  r.omit = await id('/connection-id?e', { credentials: 'omit' });
+  window.addEventListener('message', (e) => state.resolve(Object.assign(r, e.data)));
+  const frame = document.createElement('iframe');
+  frame.src = cross + '/src/browser/tests/support/partition_frame.html';
+  document.body.appendChild(frame);
+
+  await state.done((r) => {
+    // One partition: one connection.
+    testing.expectEqual(r.a, r.b);
+    // Credentials, or their absence, get connections of their own.
+    testing.expectEqual(true, r.corsAnon != r.corsCred);
+    testing.expectEqual(true, r.omit != r.a);
+    // A cross-site frame's requests don't use its parent's connections, to
+    // its own origin or to the parent's.
+    testing.expectEqual(true, r.frameSame != r.corsCred);
+    testing.expectEqual(true, r.frameTop != r.a);
+    testing.expectEqual(r.frameSame, r.frameSame2);
+  });
+}
+</script>
