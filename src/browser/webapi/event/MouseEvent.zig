@@ -127,6 +127,7 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, _opts: ?Options, trusted: bool
     );
 
     Event.populatePrototypes(event, opts, trusted);
+    if (trusted) event.asEvent().stampInput(frame.page);
     return event;
 }
 

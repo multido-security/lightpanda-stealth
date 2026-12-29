@@ -396,6 +396,13 @@ fn getEventPhase(self: *const Event) u8 {
     return @backingInt(self._event_phase);
 }
 
+/// A trusted event made for an input message takes the message's arrival
+/// time (Page.input_time_stamp), so every event one mouse move causes has the
+/// same timeStamp, however long the dispatch takes.
+pub fn stampInput(self: *Event, page: *const Page) void {
+    if (page.input_time_stamp) |t| self._time_stamp = t;
+}
+
 fn getTimeStamp(self: *const Event, exec: *js.Execution) f64 {
     const performance = exec.performance();
     const origin = if (self._time_origin != 0) self._time_origin else performance._time_origin;

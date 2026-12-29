@@ -150,6 +150,7 @@ fn initWithTrusted(typ: []const u8, _opts: ?Options, trusted: bool, frame: *Fram
     );
 
     Event.populatePrototypes(event, opts, trusted);
+    if (trusted) event.asEvent().stampInput(frame.page);
     return event;
 }
 

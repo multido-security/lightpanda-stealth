@@ -303,6 +303,9 @@ window: *Window,
 document: *Document,
 iframe: ?*IFrame = null,
 
+// The mouse as Chrome keeps it for this frame; see user_input.FrameMouse.
+_mouse: user_input.FrameMouse = .{},
+
 child_frames_sorted: bool = true,
 child_frames: std.ArrayList(*Frame) = .empty,
 

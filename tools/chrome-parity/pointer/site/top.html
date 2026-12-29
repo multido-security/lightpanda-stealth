@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>top</title>
+<style>body{margin:0;background:#fff} #w{position:absolute;left:810px;top:280px;width:300px;height:65px;border:0}</style></head>
+<body><script>
+const rec = [];
+const t0 = performance.now();
+const F = ['clientX','clientY','screenX','screenY','movementX','movementY','button','buttons','pressure','isTrusted'];
+for (const t of ['pointerover','pointerenter','mouseover','mouseenter','pointermove','mousemove','pointerrawupdate','pointerout','pointerleave','mouseout','mouseleave']) document.addEventListener(t, (e) => {
+  const r = { type: e.type, target: e.target && (e.target.nodeName + (e.target.id ? '#' + e.target.id : '')), dt: Math.round(e.timeStamp - t0), lat: Math.round((performance.now() - e.timeStamp) * 10) / 10 };
+  for (const f of F) if (f in e) r[f] = e[f];
+  rec.push(r);
+}, true);
+addEventListener('message', () => { fetch('/result/' + (location.hash.slice(1) || 'x') + '-top', { method: 'POST', body: JSON.stringify(rec) }); });
+const f = document.createElement('iframe');
+f.id = 'w';
+f.src = (location.hash.startsWith('#same') ? '/frame.html' : 'http://localhost:8773/frame.html') + location.hash;
+document.body.appendChild(f);
+addEventListener('message', () => { document.title = 'done'; });
+</script></body></html>

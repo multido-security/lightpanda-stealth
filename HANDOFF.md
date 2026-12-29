@@ -20,7 +20,7 @@ The goal is a Lightpanda load of https://www.topps.com/ that gets past Cloudflar
 
 Ruled out (they match Chrome exactly, so they are not the deciding signal):
 
-- **Network:** TLS / JA4, the HTTP/2 "Akamai" fingerprint (`build_tools/patch_http2.zig`), and the request headers. Since 2026-12-29 that includes the Critical-CH retry, subresource header order and HTTP/2 `priority` (see the last section). Not ruled out: HTTP/3, which Chrome uses and Lightpanda can't (lead 1).
+- **Network:** TLS / JA4, the HTTP/2 "Akamai" fingerprint (`build_tools/patch_http2.zig`), and the request headers. Since 2026-12-29 that includes the Critical-CH retry, subresource header order and HTTP/2 `priority` (see the last section). HTTP/3 is ruled out too: Chrome with `--disable-quic` passes (see below).
 - **Layout:** the new layout engine.
 - **Eval:** Trusted Types / code-like eval.
 - **Canvas:** fills, shadows and the grayscale filter.
@@ -68,6 +68,16 @@ What lands on stderr:
 
 The default `--wait-ms 5000` allows only one challenge round. Use 20000 to see all three.
 
+### Capturing what Chrome's challenge encodes
+
+- **`tools/chrome-parity/cdp_enc.mjs URL OUT.json [seconds]`:** opens a headed Chrome with DevTools. It hooks `TextEncoder.prototype.encode` in every frame and worker, and clicks the Turnstile checkbox the way a person would if one shows. Values come back through a `__lpenc` fetch that the Fetch domain answers locally.
+  - Set `ENC_SEED` to a used profile so the variations seed is copied. `ENC_WINDOW` defaults to `1944,1192`, the geometry Lightpanda reports.
+  - Compare the result with the trace's `API-ENC` lines.
+
+### Pointer-event probe
+
+- **`tools/chrome-parity/pointer/`:** one CDP mouse path, sent to Chrome and to Lightpanda over a cross-site iframe, with every event field recorded in both documents. See its README.
+
 ### Probe pages: Chrome vs Lightpanda on the same read
 
 `tools/chrome-parity/run_probe.sh NAME [lp-binary]` serves `probe/NAME.html`. It opens the page in the local Chrome, then in Lightpanda, and diffs the JSON each posts back. Options are documented in the script header:
@@ -111,10 +121,10 @@ Chrome reference tips:
 
 Open leads, in the order I'd chase them:
 
-1. **HTTP/3.** Chrome reaches www.topps.com and challenges.cloudflare.com over h3 (QUIC) from the first subresource on, having learned Alt-Svc from the first response. Lightpanda has HTTP/2 over TCP only (libcurl has no QUIC backend in this build).
-   - The challenge reads it twice: `PerformanceResourceTiming.nextHopProtocol` (@1652) and, for the `/h/g/di/` image, `PerformanceServerTiming.description` (@2040). That is Cloudflare's `cfL4` server timing, which carries `proto=TCP` or `proto=QUIC` and the server's RTT measurements.
-   - Next, cheap and decisive: one headed Chrome load of topps with `--disable-quic` and a fresh profile. If Chrome still passes without a click, the protocol isn't the deciding signal. If it gets the checkbox, Lightpanda needs HTTP/3 with Chrome's QUIC fingerprint: libcurl's ngtcp2 + nghttp3 backend over BoringSSL, plus Chrome's transport parameters. That is a big job.
-2. **No WebSocket in round 1.**
+1. **The post-click report.** A DevTools-driven Chrome (`cdp_enc.mjs`, which hooks TextEncoder) is also escalated to the checkbox, and its click passes. Lightpanda's fails. So the third `flow` POST, sent after the click, is where Lightpanda loses. It carries the pointer events the challenge listens for (`pointerover`, `pointermove`, `mousemove`, `mousedown`, `click`) with every MouseEvent/PointerEvent field. An earlier session found the click event's fields the same as Chrome's except position; the moves before it were not compared value by value.
+   - The pointer stream itself now matches Chrome's, value by value, in the parent page and the iframe (see "Pointer events" below). topps49 still failed after the click, so the stream was not the whole difference.
+   - Next: capture Chrome's TextEncoder inputs across a click with `tools/chrome-parity/cdp_enc.mjs` (headed, so it needs a window on the desktop) and diff the post-click ones against Lightpanda's `API-ENC` lines after `turnstile clicked`. Much of that input is plaintext: CSS rule text, user agent and platform strings, dates, and fingerprint keys grouped under sorted values (`"0"`, `length`, `innerWidth`, ..., `"1944"`, `outerWidth`, `"2560"`, `s.width`). So a diff shows which values differ, not just that the payload does.
+2. ~~**No WebSocket in round 1.**~~ Ruled out on 2026-12-29: Chrome without QUIC passed with no WebSocket at all, and its first POST was 945 bytes.
    - In round 2 the only new trace labels are `Location.host?` and the WebSocket members, so round 1's program never ran its WebSocket module.
    - That suggests the server sends a different program, chosen from what round 1's first POST reported.
    - That POST is 8 bytes shorter than Chrome's (945 vs 953), and the same POST is 953 in rounds 2-3. The link is unverified.
@@ -152,7 +162,19 @@ The challenge's verdict is server-side, so these come from what Chrome sends rat
   - Lightpanda asks for it as `Lp-H2-Priority`. A new `lib/http.c` patch (`patch_http2.zig` `curl_http`) sends that as `priority` on HTTP/2 and drops it on HTTP/1.1.
   - The nghttp2 patch turns the urgency into the HEADERS weight, so the XHRs now carry Chrome's 220 instead of 147.
   - Checked with a local Node HTTP/2 server. `tests/net/header_order.html` checks the HTTP/1.1 side.
+- **HTTP/3 ruled out** (2026-12-29): a fresh, unseeded Chrome 155 with `--disable-quic`, launched exactly like the passing baseline, went all-HTTP/2 and still passed without a click. It made 2 iframe `flow` POSTs (2801 and 69 425 B), a 5321 B topps POST, then the site loaded. It opened no WebSocket, and its first topps POST was 945 B. Lightpanda's round 1 on the same protocol: 945, 2785 and 70 433 B, then the checkbox. The challenge does read `nextHopProtocol` and the `cfL4` Server-Timing (proto, RTT), but h2 alone doesn't fail.
 - Ruled out on the way: the `brunhild.challenges.cloudflare.com` fetch fails in Chrome too (no A record; Chrome skips AAAA without IPv6). The `pat` request is a 401 in both.
+
+## Pointer events (2026-12-29, from the pointer probe)
+
+The challenge registers `pointerover`, `pointermove`, `mousemove`, `wheel`, `keydown`, `touchstart` and `click` on the top page's `window`. It also listens inside the iframe and reads every MouseEvent/PointerEvent field. Chrome 155 and Lightpanda were given the same CDP mouse path, and these differences were fixed (`frame/user_input.zig`):
+
+- **Boundary events** (`*over`, `*out`, `*enter`, `*leave`) now carry movementX/Y 0. Before, they had the move's delta.
+- **Movement is per frame** (`Frame._mouse.last`). A frame's first move moves by 0, and coming back into a frame moves from where the pointer left it. Before, movement was page-wide.
+- **One timeStamp per mouse message** (`Page.input_time_stamp`, `Event.stampInput`). Every mouse, pointer, wheel and drag event a message causes carries the message's arrival time. Before, events from one move spread over ~7 ms.
+- **Site isolation** (`localRoot`, `Frame._mouse.hover`): only the renderer under the pointer gets a move. Entering a cross-site iframe fires nothing in its parent, leaving it fires nothing in it, and the parent's hover stays where it was. A same-site iframe still fires boundary events in both, as in Chrome.
+
+Afterwards both documents' streams matched Chrome's on type, target, movement, coordinates, buttons and relatedTarget. Three things still differ: Chrome's `pointerrawupdate` and its enter events on `#document` (the challenge listens to neither), and pointerdown pressure, where Chrome-over-CDP gives 0 only because the message has no `force`. topps49, with all of this, still got "challenged again" after the click.
 
 ## Changes in the session before (all Chrome-verified, all from the trace)
 
@@ -223,4 +245,4 @@ This branch carries several sessions of uncommitted work, by area:
 
 ## Tests
 
-`make test` passed 2310 of 2310 (9 skipped) with everything in the main commit; the canvas tests (103 of 103) also pass with the second commit. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.
+`make test` passed 2310 of 2310 (9 skipped) with everything in the main commit; the canvas tests (103 of 103) also pass with the second commit. With the pointer-event commit, 2316 of 2318 passed. The two failures, `WebApi: Frames` and `server: HTTP command errors`, are timing-dependent: the second deletes a session while page creation is still running. Both pass when run alone. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.

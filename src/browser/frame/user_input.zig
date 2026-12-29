@@ -45,6 +45,8 @@ const PointerEvent = @import("../webapi/event/PointerEvent.zig");
 const KeyboardEvent = @import("../webapi/event/KeyboardEvent.zig");
 const DragEvent = @import("../webapi/event/DragEvent.zig");
 const DataTransfer = @import("../webapi/DataTransfer.zig");
+const Performance = @import("../webapi/Performance.zig");
+const Cookie = @import("../webapi/storage/Cookie.zig");
 
 const log = lp.log;
 
@@ -63,12 +65,10 @@ const HoverContext = struct {
     y: f64 = 0,
     buttons: u16 = 0,
     modifiers: Modifiers = .{},
-    // The top-level point and the motion that brought the pointer here; they
-    // don't change across documents, unlike x and y.
+    // The top-level point; it doesn't change across documents, unlike x and
+    // y. Boundary events carry no movement, as in Chrome.
     screen_x: ?f64 = null,
     screen_y: ?f64 = null,
-    movement_x: f64 = 0,
-    movement_y: f64 = 0,
     pressure: f64 = 0.5,
 
     fn fromGesture(g: Gesture) HoverContext {
@@ -79,8 +79,6 @@ const HoverContext = struct {
             .modifiers = g.modifiers,
             .screen_x = g.screen_x,
             .screen_y = g.screen_y,
-            .movement_x = g.movement_x,
-            .movement_y = g.movement_y,
             .pressure = g.pressure,
         };
     }
@@ -120,6 +118,39 @@ const CompatHover = struct {
     }
 };
 
+/// The mouse as Chrome keeps it for one frame.
+pub const FrameMouse = struct {
+    /// Where the last mouse event this frame got was, in the top-level
+    /// viewport, for the next one's movementX/Y. Blink keeps it per frame, so
+    /// the first move into a frame moves by nothing, and a move back moves
+    /// from where the pointer left.
+    last: ?Point = null,
+    /// On a local root (see localRoot): the element under the mouse as its
+    /// renderer last saw it. Only the renderer under the pointer gets a move,
+    /// so while the pointer is over a cross-site iframe, its parent's hover
+    /// stays where it was, and no boundary event fires there.
+    hover: ?*Element = null,
+};
+
+/// The frame heading the renderer that gets `frame`'s mouse input in Chrome:
+/// the top-level frame, or the nearest one cross-site from its parent, which
+/// site isolation puts in a process of its own.
+fn localRoot(frame: *Frame) *Frame {
+    var current = frame;
+    while (current.parent) |parent| : (current = parent) {
+        if (!sameSite(current, parent)) break;
+    }
+    return current;
+}
+
+/// An opaque or unset origin counts as same-site.
+fn sameSite(a: *const Frame, b: *const Frame) bool {
+    const a_origin = a.origin orelse return true;
+    const b_origin = b.origin orelse return true;
+    if (!std.mem.eql(u8, URL.getProtocol(a_origin), URL.getProtocol(b_origin))) return false;
+    return Cookie.areHostsSameSite(URL.getOriginHostname(a_origin), URL.getOriginHostname(b_origin));
+}
+
 // Update the element being hovered. The page always tracks the currently
 // hovered item so that trasitions can fire the correct events. e.g. mouseout
 // bubbles up normally, but mouseleave will only fire on parents where the new
@@ -129,22 +160,32 @@ const CompatHover = struct {
 // before the mouse ones, as Chrome does: pointerout, pointerleave,
 // pointerover, pointerenter, then mouseout, mouseleave, mouseover,
 // mouseenter.
+//
+// The transition is from what the renderer under the pointer last saw
+// (FrameMouse.hover), as in Chrome: entering a cross-site iframe fires
+// nothing in its parent, and leaving it fires nothing in it.
 pub fn updateHoverTarget(frame: *Frame, to: ?*Element, emitter: anytype) void {
     const page = frame.page;
-    const from = page.input_hover_target;
+    page.input_hover_target = to;
+    const hit_frame = if (to) |el| el.ownerFrame(frame) orelse frame else frame;
+    const root = localRoot(hit_frame);
+    const from = root._mouse.hover;
     if (from == to) {
         return;
     }
-    page.input_hover_target = to;
+    root._mouse.hover = to;
     if (@TypeOf(emitter) == HoverContext) {
-        hoverTransition(frame, from, to, PointerHover{ .ctx = emitter });
-        hoverTransition(frame, from, to, CompatHover{ .ctx = emitter });
+        hoverTransition(frame, root, from, to, PointerHover{ .ctx = emitter });
+        hoverTransition(frame, root, from, to, CompatHover{ .ctx = emitter });
         return;
     }
-    hoverTransition(frame, from, to, emitter);
+    hoverTransition(frame, root, from, to, emitter);
 }
 
-fn hoverTransition(frame: *Frame, from: ?*Element, to: ?*Element, emitter: anytype) void {
+/// `from` and `to` are in the frames of the renderer `root` heads; the
+/// documents above it are another renderer's, and see nothing.
+fn hoverTransition(frame: *Frame, root: *Frame, from: ?*Element, to: ?*Element, emitter: anytype) void {
+    const outside = root.parent;
     const from_owner = if (from) |el| el.ownerFrame(frame) else null;
     const to_owner = if (to) |el| el.ownerFrame(frame) else null;
     if (from_owner == to_owner) {
@@ -156,6 +197,7 @@ fn hoverTransition(frame: *Frame, from: ?*Element, to: ?*Element, emitter: anyty
     // descendant's target is represented by the iframe containing it.
     var common = from_owner;
     while (common) |candidate| : (common = candidate.parent) {
+        if (candidate == outside) break;
         var current = to_owner;
         while (current) |owner| : (current = owner.parent) {
             if (owner == candidate) break;
@@ -165,7 +207,7 @@ fn hoverTransition(frame: *Frame, from: ?*Element, to: ?*Element, emitter: anyty
 
     var old = from;
     var current = from_owner;
-    while (current != common) {
+    while (current != common and current != outside) {
         const owner = current orelse break;
         dispatchBoundaryEvents(frame, old, null, emitterIn(emitter, frame, owner));
         old = if (owner.iframe) |iframe| iframe.asElement() else null;
@@ -175,13 +217,13 @@ fn hoverTransition(frame: *Frame, from: ?*Element, to: ?*Element, emitter: anyty
     var new = to;
     current = to_owner;
     var depth: usize = 0;
-    while (current != common) {
+    while (current != common and current != outside) {
         const owner = current orelse break;
         new = if (owner.iframe) |iframe| iframe.asElement() else null;
         current = owner.parent;
         depth += 1;
     }
-    if (common != null) dispatchBoundaryEvents(frame, old, new, emitterIn(emitter, frame, common));
+    if (common != null and common != outside) dispatchBoundaryEvents(frame, old, new, emitterIn(emitter, frame, common));
 
     // Enter the new browsing contexts outermost first. A context crossed in
     // either direction has no relatedTarget from the other document.
@@ -277,8 +319,6 @@ fn dispatchPointerBoundary(frame: *Frame, target: *Element, comptime pointer_typ
         .clientY = ctx.y,
         .screenX = ctx.screen_x orelse screenOf(owner, ctx.x, .x),
         .screenY = ctx.screen_y orelse screenOf(owner, ctx.y, .y),
-        .movementX = ctx.movement_x,
-        .movementY = ctx.movement_y,
         // No button changed state: https://www.w3.org/TR/pointerevents3/#the-button-property
         .button = -1,
         .buttons = ctx.buttons,
@@ -316,8 +356,6 @@ fn dispatchMouseBoundary(frame: *Frame, target: *Element, comptime mouse_typ: []
         .clientY = ctx.y,
         .screenX = ctx.screen_x orelse screenOf(owner, ctx.x, .x),
         .screenY = ctx.screen_y orelse screenOf(owner, ctx.y, .y),
-        .movementX = integerMovement(ctx.screen_x orelse ctx.x, ctx.movement_x),
-        .movementY = integerMovement(ctx.screen_y orelse ctx.y, ctx.movement_y),
         .buttons = ctx.buttons,
         .relatedTarget = related_target,
         .ctrlKey = modifiers.ctrl,
@@ -752,14 +790,28 @@ pub const MouseInput = struct {
     force: ?f64 = null,
 };
 
-/// Records where the mouse now is, in the top-level viewport, and returns how
-/// far it moved since the previous mouse message: nothing for the first.
+/// Records the top-level point (`x`, `y`) as where `frame`, the frame it hit,
+/// last saw the mouse, and returns how far it moved since that frame's last
+/// mouse event: nothing for its first (FrameMouse.last).
 fn trackMousePosition(frame: *Frame, x: f64, y: f64) Point {
-    const page = frame.page;
-    const previous = page.input_mouse_position;
-    page.input_mouse_position = .{ .x = x, .y = y };
+    const previous = frame._mouse.last;
+    frame._mouse.last = .{ .x = x, .y = y };
     const p = previous orelse return .{ .x = 0, .y = 0 };
     return .{ .x = x - p.x, .y = y - p.y };
+}
+
+/// Marks the start of a mouse message: the events it causes take its arrival
+/// time (Page.input_time_stamp). Returns what `endInput` restores, so a
+/// message dispatched from inside another keeps the outer one's time.
+fn beginInput(frame: *Frame) ?u64 {
+    const page = frame.page;
+    const previous = page.input_time_stamp;
+    if (previous == null) page.input_time_stamp = Performance.highResTimestamp();
+    return previous;
+}
+
+fn endInput(frame: *Frame, previous: ?u64) void {
+    frame.page.input_time_stamp = previous;
 }
 
 /// A gesture at the top-level point (`x`, `y`) that hit-tested to `hit`.
@@ -787,8 +839,10 @@ fn hoverForButton(frame: *Frame, target: *Element, g: Gesture) void {
 }
 
 pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32, click_count: i32, input: MouseInput) !void {
-    _ = trackMousePosition(frame, x, y);
+    const input_stamp = beginInput(frame);
+    defer endInput(frame, input_stamp);
     const hit = try mouseHitTest(frame, x, y);
+    _ = trackMousePosition(hit.frame, x, y);
     const target = hit.target orelse {
         // Don't leave a prior gesture's state for the next message to misread.
         frame.page.input_pointer.reset();
@@ -815,8 +869,10 @@ pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32, click_count
 }
 
 pub fn triggerMouseMove(frame: *Frame, x: f64, y: f64, input: MouseInput) !void {
-    const movement = trackMousePosition(frame, x, y);
+    const input_stamp = beginInput(frame);
+    defer endInput(frame, input_stamp);
     const hit = try mouseHitTest(frame, x, y);
+    const movement = trackMousePosition(hit.frame, x, y);
     var g = mouseGesture(frame, hit, x, y, input);
     g.buttons_down = frame.page.input_pointer.held;
     g.movement_x = movement.x;
@@ -840,7 +896,8 @@ pub fn triggerMouseMove(frame: *Frame, x: f64, y: f64, input: MouseInput) !void 
 }
 
 pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_count: i32, input: MouseInput) !void {
-    _ = trackMousePosition(frame, x, y);
+    const input_stamp = beginInput(frame);
+    defer endInput(frame, input_stamp);
     const pointer = &frame.page.input_pointer;
     // A release that misses every element still lets go of the button, so
     // the next message doesn't read it as held.
@@ -848,6 +905,7 @@ pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_cou
         pointer.releaseButton(button);
         return err;
     };
+    _ = trackMousePosition(hit.frame, x, y);
     const target = hit.target orelse {
         pointer.releaseButton(button);
         return;
@@ -871,6 +929,8 @@ pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_cou
 }
 
 pub fn triggerMouseWheel(frame: *Frame, x: f64, y: f64, delta_x: f64, delta_y: f64) !void {
+    const input_stamp = beginInput(frame);
+    defer endInput(frame, input_stamp);
     const hit = try mouseHitTest(frame, x, y);
     const target = hit.target orelse blk: {
         // Over an iframe whose document takes nothing, the wheel goes nowhere.
@@ -1037,6 +1097,8 @@ fn dragAllows(mask: u32, effect: []const u8) bool {
 /// with an operation the source allows. If not, the target gets dragleave only
 /// when a listener called preventDefault(). dragCancel fires nothing.
 pub fn triggerDrag(frame: *Frame, typ: DragType, x: f64, y: f64, data: DragData, modifiers: Modifiers) !void {
+    const input_stamp = beginInput(frame);
+    defer endInput(frame, input_stamp);
     const drag = &frame.page.input_drag;
     switch (typ) {
         .cancel => {
@@ -1439,6 +1501,14 @@ pub fn forgetFrame(frame: *Frame) void {
         if (el.ownerFrame(frame) == frame) {
             page.input_hover_target = null;
         }
+    }
+    frame._mouse.last = null;
+    // The renderer holding this document's hover is this frame's or an
+    // ancestor's, whichever heads it now.
+    var holder: ?*Frame = frame;
+    while (holder) |f| : (holder = f.parent) {
+        const el = f._mouse.hover orelse continue;
+        if (el.ownerFrame(frame) == frame) f._mouse.hover = null;
     }
     if (page.input_pointer.down_target) |el| {
         if (el.ownerFrame(frame) == frame) {
@@ -2937,6 +3007,127 @@ test "user_input: mouse hover transitions cross nested iframe documents" {
         \\events.find(e => e.where === 'outer' && e.type === 'pointerover').x === document.getElementById('outer').getBoundingClientRect().x + 1 &&
         \\events.find(e => e.where === 'outer' && e.type === 'pointerover').y === document.getElementById('outer').getBoundingClientRect().y + 1
     , null)).isTrue());
+}
+
+// As Chrome 155 reports them for CDP moves into a cross-site iframe: boundary
+// events carry no movement, the first move into a frame moves by nothing
+// (Blink keeps the last position per frame), and every event one move causes
+// has the move's timeStamp.
+test "user_input: mouse movement is per frame and boundary events carry none" {
+    const page = try testing.pageTest("input_mouse_frames.html", .{});
+    defer page.close();
+    const main = page.frame().?;
+    const child = main.child_frames.items[0];
+
+    const outer_rect = main.document.getElementById("outer").?.boundingClientRectValues(main);
+    const middle_rect = child.document.getElementById("middle").?.boundingClientRectValues(child);
+    const middle_point = pointInFrame(child, main, middle_rect.x + 1, middle_rect.y + 1);
+
+    var main_ls: js.Local.Scope = undefined;
+    main.js.localScope(&main_ls);
+    defer main_ls.deinit();
+    const record =
+        \\(where) => (e) => events.push({where, type: e.type, mx: e.movementX, my: e.movementY, ts: e.timeStamp})
+    ;
+    const types = "['pointerout', 'pointerover', 'pointerenter', 'pointermove', 'mouseout', 'mouseover', 'mousemove']";
+    _ = try main_ls.local.compileAndRun("window.events = []; const record = " ++ record ++ "; for (const t of " ++ types ++ ") document.addEventListener(t, record('main'), true);", null);
+
+    var child_ls: js.Local.Scope = undefined;
+    child.js.localScope(&child_ls);
+    defer child_ls.deinit();
+    _ = try child_ls.local.compileAndRun("const events = parent.events; const record = " ++ record ++ "; for (const t of " ++ types ++ ") document.addEventListener(t, record('child'), true);", null);
+
+    try triggerMouseMove(main, outer_rect.x + 1, outer_rect.y + 1, .{});
+    try triggerMouseMove(main, outer_rect.x + 4, outer_rect.y + 3, .{});
+    // Within one frame, a move moves by the change in position.
+    try testing.expect((try main_ls.local.compileAndRun(
+        \\const m = events.filter(e => e.type === 'pointermove'); m.length === 2 && m[1].mx === 3 && m[1].my === 2
+    , null)).isTrue());
+
+    _ = try main_ls.local.compileAndRun("events.length = 0", null);
+    try triggerMouseMove(main, middle_point.x, middle_point.y, .{});
+    try testing.expect((try main_ls.local.compileAndRun(
+        \\events.length > 4 && events.every(e => e.mx === 0 && e.my === 0) &&
+        \\events.some(e => e.where === 'main' && e.type === 'pointerout') &&
+        \\events.some(e => e.where === 'child' && e.type === 'pointermove') &&
+        \\new Set(events.filter(e => e.where === 'child').map(e => e.ts)).size === 1
+    , null)).isTrue());
+
+    _ = try main_ls.local.compileAndRun("events.length = 0", null);
+    try triggerMouseMove(main, middle_point.x + 2, middle_point.y + 1, .{});
+    try testing.expect((try main_ls.local.compileAndRun(
+        \\const c = events.filter(e => e.type === 'pointermove' || e.type === 'mousemove');
+        \\c.length === 2 && c.every(e => e.where === 'child' && e.mx === 2 && e.my === 1)
+    , null)).isTrue());
+
+    // Back in the top-level document, a move moves from where it left.
+    _ = try main_ls.local.compileAndRun("events.length = 0", null);
+    try triggerMouseMove(main, outer_rect.x + 6, outer_rect.y + 4, .{});
+    try testing.expect((try main_ls.local.compileAndRun(
+        \\const b = events.filter(e => e.type === 'pointermove' || e.type === 'mousemove');
+        \\b.length === 2 && b.every(e => e.where === 'main' && e.mx === 2 && e.my === 1)
+    , null)).isTrue());
+}
+
+// As Chrome 155 does under site isolation, where a cross-site iframe has a
+// renderer of its own and only the renderer under the pointer gets a move:
+// entering the iframe fires nothing in its parent, leaving it fires nothing
+// in it, and the parent's hover and last position stay where the pointer
+// left them.
+test "user_input: only a cross-site iframe sees the mouse over it" {
+    const page = try testing.pageTest("input_mouse_cross_site.html", .{});
+    defer page.close();
+    const main = page.frame().?;
+    const child = main.child_frames.items[0];
+    try testing.expect(localRoot(child) == child);
+    try testing.expect(localRoot(main) == main);
+
+    const outer = main.document.getElementById("outer").?;
+    const outer_rect = outer.boundingClientRectValues(main);
+    const inner_rect = child.document.getElementById("inner").?.boundingClientRectValues(child);
+    const inner_point = pointInFrame(child, main, inner_rect.x + 1, inner_rect.y + 1);
+
+    const record =
+        \\window.events = [];
+        \\for (const t of ['pointerout', 'pointerleave', 'pointerover', 'pointerenter', 'pointermove', 'mouseout', 'mouseleave', 'mouseover', 'mouseenter', 'mousemove'])
+        \\  document.addEventListener(t, (e) => events.push(`${e.type}:${e.target.id || e.target.nodeName}:${e.movementX},${e.movementY}`), true);
+    ;
+    var main_ls: js.Local.Scope = undefined;
+    main.js.localScope(&main_ls);
+    defer main_ls.deinit();
+    _ = try main_ls.local.compileAndRun(record, null);
+    var child_ls: js.Local.Scope = undefined;
+    child.js.localScope(&child_ls);
+    defer child_ls.deinit();
+    _ = try child_ls.local.compileAndRun(record, null);
+
+    try triggerMouseMove(main, outer_rect.x + 1, outer_rect.y + 1, .{});
+    try triggerMouseMove(main, outer_rect.x + 3, outer_rect.y + 2, .{});
+    _ = try main_ls.local.compileAndRun("events.length = 0", null);
+
+    try triggerMouseMove(main, inner_point.x, inner_point.y, .{});
+    try expectEvents(&main_ls.local, "");
+    try expectEvents(&child_ls.local, "pointerover:inner:0,0,pointerenter:HTML:0,0,pointerenter:BODY:0,0,pointerenter:inner:0,0," ++
+        "mouseover:inner:0,0,mouseenter:HTML:0,0,mouseenter:BODY:0,0,mouseenter:inner:0,0,pointermove:inner:0,0,mousemove:inner:0,0");
+
+    _ = try child_ls.local.compileAndRun("events.length = 0", null);
+    try triggerMouseMove(main, inner_point.x + 2, inner_point.y + 1, .{});
+    try expectEvents(&child_ls.local, "pointermove:inner:2,1,mousemove:inner:2,1");
+    try expectEvents(&main_ls.local, "");
+
+    // The top-level renderer still has #outer hovered: no boundary event.
+    _ = try child_ls.local.compileAndRun("events.length = 0", null);
+    try triggerMouseMove(main, outer_rect.x + 5, outer_rect.y + 4, .{});
+    try expectEvents(&main_ls.local, "pointermove:outer:2,2,mousemove:outer:2,2");
+    try expectEvents(&child_ls.local, "");
+    try testing.expect(main.page.input_hover_target == outer);
+}
+
+fn expectEvents(local: *const js.Local, expected: []const u8) !void {
+    const got = try local.compileAndRun("events.join()", null);
+    const text = try got.toStringSliceWithAlloc(testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expectString(expected, text);
 }
 
 test "user_input: mouse blank iframe takes document focus" {

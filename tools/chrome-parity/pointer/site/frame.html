@@ -1,0 +1,22 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>frame</title>
+<style>body{margin:0;font:14px sans-serif} label{position:absolute;left:16px;top:20px;display:flex;gap:8px;align-items:center} input{width:24px;height:24px;margin:0}</style></head>
+<body><label><input type=checkbox id=cb><span>Verify you are human</span></label>
+<script>
+const rec = [];
+const t0 = performance.now();
+const F = ['clientX','clientY','screenX','screenY','movementX','movementY','offsetX','offsetY','layerX','layerY','pageX','pageY','x','y','button','buttons','detail','altKey','ctrlKey','metaKey','shiftKey','bubbles','cancelable','composed','defaultPrevented','eventPhase','isTrusted','pressure','tangentialPressure','width','height','tiltX','tiltY','twist','altitudeAngle','azimuthAngle','pointerId','pointerType','isPrimary'];
+const types = ['pointerover','pointerenter','mouseover','mouseenter','pointermove','mousemove','pointerrawupdate','pointerdown','mousedown','pointerup','mouseup','click','focus','focusin','pointerout','pointerleave','mouseout','mouseleave','gotpointercapture','lostpointercapture','selectstart','change','input'];
+for (const t of types) document.addEventListener(t, (e) => {
+  const r = { type: e.type, target: e.target && e.target.nodeName, dt: Math.round(e.timeStamp - t0), lat: Math.round((performance.now() - e.timeStamp) * 10) / 10 };
+  for (const f of F) if (f in e) r[f] = e[f];
+  r.ctor = e.constructor.name;
+  if (e.getCoalescedEvents) r.coalesced = e.getCoalescedEvents().length;
+  if (e.getPredictedEvents) r.predicted = e.getPredictedEvents().length;
+  r.related = e.relatedTarget ? e.relatedTarget.nodeName : null;
+  rec.push(r);
+  if (e.type === 'click') setTimeout(() => {
+    const tag = location.hash.slice(1) || 'x';
+    fetch('/result/' + tag, { method: 'POST', body: JSON.stringify(rec) }).then(() => { parent.postMessage('done', '*'); });
+  }, 600);
+}, true);
+</script></body></html>
