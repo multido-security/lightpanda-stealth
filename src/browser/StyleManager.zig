@@ -2202,6 +2202,15 @@ const Visibility = struct {
         if (priorities.get(.box) == 0) {
             p.box = Box.uaDefault(el.getTag());
         }
+        // An SVG element's display attribute presents the property: an author
+        // declaration below every rule, as Blink cascades it.
+        if (!p.author_display and el._namespace == .svg) {
+            if (el.getAttributeSafe(comptime .wrap("display"))) |value| {
+                p.display = Display.parse(value);
+                p.box = Box.parse(value) orelse p.box;
+                p.author_display = true;
+            }
+        }
         if (!p.author_display and matchesUaDisplayNoneRule(el, frame)) {
             p.display = .none;
         }

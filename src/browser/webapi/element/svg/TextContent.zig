@@ -132,11 +132,13 @@ fn fragments(self: *TextContent, frame: *Frame) []Fragment {
 fn layoutFragments(self: *TextContent, frame: *Frame) ![]Fragment {
     const arena = frame.local_arena;
     const preserve = self.preservesSpaces();
+    const sm: ?*StyleManager = if (self.asElement().ownerFrame(frame)) |owner| &owner._style_manager else null;
     var list: std.ArrayList(Fragment) = .empty;
     var prev_space = true;
     var walker = TreeWalker.FullExcludeSelf.init(self.asNode(), .{});
     while (walker.next()) |node| {
         const text_node = node.is(Node.CData.Text) orelse continue;
+        if (!rendersIn(node, self.asElement(), sm, frame)) continue;
         const raw = text_node.asCData()._data.str();
         const out = try arena.alloc(u8, raw.len);
         const source = try arena.alloc(u32, raw.len);
@@ -186,11 +188,13 @@ fn unscale(value: f64, scale: f32) f64 {
     return @as(f32, @floatCast(value)) / scale;
 }
 
-fn text(self: *TextContent, frame: *Frame) []const u8 {
-    const frags = self.fragments(frame);
-    var out: std.Io.Writer.Allocating = .init(frame.local_arena);
-    for (frags) |f| out.writer.writeAll(f.str) catch return "";
-    return out.written();
+/// The element's characters as the methods that count them see them: none
+/// without a layout object (see `laidOut`).
+fn renderedFragments(self: *TextContent, frame: *Frame) []Fragment {
+    if (!self.laidOut(frame)) {
+        return &.{};
+    }
+    return self.fragments(frame);
 }
 
 fn totalWidth(frags: []const Fragment) f64 {
@@ -283,14 +287,181 @@ pub fn objectBoundingBox(self: *TextContent, frame: *Frame) ?PathData.FloatRect 
     return bbox;
 }
 
-/// Whether the element has a layout box: without one there is no geometry.
+/// Whether Blink gives the element a layout object. Without one it has no
+/// characters: getNumberOfChars() and getComputedTextLength() are 0, the
+/// per-character methods throw and its box is empty. That is so off the
+/// document, in a template, in a document whose frame is gone (its iframe
+/// removed), and wherever a step up to the outermost <svg>
+/// can't hold the next (see `holds`), fails its conditional processing, or
+/// is display:none or display:contents, which Blink takes from a <g> only
+/// (keeping it as a hidden container, as it does <defs>) and lets a nested
+/// <svg> unbox.
 fn laidOut(self: *TextContent, frame: *Frame) bool {
     const element = self.asElement();
     if (element.asNode().isConnected() == false) {
         return false;
     }
     const owner = element.ownerFrame(frame) orelse return false;
-    return owner._style_manager.rendering(element) != .none;
+    if (owner.window._closed) {
+        return false;
+    }
+    const sm = &owner._style_manager;
+    if (sm.hasDisplayNone(element) or sm.hasDisplayContents(element) or !passesTests(element, frame)) {
+        return false;
+    }
+    var child = element;
+    while (true) {
+        const parent = child.parentElement() orelse return false;
+        if (parent._namespace != .svg or !holds(parent, child, frame)) {
+            return false;
+        }
+        if (isOutermostSvg(parent)) {
+            return passesTests(parent, frame) and !sm.hasDisplayContents(parent) and sm.rendering(parent) != .none;
+        }
+        if (!keepsBox(parent, sm, frame)) {
+            return false;
+        }
+        child = parent;
+    }
+}
+
+/// Whether Blink lays out the text of a node in `root`, its text root: each
+/// element between them is inline content its parent holds, with a box or a
+/// <tspan>'s display:contents.
+fn rendersIn(node: *Node, root: *Element, sm: ?*StyleManager, frame: *Frame) bool {
+    var child = node.parentElement() orelse return false;
+    while (child != root) {
+        const parent = child.parentElement() orelse return false;
+        if (child._namespace != .svg or parent._namespace != .svg or !holds(parent, child, frame)) {
+            return false;
+        }
+        if (sm) |s| if (!keepsBox(child, s, frame)) return false;
+        child = parent;
+    }
+    return true;
+}
+
+/// Whether an SVG element above a text content element lets it keep its
+/// box: it passes its conditional processing and isn't display:none or
+/// display:contents, except a <g> (a hidden container when display:none)
+/// and the nested <svg> and <tspan> that display:contents unboxes.
+fn keepsBox(element: *Element, sm: *StyleManager, frame: *Frame) bool {
+    if (!passesTests(element, frame)) {
+        return false;
+    }
+    if (isSvgElement(element, "g")) {
+        return true;
+    }
+    if (sm.hasDisplayNone(element)) {
+        return false;
+    }
+    if (sm.hasDisplayContents(element)) {
+        return isSvgElement(element, "svg") or isSvgElement(element, "tspan");
+    }
+    return true;
+}
+
+/// The SVG elements whose layout objects hold a <text>: Blink's containers.
+/// Shapes, gradients, filters, <image>, <use>, <foreignObject> and unknown
+/// elements lay none of their SVG children out.
+const text_holders = [_][]const u8{ "svg", "g", "a", "defs", "symbol", "switch", "clipPath", "mask", "pattern", "marker" };
+
+/// Whether Blink lays `child` out in `parent`, both SVG elements, as its
+/// LayoutObjectIsNeeded and the parent's IsChildAllowed decide. Inside text
+/// content an element is inline: a <tspan>, a <textPath> (in a <text> or an
+/// <a> only) or an <a> (not in an <a>). Outside it a <tspan> or <textPath>
+/// has no box, and a <text> needs a container. A <switch> holds its first
+/// SVG child that passes conditional processing, and no other.
+fn holds(parent: *Element, child: *Element, frame: *Frame) bool {
+    const name = child.getLocalName();
+    if (holdsInline(parent)) {
+        if (std.mem.eql(u8, name, "tspan")) return true;
+        if (std.mem.eql(u8, name, "textPath")) return isSvgElement(parent, "text") or isSvgElement(parent, "a");
+        if (std.mem.eql(u8, name, "a")) return !isSvgElement(parent, "a");
+        return false;
+    }
+    if (std.mem.eql(u8, name, "tspan") or std.mem.eql(u8, name, "textPath")) {
+        return false;
+    }
+    const held = inline for (text_holders) |holder| {
+        if (isSvgElement(parent, holder)) break true;
+    } else false;
+    if (!held) {
+        return false;
+    }
+    if (isSvgElement(parent, "switch")) {
+        return switchChoice(parent, frame) == child;
+    }
+    return true;
+}
+
+/// A <text>, <tspan> or <textPath>, or an <a> in one: an element whose
+/// layout object holds inline content.
+fn holdsInline(element: *Element) bool {
+    if (isTextContent(element)) return true;
+    if (!isSvgElement(element, "a")) return false;
+    const parent = element.parentElement() orelse return false;
+    return isTextContent(parent);
+}
+
+fn isTextContent(element: *Element) bool {
+    return isSvgElement(element, "text") or isSvgElement(element, "tspan") or isSvgElement(element, "textPath");
+}
+
+/// The child a <switch> renders: its first SVG child element that passes
+/// conditional processing, whatever its display.
+fn switchChoice(element: *Element, frame: *Frame) ?*Element {
+    var child = element.firstElementChild();
+    while (child) |c| : (child = c.nextElementSibling()) {
+        if (c._namespace == .svg and passesTests(c, frame)) return c;
+    }
+    return null;
+}
+
+/// An <svg> Blink lays out as a root: one whose parent isn't an SVG element,
+/// or is a <foreignObject>.
+fn isOutermostSvg(element: *Element) bool {
+    if (!isSvgElement(element, "svg")) return false;
+    const parent = element.parentElement() orelse return true;
+    return parent._namespace != .svg or isSvgElement(parent, "foreignObject");
+}
+
+fn isSvgElement(element: *Element, comptime name: []const u8) bool {
+    return element._namespace == .svg and std.mem.eql(u8, element.getLocalName(), name);
+}
+
+/// SVGTests: whether an element's requiredExtensions and systemLanguage let
+/// it render, as Blink evaluates them. requiredExtensions lists namespaces,
+/// of which Blink supports XHTML and MathML; empty, it fails.
+/// systemLanguage lists language tags, one of which must have the UA
+/// language's primary subtag. <symbol> and <marker> don't take the tests.
+fn passesTests(element: *Element, frame: *Frame) bool {
+    if (isSvgElement(element, "symbol") or isSvgElement(element, "marker")) {
+        return true;
+    }
+    if (element.getAttributeSafe(.wrap("requiredExtensions"))) |value| {
+        var tokens = std.mem.tokenizeAny(u8, value, " \t\r\n\x0c");
+        if (tokens.peek() == null) return false;
+        while (tokens.next()) |token| {
+            if (!std.mem.eql(u8, token, "http://www.w3.org/1999/xhtml") and !std.mem.eql(u8, token, "http://www.w3.org/1998/Math/MathML")) {
+                return false;
+            }
+        }
+    }
+    if (element.getAttributeSafe(.wrap("systemLanguage"))) |value| {
+        const languages = frame._session.browser.http_client.getLanguages();
+        const ua = primarySubtag(if (languages.len == 0) "en-US" else languages[0]);
+        var tags = std.mem.splitScalar(u8, value, ',');
+        while (tags.next()) |raw| {
+            const tag = std.mem.trim(u8, raw, " \t\r\n\x0c");
+            if (tag.len > 0 and std.ascii.eqlIgnoreCase(primarySubtag(tag), ua)) break;
+        } else return false;
+    }
+    return true;
+}
+
+fn primarySubtag(tag: []const u8) []const u8 {
+    return tag[0 .. std.mem.indexOfScalar(u8, tag, '-') orelse tag.len];
 }
 
 /// Where the first glyph sits on the baseline. A <tspan> or <textPath> without
@@ -387,11 +558,11 @@ fn getLengthAdjust(self: *TextContent, frame: *Frame) !*AnimatedEnumeration {
 }
 
 fn getNumberOfChars(self: *TextContent, frame: *Frame) u32 {
-    return text_measure.utf16Length(self.text(frame));
+    return unitCount(self.renderedFragments(frame));
 }
 
 fn getComputedTextLength(self: *TextContent, frame: *Frame) f64 {
-    return totalWidth(self.fragments(frame));
+    return totalWidth(self.renderedFragments(frame));
 }
 
 /// The advance of the characters (UTF-16 code units) charnum to
@@ -400,7 +571,7 @@ fn getComputedTextLength(self: *TextContent, frame: *Frame) f64 {
 /// by the factor. A glyph counts when any of its units is in range: either
 /// half of a surrogate pair, any character of a cluster, measures it whole.
 fn getSubStringLength(self: *TextContent, charnum: u32, nchars: u32, frame: *Frame) !f64 {
-    const frags = self.fragments(frame);
+    const frags = self.renderedFragments(frame);
     const total_units = unitCount(frags);
     if (charnum >= total_units) return boundError(charnum, total_units, frame);
 
@@ -529,13 +700,12 @@ fn scaledCharRect(self: *TextContent, frags: []const Fragment, char: Char, frame
     return .init(x * f.scale + @as(f32, @floatCast(span.start)), y * f.scale - ascent, @floatCast(span.end - span.start), ascent + descent);
 }
 
-/// The characters of a laid out element, or an IndexSizeError for a charnum
-/// past them. Null when it has no layout box: its geometry is all zeros.
-fn charFor(self: *TextContent, frags: []const Fragment, charnum: u32, frame: *Frame) !?Char {
+/// The character at charnum of an element's rendered fragments, or an
+/// IndexSizeError for a charnum past them: any, without a layout object.
+fn charFor(frags: []const Fragment, charnum: u32, frame: *Frame) !Char {
     const units = unitCount(frags);
     if (charnum >= units) return boundError(charnum, units, frame);
-    if (!self.laidOut(frame)) return null;
-    return charAt(frags, charnum);
+    return charAt(frags, charnum) orelse boundError(charnum, units, frame);
 }
 
 /// The character's cell in user units: from its start along the baseline
@@ -549,23 +719,20 @@ fn extentOf(self: *TextContent, frags: []const Fragment, char: Char, frame: *Fra
 }
 
 fn getExtentOfChar(self: *TextContent, charnum: u32, frame: *Frame) !*DOMRect {
-    const frags = self.fragments(frame);
-    const char = try self.charFor(frags, charnum, frame) orelse return DOMRect.create(.{}, frame._factory);
+    const frags = self.renderedFragments(frame);
+    const char = try charFor(frags, charnum, frame);
     const r = self.extentOf(frags, char, frame);
     return DOMRect.create(.{ .x = r.x, .y = r.y, .width = r.width, .height = r.height }, frame._factory);
 }
 
 /// Where the character starts (`.start`) or ends (`.end`) on the baseline.
 fn positionOfChar(self: *TextContent, charnum: u32, comptime edge: enum { start, end }, frame: *Frame) !*DOMPoint {
-    const frags = self.fragments(frame);
-    var x: f32 = 0;
-    var y: f32 = 0;
-    if (try self.charFor(frags, charnum, frame)) |char| {
-        const rect = self.scaledCharRect(frags, char, frame);
-        const inverse = 1 / char.frag.scale;
-        x = (if (edge == .start) rect.x else rect.right()) * inverse;
-        y = (rect.y + @as(f32, @floatCast(char.frag.run.ascent))) * inverse;
-    }
+    const frags = self.renderedFragments(frame);
+    const char = try charFor(frags, charnum, frame);
+    const rect = self.scaledCharRect(frags, char, frame);
+    const inverse = 1 / char.frag.scale;
+    const x = (if (edge == .start) rect.x else rect.right()) * inverse;
+    const y = (rect.y + @as(f32, @floatCast(char.frag.run.ascent))) * inverse;
     const point = try DOMPoint.create(x, y, 0, 1, frame.page);
     point._proto.restrict();
     return point;
@@ -581,8 +748,7 @@ fn getEndPositionOfChar(self: *TextContent, charnum: u32, frame: *Frame) !*DOMPo
 
 /// Glyphs are never rotated: the rotate attribute is not modelled.
 fn getRotationOfChar(self: *TextContent, charnum: u32, frame: *Frame) !f64 {
-    const frags = self.fragments(frame);
-    _ = try self.charFor(frags, charnum, frame);
+    _ = try charFor(self.renderedFragments(frame), charnum, frame);
     return 0;
 }
 
@@ -647,7 +813,7 @@ fn byteAtX(f: *const Fragment, x: f64) usize {
 /// end. Characters count as UTF-16 code units of the rendered text, which
 /// map back to the Text nodes they came from.
 fn selectSubString(self: *TextContent, charnum: u32, nchars: u32, frame: *Frame) !void {
-    const frags = self.fragments(frame);
+    const frags = self.renderedFragments(frame);
     const units = unitCount(frags);
     if (charnum >= units) return boundError(charnum, units, frame);
     const first = charAt(frags, charnum) orelse return;

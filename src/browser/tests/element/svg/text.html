@@ -303,6 +303,107 @@
 }
 </script>
 
+<svg id=layoutHost>
+  <text id=loRoot x=0 y=20>ab<tspan id=loContents style="display:contents">cd</tspan><tspan id=loNone style="display:none">ef</tspan><a style="display:contents"><tspan id=loAContents>gh</tspan></a></text>
+  <g style="display:none"><g><text id=loGNone x=0 y=20>ab</text></g></g>
+  <defs style="display:none"><text id=loDefsNone>ab</text></defs>
+  <a><tspan id=loATspan>ab</tspan></a>
+  <circle r=5><text id=loCircle>ab</text></circle>
+  <text><text id=loNested>ab</text></text>
+  <switch><desc>x</desc><text id=loSwitchLate>ab</text></switch>
+  <switch><g systemLanguage="xx"><text id=loSwitchSkipped>ab</text></g><text id=loSwitchChosen>ab</text></switch>
+  <text id=loLang systemLanguage="fr, en-GB">ab</text>
+  <text id=loLangFail systemLanguage="fr">ab</text>
+  <text id=loNoExtensions requiredExtensions="">ab</text>
+  <text id=loDisplayAttr display="none">ab</text>
+  <svg style="display:contents"><text id=loUnboxed>ab</text></svg>
+</svg>
+
+<script id=textLayoutObject>
+{
+  // Without a layout object Blink reports no characters: none to count or
+  // measure, and an IndexSizeError for any charnum.
+  const bound = 'The charnum provided (0) is greater than or equal to the maximum bound (0).';
+  const boxless = (t) => {
+    testing.expectEqual(0, t.getNumberOfChars());
+    testing.expectEqual(0, t.getComputedTextLength());
+    testing.expectError(bound, () => t.getExtentOfChar(0));
+    testing.expectError(bound, () => t.getSubStringLength(0, 1));
+    testing.expectError(bound, () => t.getStartPositionOfChar(0));
+    testing.expectError(bound, () => t.getEndPositionOfChar(0));
+    testing.expectError(bound, () => t.getRotationOfChar(0));
+    testing.expectError(bound, () => t.selectSubString(0, 1));
+    testing.expectEqual(-1, t.getCharNumAtPosition({ x: 1, y: 1 }));
+    testing.expectEqual(0, t.getBBox().width);
+  };
+  const boxed = (t) => {
+    testing.expectEqual(2, t.getNumberOfChars());
+    testing.expectEqual(true, t.getComputedTextLength() > 0);
+    testing.expectEqual(true, t.getExtentOfChar(0).width > 0);
+  };
+
+  // The challenge's pattern: measured in a hidden iframe's document, then
+  // measured again once the iframe is gone. The text is still connected, in
+  // a document without a frame, which lays nothing out.
+  const ns = 'http://www.w3.org/2000/svg';
+  const iframe = document.createElement('iframe');
+  iframe.style.visibility = 'hidden';
+  document.body.appendChild(iframe);
+  const inner = iframe.contentWindow.document;
+  const probe = inner.body.appendChild(inner.createElementNS(ns, 'svg')).appendChild(inner.createElementNS(ns, 'text'));
+  probe.style.transform = 'scale(1.000998)';
+  probe.textContent = '\u{1F600}';
+  testing.expectEqual(2, probe.getNumberOfChars());
+  testing.expectEqual(true, probe.getExtentOfChar('\u{1F600}').width > 0);
+  iframe.remove();
+  testing.expectEqual(true, probe.isConnected);
+  boxless(probe);
+  testing.expectEqual(0, probe.parentNode.getBBox().width);
+
+  const removed = document.createElementNS(ns, 'text');
+  removed.textContent = 'ab';
+  $('#layoutHost').appendChild(removed);
+  boxed(removed);
+  removed.remove();
+  boxless(removed);
+  const template = document.createElement('template');
+  template.innerHTML = '<svg><text>ab</text></svg>';
+  boxless(template.content.querySelector('text'));
+  const html = document.createElement('div');
+  document.body.appendChild(html);
+  html.appendChild(document.createElementNS(ns, 'text')).textContent = 'ab';
+  boxless(html.firstChild);
+  html.remove();
+
+  // display:none and display:contents take the box away, except from a <g>
+  // (a hidden container) and the nested <svg> and <tspan> they unbox, whose
+  // text a <tspan> leaves in its <text>.
+  boxed($('#loGNone'));
+  boxless($('#loDefsNone'));
+  boxed($('#loUnboxed'));
+  testing.expectEqual(4, $('#loRoot').getNumberOfChars());
+  testing.expectEqual(0, $('#loContents').getNumberOfChars());
+  testing.expectEqual(0, $('#loNone').getNumberOfChars());
+  testing.expectEqual(0, $('#loAContents').getNumberOfChars());
+  boxless($('#loDisplayAttr'));
+
+  // Inline content needs text around it, and a <text> a container.
+  boxless($('#loATspan'));
+  boxless($('#loCircle'));
+  boxless($('#loNested'));
+
+  // A <switch> renders its first SVG child that passes conditional
+  // processing; systemLanguage matches the UA language's primary subtag,
+  // and an empty requiredExtensions fails.
+  boxless($('#loSwitchLate'));
+  boxless($('#loSwitchSkipped'));
+  boxed($('#loSwitchChosen'));
+  boxed($('#loLang'));
+  boxless($('#loLangFail'));
+  boxless($('#loNoExtensions'));
+}
+</script>
+
 <script id=charGeometryScaled>
 {
   // Under a transform, the ends round to LayoutUnits in the scaled font, and
