@@ -108,6 +108,7 @@ pub fn init(url: []const u8, options: ?WorkerOptions, frame: *Frame) !*Worker {
         .frame_id = self._frame_id,
         .loader_id = self._loader_id,
         .resource_type = if (self._type == .module) .script else .worker,
+        .h2_priority = "u=4, i",
         .origin = frame.origin,
         .request_mode = .same_origin,
         .credentials_mode = .same_origin,

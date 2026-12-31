@@ -128,26 +128,32 @@ pub const CorsSettings = struct {
     credentials_mode: HttpClient.Request.CredentialsMode,
 };
 
+pub const CorsMode = enum { no_cors, anonymous, use_credentials };
+
+pub fn corsSettings(element: ?*Element, is_module: bool) CorsSettings {
+    return corsModeSettings(corsMode(element, is_module));
+}
+
 // Follows the "create a potential-CORS request"
 // (https://html.spec.whatwg.org/multipage/urls-and-fetching.html#create-a-potential-cors-request)
 // in order to properly set the request_mode and credentials_mode.
-pub fn corsSettings(element: ?*Element, is_module: bool) CorsSettings {
-    const mode: enum { no_cors, anonymous, use_credentials } = blk: {
-        const co = if (element) |e| e.getAttributeInterned("crossorigin") else null;
+pub fn corsMode(element: ?*Element, is_module: bool) CorsMode {
+    const co = if (element) |e| e.getAttributeInterned("crossorigin") else null;
 
-        const value = co orelse {
-            // Missing-value default: No CORS for classic scripts, Anonymous for modules.
-            break :blk if (is_module) .anonymous else .no_cors;
-        };
-
-        if (std.ascii.eqlIgnoreCase(value, "use-credentials")) {
-            break :blk .use_credentials;
-        }
-
-        // Empty-value and invalid-value defaults are both Anonymous.
-        break :blk .anonymous;
+    const value = co orelse {
+        // Missing-value default: No CORS for classic scripts, Anonymous for modules.
+        return if (is_module) .anonymous else .no_cors;
     };
 
+    if (std.ascii.eqlIgnoreCase(value, "use-credentials")) {
+        return .use_credentials;
+    }
+
+    // Empty-value and invalid-value defaults are both Anonymous.
+    return .anonymous;
+}
+
+pub fn corsModeSettings(mode: CorsMode) CorsSettings {
     return switch (mode) {
         .no_cors => .{ .request_mode = .no_cors, .credentials_mode = .include },
         .anonymous => .{ .request_mode = .cors, .credentials_mode = .same_origin },
@@ -155,12 +161,38 @@ pub fn corsSettings(element: ?*Element, is_module: bool) CorsSettings {
     };
 }
 
+// The Priority Blink gives a classic script the parser waits for. An async or
+// defer one gets the default, which goes without saying, unless it has
+// fetchpriority=high.
+pub const blocking_priority = "u=1";
+
+pub const PreloadHint = union(enum) {
+    // <link rel=preload as=script>
+    link: *Element.Html,
+    // a <script src> the prescan came across
+    prescan: struct {
+        cors: CorsMode = .no_cors,
+        h2_priority: ?[]const u8 = null,
+    },
+};
+
 // Returns true when a fetch was started: the link's load/error event fires
 // when the fetch settles. false (duplicate hint) = no event will fire.
-// element is null when the hint came from the prescan rather than a <link>.
-pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const u8) !bool {
-    if (self.preloaded_scripts.contains(url)) {
-        return false;
+pub fn preloadScript(self: *ScriptManager, url: []const u8, hint: PreloadHint) !bool {
+    if (self.preloaded_scripts.getPtr(url)) |entry| {
+        // A <link rel=preload> the prescan got to first.
+        const script = switch (entry.state) {
+            .loading, .failed => |script| script,
+            .done => return false,
+        };
+        if (hint != .link or script.hint_element != null) {
+            return false;
+        }
+        script.hint_element = hint.link;
+        if (entry.state == .failed) {
+            script.queueHintEvent(.@"error");
+        }
+        return true;
     }
 
     const frame = self.frame;
@@ -178,7 +210,10 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
         .complete = false,
         .source = .{ .remote = .empty },
         .extra = .preload,
-        .hint_element = element,
+        .hint_element = switch (hint) {
+            .link => |link| link,
+            .prescan => null,
+        },
     };
 
     try self.preloaded_scripts.putNoClobber(self.base.allocator, owned_url, .{ .state = .{ .loading = script } });
@@ -188,7 +223,10 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
         log.debug(.http, "script queue", .{ .url = owned_url, .ctx = "preload" });
     }
 
-    const settings = corsSettings(if (element) |e| e.asElement() else null, false);
+    const settings: CorsSettings, const h2_priority: ?[]const u8 = switch (hint) {
+        .link => |link| .{ corsSettings(link.asElement(), false), blocking_priority },
+        .prescan => |found| .{ corsModeSettings(found.cors), found.h2_priority },
+    };
 
     try frame.makeRequest(.{
         .ctx = script,
@@ -198,6 +236,7 @@ pub fn preloadScript(self: *ScriptManager, element: ?*Element.Html, url: []const
         .resource_type = .script,
         .request_mode = settings.request_mode,
         .credentials_mode = settings.credentials_mode,
+        .h2_priority = h2_priority,
         .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
         .header_callback = Script.headerCallback,
         .data_callback = Script.dataCallback,
@@ -416,6 +455,7 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
                     .resource_type = .script,
                     .request_mode = settings.request_mode,
                     .credentials_mode = settings.credentials_mode,
+                    .h2_priority = blocking_priority,
                     .shutdown_callback = HttpClient.noopShutdown, // syncRequest installs its own
                 }, &frame._http_owner);
                 {
@@ -468,6 +508,12 @@ pub fn addFromElement(self: *ScriptManager, comptime from_parser: bool, script_e
             .resource_type = .script,
             .request_mode = settings.request_mode,
             .credentials_mode = settings.credentials_mode,
+            .h2_priority = if (kind == .module)
+                ScriptManagerBase.module_priority
+            else if (std.ascii.eqlIgnoreCase(element.getAttributeSafe(.wrap("fetchpriority")) orelse "", "high"))
+                blocking_priority
+            else
+                null,
             .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
             .header_callback = Script.headerCallback,
             .data_callback = Script.dataCallback,
@@ -752,7 +798,7 @@ test "ScriptManager: preload whose submit fails synchronously releases its arena
 
     const url = "http://127.0.0.1:9582/fails-at-submit.js";
     // A fetch was started (and failed), so the hint's error event fires.
-    try testing.expectEqual(true, try sm.preloadScript(null, url));
+    try testing.expectEqual(true, try sm.preloadScript(url, .{ .prescan = .{} }));
     // The failed entry stays for a <script> to consume; reset() frees it.
     try testing.expect(sm.preloaded_scripts.getPtr(url).?.state == .failed);
 }

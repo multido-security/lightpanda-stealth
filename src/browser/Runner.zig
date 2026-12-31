@@ -184,7 +184,7 @@ fn _wait(self: *Runner, comptime is_cdp: bool, timeout_ms: u32, conditions: []Wa
             return .timeout;
         }
         if (next_ms > 0) {
-            io.sleep(.fromMilliseconds(@intCast(next_ms)), .awake) catch {};
+            self.http_client.sleep(next_ms);
         }
     }
 }
@@ -209,7 +209,7 @@ pub fn idleMs(self: *Runner, cap_ms: u32) u32 {
 }
 
 pub fn idleSleep(self: *Runner, cap_ms: u32) void {
-    lp.io.sleep(.fromMilliseconds(self.idleMs(cap_ms)), .awake) catch {};
+    self.http_client.sleep(self.idleMs(cap_ms));
 }
 
 pub fn tick(self: *Runner, timeout_ms: u32, conditions: []WaitCondition) !TickResult {
@@ -399,7 +399,7 @@ pub fn waitForSelector(self: *Runner, frame_id: u32, input: [:0]const u8, timeou
             .done => self.idleSleep(@min(timeout_ms - elapsed, 50)),
             .ok => |recommended_sleep_ms| {
                 if (recommended_sleep_ms > 0) {
-                    lp.io.sleep(.fromMilliseconds(@intCast(recommended_sleep_ms)), .awake) catch {};
+                    self.http_client.sleep(recommended_sleep_ms);
                 }
             },
         }
@@ -476,7 +476,7 @@ pub fn waitForScript(self: *Runner, frame_id: u32, src: [:0]const u8, timeout_ms
             .done => self.idleSleep(@min(timeout_ms - elapsed, 50)),
             .ok => |recommended_sleep_ms| {
                 if (recommended_sleep_ms > 0) {
-                    lp.io.sleep(.fromMilliseconds(@intCast(recommended_sleep_ms)), .awake) catch {};
+                    self.http_client.sleep(recommended_sleep_ms);
                 }
             },
         }

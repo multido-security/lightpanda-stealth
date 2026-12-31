@@ -135,6 +135,13 @@ fn submit(request: *Request, body: ?[]const u8, sink: Sink, exec: *const Executi
         .method = request._method,
         .body = body,
         .resource_type = .fetch,
+        .h2_priority = if (request._priority == .low) "i" else null,
+        .cache_mode = switch (request._cache) {
+            .@"no-store" => .no_store,
+            .reload => .reload,
+            .@"no-cache" => .no_cache,
+            .default, .@"force-cache", .@"only-if-cached" => .default,
+        },
         .credentials_mode = switch (request._credentials) {
             .omit => .omit,
             .@"same-origin" => .same_origin,

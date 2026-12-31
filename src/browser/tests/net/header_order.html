@@ -33,3 +33,38 @@
     ].join(), get.join());
   });
 </script>
+
+<!-- What Chrome 155 sends for each cache mode, captured the same way. -->
+<script id=cache_mode type=module>
+  const state = await testing.async();
+  const sent = async (opts) => {
+    const text = await (await fetch('/echo_headers', opts)).text();
+    return text.trim().split('\n').map((l) => l.trim())
+      .filter((l) => !/^(host|connection|cookie|referer|sec-[a-z-]+|user-agent|accept-language|accept|origin):/i.test(l)).join('|');
+  };
+  const cond = {'if-none-match': '"e"'};
+  const got = {
+    default: await sent({}),
+    no_store: await sent({cache: 'no-store'}),
+    reload: await sent({cache: 'reload'}),
+    no_cache: await sent({cache: 'no-cache'}),
+    force_cache: await sent({cache: 'force-cache'}),
+    conditional: await sent({headers: cond}),
+    conditional_no_store: await sent({cache: 'no-store', headers: cond}),
+    own: await sent({cache: 'no-store', headers: {'cache-control': 'max-age=7'}}),
+    range: await sent({headers: {range: 'bytes=0-1'}}),
+  };
+  state.resolve();
+  await state.done(() => {
+    const encoding = 'Accept-Encoding: gzip, deflate, br, zstd';
+    testing.expectEqual(encoding, got.default);
+    testing.expectEqual('Pragma: no-cache|Cache-Control: no-cache|' + encoding, got.no_store);
+    testing.expectEqual('Pragma: no-cache|Cache-Control: no-cache|' + encoding, got.reload);
+    testing.expectEqual('Cache-Control: max-age=0|' + encoding, got.no_cache);
+    testing.expectEqual(encoding, got.force_cache);
+    testing.expectEqual('Cache-Control: max-age=0|if-none-match: "e"|' + encoding, got.conditional);
+    testing.expectEqual('Pragma: no-cache|Cache-Control: no-cache|if-none-match: "e"|' + encoding, got.conditional_no_store);
+    testing.expectEqual('Pragma: no-cache|Cache-Control: max-age=7|' + encoding, got.own);
+    testing.expectEqual('Accept-Encoding: identity|Range: bytes=0-1', got.range);
+  });
+</script>

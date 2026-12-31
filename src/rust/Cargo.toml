@@ -4,7 +4,7 @@
 # consumes.
 [workspace]
 resolver = "2"
-members = ["ffi", "hint", "html5ever", "render", "webaudio"]
+members = ["ffi", "hint", "html5ever", "image", "render", "webaudio"]
 
 # Debug builds keep our own crates unoptimized but optimize dependencies
 # (parley/tiny-skia/png are 10x slower when not optimized).

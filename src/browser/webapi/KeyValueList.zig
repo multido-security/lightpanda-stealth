@@ -39,6 +39,8 @@ const Normalizer = *const fn (Allocator, []const u8) Allocator.Error![]const u8;
 pub const Entry = struct {
     name: String,
     value: String,
+    /// The name as it was given, when a normalizer changed it.
+    given_name: ?[]const u8 = null,
 
     pub fn format(self: Entry, writer: *std.Io.Writer) !void {
         return writer.print("{f}: {f}", .{ self.name, self.value });
@@ -58,6 +60,9 @@ pub fn copy(arena: Allocator, original: KeyValueList) !KeyValueList {
     try list.ensureTotalCapacity(arena, original.len());
     for (original._entries.items) |entry| {
         try list.appendAssumeCapacity(arena, entry.name.str(), entry.value.str());
+        if (entry.given_name) |given| {
+            list._entries.items[list._entries.items.len - 1].given_name = try arena.dupe(u8, given);
+        }
     }
     return list;
 }
@@ -84,6 +89,7 @@ pub fn fromJsObject(arena: Allocator, js_obj: js.Object, comptime normalizer: ?N
         list._entries.appendAssumeCapacity(.{
             .name = try String.init(arena, normalized, .{}),
             .value = try kv.value.toSSOWithAlloc(arena),
+            .given_name = if (std.mem.eql(u8, normalized, name)) null else try arena.dupe(u8, name),
         });
     }
 
@@ -109,6 +115,7 @@ pub fn fromArray(arena: Allocator, kvs: []const [2][]const u8, comptime normaliz
         list._entries.appendAssumeCapacity(.{
             .name = try String.init(arena, normalized, .{}),
             .value = try String.init(arena, pair[1], .{}),
+            .given_name = if (std.mem.eql(u8, normalized, pair[0])) null else try arena.dupe(u8, pair[0]),
         });
     }
     return list;

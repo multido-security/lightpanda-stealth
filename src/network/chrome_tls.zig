@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-//! Makes the TLS ClientHello match desktop Chrome's. Chrome and Lightpanda
+//! Makes the TLS ClientHello, and how a connection ends, match desktop Chrome's. Chrome and Lightpanda
 //! both use BoringSSL, so this is a matter of configuring it the way Chrome's
 //! net/socket/ssl_client_socket_impl.cc does: GREASE, a shuffled extension
 //! order, Chrome's cipher suites, groups (with the X25519MLKEM768 hybrid) and
@@ -98,6 +98,8 @@ const trust_anchor_ids = blk: {
 pub const Opts = struct {
     // False when --http-curves chose the groups.
     set_curves: bool = true,
+    // Whether the connection offers HTTP/2: a WebSocket's doesn't.
+    h2: bool = true,
 };
 
 /// Configures a fresh SSL_CTX (from CURLOPT_SSL_CTX_FUNCTION, which libcurl
@@ -120,19 +122,28 @@ pub fn apply(ctx: *crypto.SSL_CTX, opts: Opts) bool {
     crypto.SSL_CTX_enable_signed_cert_timestamps(ctx);
     // Fails only if already registered (a reused SSL_CTX): harmless.
     _ = crypto.SSL_CTX_add_cert_compression_alg(ctx, TLSEXT_cert_compression_brotli, null, decompressBrotli);
-    crypto.SSL_CTX_set_info_callback(ctx, infoCallback);
+    crypto.SSL_CTX_set_info_callback(ctx, if (opts.h2) &InfoCallback(true).call else &InfoCallback(false).call);
+    // Chrome closes the socket without a close_notify.
+    crypto.SSL_CTX_set_quiet_shutdown(ctx, 1);
     return true;
 }
 
 // The per-connection part: BoringSSL calls this at the start of the handshake,
 // before it builds the ClientHello.
-fn infoCallback(ssl: ?*const crypto.SSL, @"type": c_int, _: c_int) callconv(.c) void {
-    if (@"type" != crypto.SSL_CB_HANDSHAKE_START) return;
-    const s: *crypto.SSL = @constCast(ssl orelse return);
-    // ALPS (application_settings), with the codepoint current Chrome uses.
-    crypto.SSL_set_alps_use_new_codepoint(s, 1);
-    _ = crypto.SSL_add_application_settings(s, "h2", 2, null, 0);
-    crypto.SSL_set_enable_ech_grease(s, 1);
+fn InfoCallback(comptime h2: bool) type {
+    return struct {
+        fn call(ssl: ?*const crypto.SSL, @"type": c_int, _: c_int) callconv(.c) void {
+            if (@"type" != crypto.SSL_CB_HANDSHAKE_START) return;
+            const s: *crypto.SSL = @constCast(ssl orelse return);
+            if (h2) {
+                // ALPS (application_settings), with the codepoint current
+                // Chrome uses.
+                crypto.SSL_set_alps_use_new_codepoint(s, 1);
+                _ = crypto.SSL_add_application_settings(s, "h2", 2, null, 0);
+            }
+            crypto.SSL_set_enable_ech_grease(s, 1);
+        }
+    };
 }
 
 fn decompressBrotli(_: ?*crypto.SSL, out: *?*crypto.CRYPTO_BUFFER, uncompressed_len: usize, in: [*]const u8, in_len: usize) callconv(.c) c_int {

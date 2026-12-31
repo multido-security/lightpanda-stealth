@@ -230,6 +230,7 @@ const CurlOption = enum(c.CURLoption) {
     suppress_connect_headers = c.CURLOPT_SUPPRESS_CONNECT_HEADERS,
     forbid_reuse = c.CURLOPT_FORBID_REUSE,
     pipewait = c.CURLOPT_PIPEWAIT,
+    fresh_connect = c.CURLOPT_FRESH_CONNECT,
     upload = c.CURLOPT_UPLOAD,
     opensocket_function = c.CURLOPT_OPENSOCKETFUNCTION,
     opensocket_data = c.CURLOPT_OPENSOCKETDATA,
@@ -239,6 +240,11 @@ const CurlOption = enum(c.CURLoption) {
     connect_to = c.CURLOPT_CONNECT_TO,
     share = c.CURLOPT_SHARE,
     resolve = c.CURLOPT_RESOLVE,
+    tcp_keepalive = c.CURLOPT_TCP_KEEPALIVE,
+    tcp_keepidle = c.CURLOPT_TCP_KEEPIDLE,
+    tcp_keepintvl = c.CURLOPT_TCP_KEEPINTVL,
+    maxage_conn = c.CURLOPT_MAXAGE_CONN,
+    upload_buffersize = c.CURLOPT_UPLOAD_BUFFERSIZE,
 };
 
 pub const CurlHttpVersion = enum(c_long) {
@@ -628,11 +634,13 @@ pub fn curl_easy_setopt(easy: *Curl, comptime option: CurlOption, value: anytype
         .upload,
         .http_get,
         .pipewait,
+        .fresh_connect,
         .no_body,
         .forbid_reuse,
         .suppress_connect_headers,
         .ssl_verify_peer,
         .proxy_ssl_verify_peer,
+        .tcp_keepalive,
         => @as(c_long, @intFromBool(value)),
 
         // VERIFYHOST expects 0 or 2 (since 7.66.0, 1 is treated the same as 2).
@@ -646,6 +654,10 @@ pub fn curl_easy_setopt(easy: *Curl, comptime option: CurlOption, value: anytype
         .follow_location,
         .post_field_size,
         .connect_only,
+        .tcp_keepidle,
+        .tcp_keepintvl,
+        .maxage_conn,
+        .upload_buffersize,
         => @as(c_long, @intCast(value)),
 
         .url,
@@ -868,6 +880,30 @@ pub fn curl_multi_poll(
     try errorMCheck(c.curl_multi_poll(multi, raw_fds, @intCast(extra_fds.len), timeout_ms, numfds));
 }
 
+// Ours, not libcurl's: build_tools/patch_http2.zig adds them to
+// lib/conncache.c.
+extern fn lp_share_serve_idle(multi: *CurlM, share: *CurlSH) void;
+extern fn lp_share_idle_fds(multi: *CurlM, share: *CurlSH, fds: [*]CurlWaitFd, cap: c_uint) c_uint;
+extern fn lp_easy_conn_is_lone(easy: *Curl) c_int;
+
+// Reads what the server sent on the share's HTTP/2 connections that no
+// transfer is using, answers it, and closes the ones the server is done with.
+pub fn shareServeIdle(multi: *CurlM, share: *CurlSH) void {
+    lp_share_serve_idle(multi, share);
+}
+
+// Those connections' sockets, to wait on for shareServeIdle. Returns the
+// part of `fds` it filled.
+pub fn shareIdleFds(multi: *CurlM, share: *CurlSH, fds: []CurlWaitFd) []CurlWaitFd {
+    return fds[0..lp_share_idle_fds(multi, share, fds.ptr, @intCast(fds.len))];
+}
+
+// Whether the transfer has started on a connection of its own (it isn't
+// HTTP/2's, as far as is known), and there's no other to the same server.
+pub fn easyConnIsLone(easy: *Curl) bool {
+    return lp_easy_conn_is_lone(easy) != 0;
+}
+
 // Thread-safe wakeup for a curl_multi_poll sleeping on another thread.
 // Per libcurl docs: "This function can be called from any thread, and it
 // wakes up a sleeping curl_multi_poll call that is currently (or will be)
@@ -952,15 +988,31 @@ pub const WsFrameType = enum {
     }
 };
 
+/// The first frame of a permessage-deflate message (RSV1), and the ones that
+/// continue it. A flag of ours: see build_tools/patch_http2.zig.
+const ws_deflated: c_uint = 1 << 7;
+
+pub const WsFrameOpts = struct {
+    /// Another frame of the same message follows.
+    more: bool = false,
+    deflated: bool = false,
+};
+
 pub const WsFrameMeta = struct {
     frame_type: WsFrameType,
+    opts: WsFrameOpts,
     offset: usize,
     bytes_left: usize,
     len: usize,
 
     fn from(frame: *const c.curl_ws_frame) WsFrameMeta {
+        const flags: c_uint = @bitCast(frame.flags);
         return .{
             .frame_type = WsFrameType.fromFlags(frame.flags),
+            .opts = .{
+                .more = flags & c.CURLWS_CONT != 0,
+                .deflated = flags & ws_deflated != 0,
+            },
             .offset = @intCast(frame.offset),
             .bytes_left = @intCast(frame.bytesleft),
             .len = if (frame.len < 0)
@@ -992,6 +1044,9 @@ pub fn curl_ws_meta(easy: *Curl) ?WsFrameMeta {
     return WsFrameMeta.from(ptr);
 }
 
-pub fn curl_ws_start_frame(easy: *Curl, frame_type: WsFrameType, size: CurlOffT) Error!void {
-    try errorCheck(c.curl_ws_start_frame(easy, frame_type.toInt(), size));
+pub fn curl_ws_start_frame(easy: *Curl, frame_type: WsFrameType, size: CurlOffT, opts: WsFrameOpts) Error!void {
+    var flags = frame_type.toInt();
+    if (opts.more) flags |= c.CURLWS_CONT;
+    if (opts.deflated) flags |= ws_deflated;
+    try errorCheck(c.curl_ws_start_frame(easy, flags, size));
 }

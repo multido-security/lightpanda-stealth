@@ -17,8 +17,9 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 // A preload scanner: a lightweight tokenizer-only pass over a document that
-// reports fetchable script resources, so downloads can start before the tree
-// builder (which stalls on every blocking <script src>) reaches them. Purely
+// reports fetchable scripts, stylesheets and images, so downloads can start
+// before the tree builder (which stalls on every blocking <script src>)
+// reaches them, and in document order, as Chrome's do. Purely
 // a hint source — it builds no tree and a wrong guess only costs a fetch.
 // Same idea as Servo's dom/servoparser/prefetch.rs.
 
@@ -37,17 +38,55 @@ use html5ever::{local_name, ns, Attribute, LocalName};
 const KIND_SCRIPT: u32 = 0;
 const KIND_MODULE: u32 = 1;
 const KIND_BASE: u32 = 2;
+// An async or defer classic script.
+const KIND_DEFERRED_SCRIPT: u32 = 3;
+const KIND_STYLESHEET: u32 = 4;
+const KIND_IMAGE: u32 = 5;
+const KIND_SMALL_IMAGE: u32 = 6;
+// <link rel=preload>s, by their "as".
+const KIND_PRELOAD_SCRIPT: u32 = 7;
+const KIND_PRELOAD_STYLESHEET: u32 = 8;
+const KIND_PRELOAD_IMAGE: u32 = 9;
 
-pub type PrescanCallback =
-    extern "C" fn(ctx: *mut c_void, kind: u32, url: *const c_uchar, url_len: usize);
+// Keep in sync with PrescanCors in src/browser/parser/html5ever.zig.
+const CORS_NONE: u32 = 0;
+const CORS_ANONYMOUS: u32 = 1;
+const CORS_USE_CREDENTIALS: u32 = 2;
+
+// Keep in sync with PrescanPriority in src/browser/parser/html5ever.zig.
+const PRIORITY_AUTO: u32 = 0;
+const PRIORITY_HIGH: u32 = 1;
+const PRIORITY_LOW: u32 = 2;
+
+// A string attribute, empty when it isn't there.
+#[repr(C)]
+pub struct PrescanStr {
+    ptr: *const c_uchar,
+    len: usize,
+}
+
+// Keep in sync with PrescanFound in src/browser/parser/html5ever.zig.
+#[repr(C)]
+pub struct PrescanFound {
+    kind: u32,
+    cors: u32,
+    priority: u32,
+    url: PrescanStr,
+    media: PrescanStr,
+    srcset: PrescanStr,
+}
+
+pub type PrescanCallback = extern "C" fn(ctx: *mut c_void, found: *const PrescanFound);
 
 struct PrescanSink {
     ctx: *mut c_void,
     callback: PrescanCallback,
     // Only the first <base href> counts, per spec.
     base_seen: Cell<bool>,
-    // Scripts inside <template> are inert until cloned; don't fetch them.
+    // Resources inside <template> are inert until cloned; don't fetch them.
     template_depth: Cell<u32>,
+    // A <picture>'s <source>s decide what its <img> loads.
+    picture_depth: Cell<u32>,
 }
 
 impl PrescanSink {
@@ -57,8 +96,85 @@ impl PrescanSink {
             .find(|a| a.name.ns == ns!() && a.name.local == *name)
     }
 
-    fn emit(&self, kind: u32, url: &str) {
-        (self.callback)(self.ctx, kind, url.as_ptr(), url.len());
+    fn string(tag: &Tag, name: &LocalName) -> PrescanStr {
+        let value = Self::attr(tag, name).map_or("", |a| &*a.value);
+        PrescanStr {
+            ptr: value.as_ptr(),
+            len: value.len(),
+        }
+    }
+
+    // What the tag's attribute `name` points to.
+    fn emit(&self, kind: u32, tag: &Tag, name: &LocalName) {
+        let found = PrescanFound {
+            kind,
+            cors: Self::cors(tag),
+            priority: match Self::attr(tag, &local_name!("fetchpriority")) {
+                Some(a) if a.value.eq_ignore_ascii_case("high") => PRIORITY_HIGH,
+                Some(a) if a.value.eq_ignore_ascii_case("low") => PRIORITY_LOW,
+                _ => PRIORITY_AUTO,
+            },
+            url: Self::string(tag, name),
+            media: Self::string(tag, &local_name!("media")),
+            srcset: Self::string(tag, &local_name!("srcset")),
+        };
+        if found.url.len > 0 || found.srcset.len > 0 {
+            (self.callback)(self.ctx, &found);
+        }
+    }
+
+    fn cors(tag: &Tag) -> u32 {
+        match Self::attr(tag, &local_name!("crossorigin")) {
+            None => CORS_NONE,
+            Some(a) if a.value.eq_ignore_ascii_case("use-credentials") => CORS_USE_CREDENTIALS,
+            Some(_) => CORS_ANONYMOUS,
+        }
+    }
+
+    // Mirrors Link.linkAddedCallback.
+    fn scan_link(&self, tag: &Tag) {
+        let Some(rel) = Self::attr(tag, &local_name!("rel")) else {
+            return;
+        };
+        let as_ = Self::attr(tag, &local_name!("as")).map_or("", |a| &*a.value);
+        let kind = match &*rel.value {
+            "stylesheet" if Self::attr(tag, &local_name!("disabled")).is_none() => KIND_STYLESHEET,
+            "preload" if as_.eq_ignore_ascii_case("script") => KIND_PRELOAD_SCRIPT,
+            "preload" if as_.eq_ignore_ascii_case("style") => KIND_PRELOAD_STYLESHEET,
+            "preload"
+                if as_.eq_ignore_ascii_case("image")
+                    && Self::attr(tag, &local_name!("crossorigin")).is_none()
+                    && Self::attr(tag, &local_name!("imagesrcset")).is_none() =>
+            {
+                KIND_PRELOAD_IMAGE
+            }
+            "modulepreload" if as_.is_empty() || as_.eq_ignore_ascii_case("script") => KIND_MODULE,
+            _ => return,
+        };
+        self.emit(kind, tag, &local_name!("href"));
+    }
+
+    fn scan_img(&self, tag: &Tag) {
+        // Only when the tag alone decides, and the request is a plain one.
+        if self.picture_depth.get() > 0 || Self::attr(tag, &local_name!("crossorigin")).is_some() {
+            return;
+        }
+        if let Some(loading) = Self::attr(tag, &local_name!("loading")) {
+            if loading.value.eq_ignore_ascii_case("lazy") {
+                return;
+            }
+        }
+        let size = |name| Self::attr(tag, name).and_then(|a| a.value.trim().parse::<u64>().ok());
+        // Keep in sync with resource_load.isSmallImage.
+        let small = match (size(&local_name!("width")), size(&local_name!("height"))) {
+            (Some(w), Some(h)) => w.saturating_mul(h) <= 10_000,
+            _ => false,
+        };
+        self.emit(
+            if small { KIND_SMALL_IMAGE } else { KIND_IMAGE },
+            tag,
+            &local_name!("src"),
+        );
     }
 
     fn scan_script(&self, tag: &Tag) {
@@ -67,21 +183,22 @@ impl PrescanSink {
         if Self::attr(tag, &local_name!("nomodule")).is_some() {
             return;
         }
-        let Some(src) = Self::attr(tag, &local_name!("src")) else {
-            return;
+        let classic = if Self::attr(tag, &local_name!("async")).is_some()
+            || Self::attr(tag, &local_name!("defer")).is_some()
+        {
+            KIND_DEFERRED_SCRIPT
+        } else {
+            KIND_SCRIPT
         };
-        if src.value.is_empty() {
-            return;
-        }
         let kind = match Self::attr(tag, &local_name!("type")) {
-            None => KIND_SCRIPT,
+            None => classic,
             Some(attr) => {
                 let t: &str = &attr.value;
                 if t.is_empty()
                     || t.eq_ignore_ascii_case("application/javascript")
                     || t.eq_ignore_ascii_case("text/javascript")
                 {
-                    KIND_SCRIPT
+                    classic
                 } else if t.eq_ignore_ascii_case("module") {
                     KIND_MODULE
                 } else {
@@ -89,7 +206,7 @@ impl PrescanSink {
                 }
             }
         };
-        self.emit(kind, &src.value);
+        self.emit(kind, tag, &local_name!("src"));
     }
 }
 
@@ -106,6 +223,10 @@ impl TokenSink for PrescanSink {
                 let depth = self.template_depth.get();
                 self.template_depth.set(depth.saturating_sub(1));
             }
+            if tag.name == local_name!("picture") {
+                let depth = self.picture_depth.get();
+                self.picture_depth.set(depth.saturating_sub(1));
+            }
             return TokenSinkResult::Continue;
         }
 
@@ -120,15 +241,29 @@ impl TokenSink for PrescanSink {
         }
         if tag.name == local_name!("base") {
             if !self.base_seen.get() {
-                if let Some(href) = Self::attr(&tag, &local_name!("href")) {
+                if Self::attr(&tag, &local_name!("href")).is_some() {
                     self.base_seen.set(true);
-                    self.emit(KIND_BASE, &href.value);
+                    self.emit(KIND_BASE, &tag, &local_name!("href"));
                 }
             }
             return TokenSinkResult::Continue;
         }
         if tag.name == local_name!("template") {
             self.template_depth.set(self.template_depth.get() + 1);
+            return TokenSinkResult::Continue;
+        }
+        if tag.name == local_name!("picture") {
+            self.picture_depth.set(self.picture_depth.get() + 1);
+            return TokenSinkResult::Continue;
+        }
+        if tag.name == local_name!("link") || tag.name == local_name!("img") {
+            if self.template_depth.get() == 0 {
+                if tag.name == local_name!("link") {
+                    self.scan_link(&tag);
+                } else {
+                    self.scan_img(&tag);
+                }
+            }
             return TokenSinkResult::Continue;
         }
         // The remaining raw-text/rcdata elements: their content must not be
@@ -155,9 +290,9 @@ impl TokenSink for PrescanSink {
     }
 }
 
-/// Tokenize the (fully buffered) document and report each fetchable script
-/// resource through `callback`: raw (unresolved) src values for classic and
-/// module scripts, plus the first <base href> so the caller can resolve
+/// Tokenize the (fully buffered) document and report each fetchable resource
+/// through `callback`: raw (unresolved) URLs of scripts, stylesheets and
+/// images, plus the first <base href> so the caller can resolve
 /// subsequent URLs the way the real parse will.
 #[no_mangle]
 pub extern "C" fn html5ever_prescan(
@@ -190,6 +325,7 @@ pub extern "C" fn html5ever_prescan(
             callback,
             base_seen: Cell::new(false),
             template_depth: Cell::new(0),
+            picture_depth: Cell::new(0),
         };
         let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
         let queue = BufferQueue::default();

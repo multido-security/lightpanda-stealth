@@ -281,7 +281,7 @@ fn selectSource(self: *Image, frame: *Frame) []const u8 {
 // Picks the candidate with the smallest density that is still >= 1, falling
 // back to the densest one. `sizes` isn't parsed: a width descriptor is always
 // measured against the full viewport width (the 100vw default).
-fn pickCandidate(srcset: []const u8, src: []const u8, viewport_width: u32) ?[]const u8 {
+pub fn pickCandidate(srcset: []const u8, src: []const u8, viewport_width: u32) ?[]const u8 {
     var best: ?Candidate = null;
     var densest: ?Candidate = null;
     var has_1x = false;

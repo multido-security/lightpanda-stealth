@@ -387,10 +387,55 @@ pub const PrescanResource = enum(u32) {
     script = 0,
     module = 1,
     base = 2,
+    /// An async or defer classic script.
+    deferred_script = 3,
+    stylesheet = 4,
+    image = 5,
+    small_image = 6,
+    /// <link rel=preload>, by its "as".
+    preload_script = 7,
+    preload_stylesheet = 8,
+    preload_image = 9,
     _,
 };
 
-pub const PrescanCallback = *const fn (ctx: *anyopaque, kind: PrescanResource, url: [*c]const u8, url_len: usize) callconv(.c) void;
+/// The element's crossorigin attribute, CORS_* in prescan.rs.
+pub const PrescanCors = enum(u32) {
+    none = 0,
+    anonymous = 1,
+    use_credentials = 2,
+    _,
+};
+
+/// The element's fetchpriority attribute, PRIORITY_* in prescan.rs.
+pub const PrescanPriority = enum(u32) {
+    auto = 0,
+    high = 1,
+    low = 2,
+    _,
+};
+
+/// An attribute's value, empty when it isn't there.
+pub const PrescanStr = extern struct {
+    ptr: [*c]const u8,
+    len: usize,
+
+    pub fn slice(self: PrescanStr) []const u8 {
+        return self.ptr[0..self.len];
+    }
+};
+
+/// Keep in sync with PrescanFound in prescan.rs.
+pub const PrescanFound = extern struct {
+    kind: PrescanResource,
+    cors: PrescanCors,
+    priority: PrescanPriority,
+    url: PrescanStr,
+    media: PrescanStr,
+    srcset: PrescanStr,
+};
+
+pub const PrescanCallback = *const fn (ctx: *anyopaque, found: *const PrescanFound) callconv(.c) void;
 
 pub extern "c" fn html5ever_prescan(
     html: [*c]const u8,

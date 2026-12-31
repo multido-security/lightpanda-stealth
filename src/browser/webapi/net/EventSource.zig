@@ -170,6 +170,7 @@ fn connect(self: *EventSource) !void {
         .credentials_mode = if (self._with_credentials) .include else .same_origin,
         .resource_type = .eventsource,
         .streaming = true,
+        .cache_mode = .no_store,
         .header_callback = httpHeaderDoneCallback,
         .data_callback = httpDataCallback,
         .done_callback = httpDoneCallback,
@@ -180,7 +181,6 @@ fn connect(self: *EventSource) !void {
     {
         errdefer transfer.deinit();
         try transfer.setHeader("Accept", "text/event-stream", .{});
-        try transfer.setHeader("Cache-Control", "no-cache", .{});
         if (self._last_event_id.items.len > 0) {
             try transfer.setHeader("Last-Event-ID", self._last_event_id.items, .{});
         }

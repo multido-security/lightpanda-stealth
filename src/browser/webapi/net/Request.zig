@@ -59,6 +59,7 @@ _referrer_policy: ?referrer.Policy,
 _body_used: bool = false,
 _integrity: []const u8 = "",
 _keepalive: bool = false,
+_priority: Priority = .auto,
 
 pub const Input = union(enum) {
     request: *Request,
@@ -133,11 +134,12 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
     };
 
     const opts = opts_ orelse InitOpts{};
-    if (opts.priority) |p| {
-        if (std.meta.stringToEnum(Priority, p) == null) {
-            return error.InvalidArgument;
-        }
-    }
+    const priority: Priority = if (opts.priority) |p|
+        std.meta.stringToEnum(Priority, p) orelse return error.InvalidArgument
+    else switch (input) {
+        .url => .auto,
+        .request => |r| r._priority,
+    };
 
     const method = if (opts.method) |m|
         try parseMethod(m)
@@ -196,7 +198,7 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
         if (extracted.content_type) |ct| {
             const hs = headers orelse try Headers.initGuarded(null, guard, exec);
             if (try hs.has("content-type", exec) == false) {
-                try hs.append("content-type", ct, exec);
+                try hs.append("Content-Type", ct, exec);
             }
             headers = hs;
         }
@@ -264,6 +266,7 @@ pub fn init(input: Input, opts_: ?InitOpts, exec: *const Execution) !*Request {
             .url => "",
             .request => |r| try arena.dupe(u8, r._integrity),
         },
+        ._priority = priority,
         ._keepalive = opts.keepalive orelse switch (input) {
             .url => false,
             .request => |r| r._keepalive,
@@ -529,6 +532,7 @@ pub fn clone(self: *Request, exec: *const Execution) !*Request {
         ._referrer_policy = self._referrer_policy,
         ._integrity = try arena.dupe(u8, self._integrity),
         ._keepalive = self._keepalive,
+        ._priority = self._priority,
     };
     arena.report();
     return request;

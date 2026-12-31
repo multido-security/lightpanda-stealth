@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../../testing.js"></script>
+
+<!--
+  The preload scanner fetches the page's stylesheets and images before the
+  parser gets to them, as Chrome's does. Each consumer must take that fetch
+  rather than issue its own: a /serve-count/ URL answers with the number of
+  times it was served (see test_routes.zig).
+-->
+<link rel=stylesheet href="/serve-count/prescan_sheet.css">
+
+<!-- For another medium: fetched, applied to nothing, and nothing waits. -->
+<link rel=stylesheet href="/serve-count/prescan_print_sheet.css" media=print
+      onload="window.print_loaded = (window.print_loaded ?? 0) + 1">
+
+<script id=sheet_applies_before_the_next_script>
+  testing.expectEqual('1', getComputedStyle(document.documentElement).getPropertyValue('--served').trim());
+</script>
+
+<img id=img src="/serve-count/prescan_image.svg">
+
+<!-- The scanner's own fetch fails before the parser creates this link. -->
+<link rel=modulepreload href="/does-not-exist.mjs"
+      onload="window.missing = 'load'" onerror="window.missing = 'error'">
+<link rel=preload as=script href="/does-not-exist.js"
+      onload="window.missing_script = 'load'" onerror="window.missing_script = 'error'">
+
+<script id=once>
+  testing.onload(() => {
+    testing.expectEqual('1', getComputedStyle(document.documentElement).getPropertyValue('--served').trim());
+    testing.expectEqual(1, window.print_loaded);
+    testing.expectEqual(1, document.getElementById('img').naturalWidth);
+    testing.expectEqual('error', window.missing);
+    testing.expectEqual('error', window.missing_script);
+  });
+</script>

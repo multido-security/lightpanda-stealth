@@ -256,7 +256,7 @@ fn opensocketCallback(
 fn sslCtxCallback(comptime set_curves: bool) fn (*libcurl.Curl, *anyopaque, ?*anyopaque) callconv(.c) libcurl.CurlCode {
     return struct {
         fn wrap(
-            _: *libcurl.Curl,
+            easy: *libcurl.Curl,
             raw_ssl_ctx: *anyopaque,
             raw_x509_store: ?*anyopaque,
         ) callconv(.c) libcurl.CurlCode {
@@ -267,7 +267,12 @@ fn sslCtxCallback(comptime set_curves: bool) fn (*libcurl.Curl, *anyopaque, ?*an
                     return libcurl.CURLE.ABORTED_BY_CALLBACK;
                 }
             }
-            if (!chrome_tls.apply(ssl_ctx, .{ .set_curves = set_curves })) {
+            // Set for the connections an HttpClient tracks.
+            var private: ?*anyopaque = null;
+            libcurl.curl_easy_getinfo(easy, .private, @as(**anyopaque, @ptrCast(&private))) catch {};
+            const conn: ?*const Connection = @ptrCast(@alignCast(private));
+            const h2 = if (conn) |c| c.transport != .websocket else true;
+            if (!chrome_tls.apply(ssl_ctx, .{ .set_curves = set_curves, .h2 = h2 })) {
                 return libcurl.CURLE.SSL_CIPHER;
             }
             return libcurl.CURLE.OK;
@@ -293,6 +298,7 @@ pub const Connection = struct {
         none, // used for cases that manage their own connection, e.g. telemetry
         http: *@import("HttpClient.zig").Transfer,
         websocket: *@import("../browser/webapi/net/WebSocket.zig"),
+        preconnect, // opens a connection for the pool, and makes no request
     };
 
     pub fn init(
@@ -413,6 +419,11 @@ pub const Connection = struct {
         self._header_list = updated;
     }
 
+    /// How much of a body or WebSocket frame libcurl writes at a time.
+    pub fn setUploadBufferSize(self: *const Connection, size: c_long) !void {
+        try libcurl.curl_easy_setopt(self._easy, .upload_buffersize, size);
+    }
+
     pub fn commitHeaders(self: *const Connection) !void {
         try libcurl.curl_easy_setopt(self._easy, .http_header, self._header_list);
     }
@@ -443,6 +454,20 @@ pub const Connection = struct {
     pub fn setConnectOnly(self: *const Connection, connect_only: bool) !void {
         const value: c_long = if (connect_only) 2 else 0;
         try libcurl.curl_easy_setopt(self._easy, .connect_only, value);
+    }
+
+    // Connect, TLS and all, and leave the connection to the next request that
+    // can use it (see patch_http2.zig, multi.c).
+    pub fn setPreconnect(self: *Connection) !void {
+        self.transport = .preconnect;
+        try libcurl.curl_easy_setopt(self._easy, .connect_only, 1);
+        try libcurl.curl_easy_setopt(self._easy, .fresh_connect, true);
+        try libcurl.curl_easy_setopt(self._easy, .pipewait, false);
+    }
+
+    // See libcurl.easyConnIsLone.
+    pub fn isLone(self: *const Connection) bool {
+        return libcurl.easyConnIsLone(self._easy);
     }
 
     // Keep a proxy's CONNECT response out of the header callback, so it only
@@ -509,6 +534,16 @@ pub const Connection = struct {
 
         // Otherwise requests issued before ALPN settles each open a socket.
         try libcurl.curl_easy_setopt(self._easy, .pipewait, true);
+
+        // Chrome's socket options (net::TCPClientSocket): a keepalive probe
+        // after 45 s without traffic, and every 45 s from then on.
+        try libcurl.curl_easy_setopt(self._easy, .tcp_keepalive, true);
+        try libcurl.curl_easy_setopt(self._easy, .tcp_keepidle, 45);
+        try libcurl.curl_easy_setopt(self._easy, .tcp_keepintvl, 45);
+        // How long Chrome keeps a used connection for reuse.
+        try libcurl.curl_easy_setopt(self._easy, .maxage_conn, 300);
+        // Chrome writes an HTTP/1.1 body 16 KiB at a time.
+        try libcurl.curl_easy_setopt(self._easy, .upload_buffersize, 16 * 1024);
 
         // compression, don't remove this. CloudFront will send gzip content
         // even if we don't support it, and then it won't be decompressed.
@@ -755,8 +790,8 @@ pub const Connection = struct {
         return self.getResponseCode();
     }
 
-    pub fn wsStartFrame(self: *const Connection, frame_type: libcurl.WsFrameType, size: usize) !void {
-        try libcurl.curl_ws_start_frame(self._easy, frame_type, @intCast(size));
+    pub fn wsStartFrame(self: *const Connection, frame_type: libcurl.WsFrameType, size: usize, opts: libcurl.WsFrameOpts) !void {
+        try libcurl.curl_ws_start_frame(self._easy, frame_type, @intCast(size), opts);
     }
 
     pub fn wsMeta(self: *const Connection) ?libcurl.WsFrameMeta {
@@ -882,6 +917,18 @@ pub const Handles = struct {
 
     pub fn poll(self: *Handles, extra_fds: []libcurl.CurlWaitFd, timeout_ms: c_int) !void {
         try libcurl.curl_multi_poll(self.multi, extra_fds, timeout_ms, null);
+    }
+
+    // Between requests, a partition's HTTP/2 connections still have PINGs to
+    // answer and closes to notice; libcurl only looks when it wants to reuse
+    // one.
+    pub fn serveIdle(self: *Handles, partition: *const Partition) void {
+        libcurl.shareServeIdle(self.multi, partition.handle);
+    }
+
+    // The sockets poll() has to watch for serveIdle.
+    pub fn idleFds(self: *Handles, partition: *const Partition, fds: []libcurl.CurlWaitFd) []libcurl.CurlWaitFd {
+        return libcurl.shareIdleFds(self.multi, partition.handle, fds);
     }
 
     // Thread-safe wake of a poll() in progress on this multi. Used by

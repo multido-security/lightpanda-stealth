@@ -41,6 +41,7 @@ const blink_header_order = @import("blink_header_order.zig");
 const CorsGate = @import("CorsGate.zig");
 const UrlBlocklist = @import("UrlBlocklist.zig");
 const repeat = @import("../string.zig").repeat;
+const libcurl = @import("../sys/libcurl.zig");
 
 pub const BlockPattern = UrlBlocklist.Pattern;
 
@@ -102,12 +103,20 @@ in_use: std.DoublyLinkedList = .{},
 // Transfer.partitionKey; see http.Partition.
 partitions: std.StringHashMapUnmanaged(http.Partition) = .empty,
 
+// When serveIdle last ran.
+idle_served_at: u64 = 0,
+
 // Queue for request that are waiting an available connection (aka, easy)
 pending_queue: std.DoublyLinkedList = .{},
 
-// Transfers waiting out the per-host navigation throttle, ordered by _run_at.
+// Transfers waiting out the per-host navigation throttle, ordered by _run_at,
+// then those held back while their document's <head> loads (see Owner.tight),
+// whose _run_at is `held_back`.
 delayed_queue: std.DoublyLinkedList = .{},
 delayed_count: usize = 0,
+
+// See cork.
+corked: bool = false,
 
 // Queue for completed transfers that haven't had their callbacks executed yet
 dispatch_queue: std.DoublyLinkedList = .{},
@@ -528,6 +537,9 @@ pub const BaselineHeaders = struct {
 /// range headers) keep their relative order after Content-Type.
 pub const ChromeHeaderOrder = struct {
     pub const accept_encoding = "gzip, deflate, br, zstd";
+    /// To an http:// host that isn't this machine (URLRequestHttpJob keeps
+    /// the newer encodings from proxies that would choke on them).
+    pub const accept_encoding_insecure = "gzip, deflate";
 
     pub const Entry = struct {
         name: []const u8,
@@ -536,8 +548,9 @@ pub const ChromeHeaderOrder = struct {
         author: bool = false,
     };
 
-    /// A Priority header libcurl sends only over HTTP/2 (as `priority`), and
-    /// drops over HTTP/1.1: see build_tools/patch_http2.zig.
+    /// The Priority header Chrome sends only over HTTP/2 and up. libcurl sends
+    /// it as `priority` there, and drops it over HTTP/1.1: see
+    /// build_tools/patch_http2.zig.
     pub const h2_priority = "Lp-H2-Priority";
 
     // Ranks the HTTP/2-only Priority where Priority goes.
@@ -547,6 +560,7 @@ pub const ChromeHeaderOrder = struct {
 
     const order = [_][]const u8{
         "content-length",
+        "pragma",
         "cache-control",
         "device-memory",
         "dpr",
@@ -579,7 +593,7 @@ pub const ChromeHeaderOrder = struct {
     };
 
     // The client hints in `order`: device-memory to sec-ch-prefers-reduced-motion.
-    const hints_first = 2;
+    const hints_first = 3;
     const hints_end = order.len;
     comptime {
         std.debug.assert(std.mem.eql(u8, order[hints_first], "device-memory"));
@@ -625,13 +639,25 @@ pub const ChromeHeaderOrder = struct {
         "accept",                   "origin",  "sec-fetch-site", "sec-fetch-mode", "sec-fetch-user", "sec-fetch-dest",
         "sec-fetch-storage-access", "referer",
     };
-    const subresource_end = [_][]const u8{ "accept-encoding", "accept-language", "cookie", "priority" };
+    // The HTTP cache's own come after the cookies.
+    const subresource_end = [_][]const u8{
+        "accept-encoding", "accept-language",   "cookie",
+        "if-none-match",   "if-modified-since", "range",
+        "priority",
+    };
 
     fn hintIndex(name: []const u8) ?usize {
         for (order[hints_first..hints_end], hints_first..) |h, i| {
             if (std.ascii.eqlIgnoreCase(h, name)) return i;
         }
         return null;
+    }
+
+    // What Transfer.cacheModeHeaders adds: the network service's, ahead of
+    // Blink's map.
+    fn isCacheMode(entry: Entry) bool {
+        return entry.author == false and
+            (std.ascii.eqlIgnoreCase(entry.name, "pragma") or std.ascii.eqlIgnoreCase(entry.name, "cache-control"));
     }
 
     fn inBlinkMap(entry: Entry) bool {
@@ -687,7 +713,7 @@ pub const ChromeHeaderOrder = struct {
         var rest: [max]Entry = undefined;
         var rest_n: usize = 0;
         for (entries) |e| {
-            if (std.ascii.eqlIgnoreCase(e.name, "content-length")) {
+            if (std.ascii.eqlIgnoreCase(e.name, "content-length") or isCacheMode(e)) {
                 head[head_n] = e;
                 head_n += 1;
             } else if (inBlinkMap(e)) {
@@ -698,6 +724,8 @@ pub const ChromeHeaderOrder = struct {
                 rest_n += 1;
             }
         }
+
+        std.sort.insertion(Entry, head[0..head_n], Opts{}, lessThan);
 
         // The request's own map first: the order it iterates in is the
         // order those go into the final map.
@@ -748,13 +776,17 @@ pub fn baselineHeaders(self: *const Client) BaselineHeaders {
     const accept_language: Transfer.RequestHeader = .{ .name = "Accept-Language", .value = self.getAcceptLanguage() };
     if (self.isStealth()) {
         // Chrome's default (low-entropy) client hints.
-        return .{ .len = 5, .buf = .{
-            .{ .name = "User-Agent", .value = self.getUserAgent() },
-            .{ .name = "Sec-Ch-Ua", .value = hints.sec_ch_ua, .source = .fixed },
-            .{ .name = "Sec-Ch-Ua-Mobile", .value = "?0", .source = .fixed },
-            .{ .name = "Sec-Ch-Ua-Platform", .value = lp.Config.HttpHeaders.Chrome.sec_ch_ua_platform, .source = .fixed },
-            accept_language,
-        } };
+        return .{
+            .len = 5,
+            .buf = .{
+                .{ .name = "User-Agent", .value = self.getUserAgent() },
+                // HTTP/1.1 shows the names' case; these are lowercase in Chrome.
+                .{ .name = "sec-ch-ua", .value = hints.sec_ch_ua, .source = .fixed },
+                .{ .name = "sec-ch-ua-mobile", .value = "?0", .source = .fixed },
+                .{ .name = "sec-ch-ua-platform", .value = lp.Config.HttpHeaders.Chrome.sec_ch_ua_platform, .source = .fixed },
+                accept_language,
+            },
+        };
     }
     return .{ .len = 4, .buf = .{
         .{ .name = "User-Agent", .value = self.getUserAgent() },
@@ -777,6 +809,16 @@ pub fn abort(self: *Client) void {
 
     for (snapshot.items) |t| {
         t.kill();
+    }
+
+    // Preconnects have no transfer.
+    var in_use = self.in_use.first;
+    while (in_use) |node| {
+        in_use = node.next;
+        const conn: *http.Connection = @fieldParentPtr("node", node);
+        if (conn.transport == .preconnect) {
+            self.removeConn(conn);
+        }
     }
 
     // After the kill loop, every internal list should drain itself via
@@ -1094,6 +1136,7 @@ pub fn _tick(self: *Client, timeout_ms: u32, mode: DrainMode) !bool {
 
     try self.startPending();
 
+    self.serveIdle(.throttled);
     const running = try self.handles.perform();
 
     const processed = try self.processMessages();
@@ -1105,7 +1148,10 @@ pub fn _tick(self: *Client, timeout_ms: u32, mode: DrainMode) !bool {
                 self.heartbeat.enterWait();
                 defer self.heartbeat.exitWait();
                 // The network layer will wake this up if there's acticity.
-                try self.handles.poll(&.{}, @intCast(self.clampToDelayed(timeout_ms)));
+                var fds: [64]libcurl.CurlWaitFd = undefined;
+                const idle = self.idleFds(&fds);
+                try self.handles.poll(idle, @intCast(self.clampToDelayed(timeout_ms)));
+                self.serveReadable(idle);
             }
             // poll only waits, so we do the perform -> process dance again
             _ = try self.handles.perform();
@@ -1142,6 +1188,49 @@ pub fn _tick(self: *Client, timeout_ms: u32, mode: DrainMode) !bool {
     }
 
     return waited;
+}
+
+// For a caller with nothing in flight, which a tick doesn't wait for: up to
+// `ms`, or until an idle connection had something to say.
+pub fn sleep(self: *Client, ms: u32) void {
+    var fds: [64]libcurl.CurlWaitFd = undefined;
+    const idle = self.idleFds(&fds);
+    if (idle.len == 0) {
+        lp.io.sleep(.fromMilliseconds(ms), .awake) catch {};
+        return;
+    }
+    self.handles.poll(idle, @intCast(ms)) catch |err| {
+        log.warn(.http, "idle poll", .{ .err = err });
+        lp.io.sleep(.fromMilliseconds(ms), .awake) catch {};
+        return;
+    };
+    self.serveReadable(idle);
+}
+
+fn serveReadable(self: *Client, idle: []const libcurl.CurlWaitFd) void {
+    for (idle) |fd| {
+        if (@as(c_short, @bitCast(fd.revents)) != 0) {
+            return self.serveIdle(.now);
+        }
+    }
+}
+
+// Keeps the connections no transfer uses answering their server, as Chrome
+// does (see http.Handles.serveIdle). A poll watches them and serves them when
+// there's something to read; a tick that doesn't poll does so now and then.
+fn serveIdle(self: *Client, when: enum { now, throttled }) void {
+    const now = lp.datetime.milliTimestamp(.boot);
+    if (when == .throttled and now - self.idle_served_at < 50) return;
+    self.idle_served_at = now;
+    var partitions = self.partitions.valueIterator();
+    while (partitions.next()) |p| self.handles.serveIdle(p);
+}
+
+fn idleFds(self: *Client, buf: []libcurl.CurlWaitFd) []libcurl.CurlWaitFd {
+    var n: usize = 0;
+    var partitions = self.partitions.valueIterator();
+    while (partitions.next()) |p| n += self.handles.idleFds(p, buf[n..]).len;
+    return buf[0..n];
 }
 
 // Never sleep past the next delayed transfer's start time.
@@ -1297,22 +1386,97 @@ fn startDelayed(self: *Client) !void {
         if (transfer._run_at > now) {
             // these are added to the queue in order, so we can exit as soon as
             // we hit the first future _run_at.
-            return;
+            break;
         }
-        self.delayed_count -= 1;
-        self.delayed_queue.remove(node);
-
-        transfer.state = .created;
-        // The throttle is the last step before the network, resume there.
-        self.pipeline(transfer, .network) catch |err| {
-            // Same as startPending: this can run from a tick(.sync_wait), and
-            // error_callback JS must not fire on a blocking request's stack.
-            if (transfer.state == .created) {
-                transfer.failAsync(err);
-            }
-            return err;
-        };
+        try self.endDelay(transfer);
     }
+    while (self.nextHeld()) |transfer| {
+        try self.endDelay(transfer);
+    }
+}
+
+fn endDelay(self: *Client, transfer: *Transfer) !void {
+    self.delayed_count -= 1;
+    self.delayed_queue.remove(&transfer._node);
+
+    transfer.state = .created;
+    // The throttle is the last step before the network, resume there.
+    self.pipeline(transfer, .network) catch |err| {
+        // Same as startPending: this can run from a tick(.sync_wait), and
+        // error_callback JS must not fire on a blocking request's stack.
+        if (transfer.state == .created) {
+            transfer.failAsync(err);
+        }
+        return err;
+    };
+}
+
+// The _run_at of a transfer that waits for a load slot (see Owner.tight).
+const held_back = std.math.maxInt(u64);
+
+// The most urgent held back transfer that has a slot now.
+fn nextHeld(self: *const Client) ?*Transfer {
+    var best: ?*Transfer = null;
+    var node = self.delayed_queue.last;
+    while (node) |n| : (node = n.prev) {
+        const transfer: *Transfer = @fieldParentPtr("_node", n);
+        if (transfer._run_at != held_back) {
+            break;
+        }
+        const owner = transfer.owner orelse return transfer;
+        if (owner.hasLoadSlot(transfer) == false) {
+            continue;
+        }
+        if (best == null or transfer.urgency() <= best.?.urgency()) {
+            best = transfer;
+        }
+    }
+    return best;
+}
+
+/// The parser got to `owner`'s <body>: what its <head> held back goes out.
+pub fn loosenLoads(self: *Client, owner: *Owner) void {
+    if (owner.tight == false) {
+        return;
+    }
+    owner.tight = false;
+    if (self.delayed_queue.first == null) {
+        return;
+    }
+    self.cork();
+    defer self.uncork();
+    self.startDelayed() catch |err| {
+        log.debug(.http, "loosen loads", .{ .err = err });
+    };
+}
+
+/// Requests made until `uncork` go out together, the most urgent first, as
+/// those one Chrome task makes do. Nothing may tick the client in between.
+pub fn cork(self: *Client) void {
+    lp.assert(self.corked == false, "HttpClient.cork", .{});
+    self.corked = true;
+}
+
+pub fn uncork(self: *Client) void {
+    self.corked = false;
+
+    var sorted: std.DoublyLinkedList = .{};
+    for (0..8) |urgency| {
+        var node = self.pending_queue.first;
+        while (node) |n| {
+            node = n.next;
+            const transfer: *const Transfer = @fieldParentPtr("_node", n);
+            if (transfer.urgency() == urgency) {
+                self.pending_queue.remove(n);
+                sorted.append(n);
+            }
+        }
+    }
+    self.pending_queue = sorted;
+
+    self.startPending() catch |err| {
+        log.debug(.http, "uncork", .{ .err = err });
+    };
 }
 
 // Hold the transfer out of the pipeline until `run_at` (ms, boot clock).
@@ -1453,6 +1617,11 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
                     }
                 }
             }
+            if (transfer.owner) |owner| {
+                if (owner.hasLoadSlot(transfer) == false) {
+                    return self.delay(transfer, held_back);
+                }
+            }
             continue :sw SubmitFrom.network;
         },
         .network => try self.processTransfer(transfer),
@@ -1478,7 +1647,7 @@ fn setOriginHeader(transfer: *Transfer) !void {
     };
 
     const unsafe_method = req.method != .GET and req.method != .HEAD;
-    if (cors_tainted == false and unsafe_method == false) {
+    if (cors_tainted == false and unsafe_method == false and transfer.blinkSetsOrigin() == false) {
         // A 301/302/303 rewrites the method to GET, leaving the previous hop's
         // Origin behind. Only drop one we put there ourselves.
         for (transfer.req_headers.items, 0..) |hdr, i| {
@@ -1615,7 +1784,7 @@ fn cacheLookup(self: *Client, transfer: *Transfer) !bool {
     const cache = self.cache.active() orelse return false;
 
     const req = &transfer.req;
-    if (req.method != .GET or req.streaming or req.skip_cache) {
+    if (req.method != .GET or req.streaming or req.skip_cache or req.cache_mode == .no_store) {
         return false;
     }
 
@@ -1644,6 +1813,13 @@ fn cacheLookup(self: *Client, transfer: *Transfer) !bool {
     else
         req.url;
     transfer._cache_key = key;
+
+    if (req.cache_mode != .default) {
+        // Straight to the server, whose response replaces what's stored.
+        lp.metrics.http_cache.incr(.miss);
+        transfer._cache_intent = .store;
+        return false;
+    }
 
     const cache_result = cache.get(arena.allocator(), .{
         .url = key,
@@ -1884,8 +2060,10 @@ const SyncContext = struct {
 };
 
 fn processTransfer(self: *Client, transfer: *Transfer) !void {
-    if (self.network.getConnection()) |conn| {
-        return self.makeRequest(conn, transfer);
+    if (self.corked == false) {
+        if (self.network.getConnection()) |conn| {
+            return self.makeRequest(conn, transfer);
+        }
     }
 
     self.pending_queue.append(&transfer._node);
@@ -1961,6 +2139,30 @@ fn makeRequest(self: *Client, conn: *http.Connection, transfer: *Transfer) anyer
     transfer._timing.hop_start = lp.datetime.microTimestamp(.boot);
 
     // Start the request (and move along any other request).
+    _ = try self.handles.perform();
+
+    if (transfer.isTopLevelNavigation() and transfer._redirect_count == 0 and self.isStealth()) {
+        self.preconnect(transfer, conn) catch |err| {
+            log.debug(.http, "preconnect", .{ .err = err, .url = transfer.req.url });
+        };
+    }
+}
+
+// Chrome's LoadingPredictor sees to it that a page's site has two connections
+// when the navigation starts, unless one speaks HTTP/2 already. The second is
+// there for the subresources: over HTTP/2, which makes do with one, it stays
+// unused.
+fn preconnect(self: *Client, transfer: *Transfer, first: *const http.Connection) !void {
+    if (first.isLone() == false) {
+        return;
+    }
+    const conn = self.network.getConnection() orelse return;
+    {
+        errdefer self.releaseConn(conn);
+        try transfer.configureRoute(conn);
+        try conn.setPreconnect();
+        try self.trackConn(conn);
+    }
     _ = try self.handles.perform();
 }
 
@@ -2124,6 +2326,9 @@ fn processMessages(self: *Client) !bool {
 
                 processed = true;
             },
+            // Connected, or not: the connection is in the partition's pool
+            // now, if there is one.
+            .preconnect => self.removeConn(msg.conn),
             .none => unreachable,
         }
     }
@@ -2421,7 +2626,8 @@ pub fn trackConn(self: *Client, conn: *http.Connection) !void {
     switch (conn.transport) {
         .http => self.http_active += 1,
         .websocket => self.ws_active += 1,
-        else => unreachable,
+        .preconnect => {},
+        .none => unreachable,
     }
 }
 
@@ -2430,7 +2636,8 @@ pub fn removeConn(self: *Client, conn: *http.Connection) void {
     switch (conn.transport) {
         .http => self.http_active -= 1,
         .websocket => self.ws_active -= 1,
-        else => unreachable,
+        .preconnect => {},
+        .none => unreachable,
     }
     // User code never runs inside perform anymore, so this can't be a
     // mid-perform removal; a failure here is a usage bug.
@@ -2454,6 +2661,13 @@ fn partition(self: *Client, key: []const u8) !*const http.Partition {
         gop.key_ptr.* = owned;
     }
     return gop.value_ptr;
+}
+
+// A WebSocket's connection resumes the TLS sessions of its page's requests,
+// and shares their DNS cache.
+pub fn setWebSocketPartition(self: *Client, conn: *http.Connection, owner: *const Owner, allocator: Allocator, url: [:0]const u8) !void {
+    const key = try owner.partitionKey(allocator, url, false, true);
+    try conn.setPartition(try self.partition(key));
 }
 
 fn ensureNoActiveConnection(self: *const Client) !void {
@@ -2526,6 +2740,10 @@ pub const Request = struct {
         include,
     };
 
+    // https://fetch.spec.whatwg.org/#concept-request-cache-mode, the ones that
+    // show on the wire. See Transfer.cacheMode.
+    pub const CacheMode = enum { default, no_store, reload, no_cache };
+
     pub const RequestMode = enum {
         cors,
         no_cors,
@@ -2551,6 +2769,7 @@ pub const Request = struct {
     request_mode: RequestMode,
     timeout_ms: u32 = 0,
     skip_cache: bool = false,
+    cache_mode: CacheMode = .default,
 
     // The caller wants the status, the response headers and at most this
     // many leading body bytes (0 for none), not the whole body. Unlike a
@@ -2647,7 +2866,7 @@ pub const Request = struct {
     }
 };
 
-const SyncResponse = struct {
+pub const SyncResponse = struct {
     status: u16,
     body: std.ArrayList(u8),
     status_text: http.StatusText,
@@ -2910,6 +3129,57 @@ pub const Owner = struct {
 
     // Entered around delivery, so the consumer's callbacks log as its page.
     log_page: ?*log.PageContext = null,
+
+    // While the document has no <body> yet, Blink's ResourceLoadScheduler
+    // holds back the requests that matter less than what's blocking it: it
+    // lets two of medium priority run, and any other only while fewer than two
+    // resources of whatever priority load. Client.loosenLoads ends it.
+    tight: bool = false,
+
+    // See Transfer.partitionKey.
+    fn partitionKey(self: *const Owner, allocator: Allocator, url: [:0]const u8, navigation: bool, credentials: bool) ![]const u8 {
+        var top = self;
+        while (top.parent) |parent| top = parent;
+
+        // A navigation is keyed by the document it loads; anything else by
+        // its frame's, or for a worker its creating document's.
+        const frame_url = if (navigation) url else self.documentUrl() orelse url;
+        const top_url = if (navigation and top == self) url else top.documentUrl() orelse frame_url;
+
+        const scheme = URL.getProtocol(top_url);
+        const top_host = URL.getHostname(top_url);
+        const cross_site = std.mem.eql(u8, scheme, URL.getProtocol(frame_url)) == false or
+            Cookie.areHostsSameSite(URL.getHostname(frame_url), top_host) == false;
+        return std.fmt.allocPrint(allocator, "{s}//{s} {s}{s}", .{
+            scheme,
+            Cookie.hostSite(top_host),
+            if (cross_site) "cross-site" else "same-site",
+            if (credentials) "" else " private",
+        });
+    }
+
+    fn hasLoadSlot(self: *const Owner, transfer: *const Transfer) bool {
+        const limit = 2;
+        if (self.tight == false or transfer.urgency() < 2) {
+            return true;
+        }
+        var medium: usize = 0;
+        var all: usize = 0;
+        var node = self.transfers.first;
+        while (node) |n| : (node = n.next) {
+            const other: *const Transfer = @fieldParentPtr("owner_node", n);
+            if (other.state != .queued and other.state != .inflight) {
+                continue;
+            }
+            switch (other.req.resource_type) {
+                .script, .stylesheet, .image, .text_track => {},
+                else => continue,
+            }
+            all += 1;
+            medium += @intFromBool(other.urgency() == 2);
+        }
+        return all < limit or (transfer.urgency() == 2 and medium < limit);
+    }
 
     fn logScope(self: *const Owner) log.PageScope {
         return log.enterPage(self.log_page);
@@ -3570,22 +3840,42 @@ pub const Transfer = struct {
         return Cookie.areSameSite(self.cookie_origin, URL.getHostname(req.url)) == false;
     }
 
+    /// An element that loads in cors mode, such as a module script, names its
+    /// origin whatever the URL's (FetchParameters::SetCrossOriginAccessControl),
+    /// in the header map Blink hands to the network service.
+    fn blinkSetsOrigin(self: *const Transfer) bool {
+        if (self.req.request_mode != .cors) return false;
+        return switch (self.req.resource_type) {
+            .script, .stylesheet, .image, .text_track => true,
+            else => false,
+        };
+    }
+
     /// The Priority header Chrome 155 sends over HTTP/2 and HTTP/3 (net's
     /// spdy_http_utils / quic_http_utils, from the request's load priority),
-    /// but not over HTTP/1.1, where only a top-level navigation carries one
-    /// (the frame sets that). As Chrome's NetLog shows it for www.topps.com:
-    /// XHR and fetch, an iframe, a stylesheet, an image not yet in view.
+    /// but not over HTTP/1.1. As Chrome's NetLog shows it for www.topps.com:
+    /// XHR and fetch, a document, a stylesheet, an image not yet in view.
     /// Default-priority (u=3) requests, such as async scripts, carry none.
     fn chromeH2Priority(self: *const Transfer) ?[]const u8 {
         if (self.req.internal) return null;
         if (self.req.h2_priority) |priority| return priority;
         return switch (self.req.resource_type) {
-            .document => if (self.isTopLevelNavigation()) null else "u=0, i",
-            .xhr, .fetch, .beacon => "u=1, i",
+            .document => "u=0, i",
+            .xhr, .fetch, .eventsource => "u=1, i",
+            .beacon, .worker => "u=4, i",
             .stylesheet => "u=0",
-            .image => "i",
+            .image, .text_track => "i",
             else => null,
         };
+    }
+
+    /// The u parameter of its Priority, 0 to 7.
+    fn urgency(self: *const Transfer) u8 {
+        const priority = self.chromeH2Priority() orelse return 3;
+        if (std.mem.startsWith(u8, priority, "u=") == false) {
+            return 3;
+        }
+        return priority[2] - '0';
     }
 
     /// Chrome's Critical-CH retry (CriticalClientHintsThrottle): a top-level
@@ -4279,26 +4569,64 @@ pub const Transfer = struct {
         if (req.partition_key) |key| return key;
         if (req.internal) return null;
         const owner: *const Owner = self.owner orelse return null;
-        var top = owner;
-        while (top.parent) |parent| top = parent;
-
-        // A navigation is keyed by the document it loads; anything else by
-        // its frame's, or for a worker its creating document's.
-        const navigation = req.resource_type == .document;
-        const frame_url = if (navigation) req.url else owner.documentUrl() orelse req.url;
-        const top_url = if (navigation and top == owner) req.url else top.documentUrl() orelse frame_url;
-
-        const scheme = URL.getProtocol(top_url);
-        const top_host = URL.getHostname(top_url);
-        const cross_site = std.mem.eql(u8, scheme, URL.getProtocol(frame_url)) == false or
-            Cookie.areHostsSameSite(URL.getHostname(frame_url), top_host) == false;
         const credentials = private == false and req.credentialsAllowed();
-        return try std.fmt.allocPrint(allocator, "{s}//{s} {s}{s}", .{
-            scheme,
-            Cookie.hostSite(top_host),
-            if (cross_site) "cross-site" else "same-site",
-            if (credentials) "" else " private",
-        });
+        return try owner.partitionKey(allocator, req.url, req.resource_type == .document, credentials);
+    }
+
+    // The request's own cache mode, or for a frame's request with a condition
+    // of its script's, the one Blink gives it (FrameFetchContext::
+    // ResourceRequestCachePolicy; a worker's keeps the default).
+    fn cacheMode(self: *const Transfer) Request.CacheMode {
+        if (self.req.cache_mode != .default) return self.req.cache_mode;
+        const owner = self.owner orelse return .default;
+        if (owner.url == null) return .default;
+        for (self.req_headers.items) |hdr| {
+            if (hdr.source != .author) continue;
+            for ([_][]const u8{ "if-match", "if-modified-since", "if-none-match", "if-range", "if-unmodified-since" }) |name| {
+                if (std.ascii.eqlIgnoreCase(hdr.name, name)) return .no_cache;
+            }
+        }
+        return .default;
+    }
+
+    // Adds what the cache mode sends to the first `len` of `entries`, and
+    // returns their new count. A header of the script's by the same name
+    // keeps its value but goes where the mode's would have.
+    fn cacheModeHeaders(self: *const Transfer, entries: []ChromeHeaderOrder.Entry, len: usize) usize {
+        const headers: []const ChromeHeaderOrder.Entry = switch (self.cacheMode()) {
+            .default => return len,
+            .no_store, .reload => &.{
+                .{ .name = "Pragma", .value = "no-cache" },
+                .{ .name = "Cache-Control", .value = "no-cache" },
+            },
+            .no_cache => &.{.{ .name = "Cache-Control", .value = "max-age=0" }},
+        };
+        var n = len;
+        for (headers) |hdr| {
+            for (entries[0..len]) |*entry| {
+                if (std.ascii.eqlIgnoreCase(entry.name, hdr.name)) {
+                    entry.name = hdr.name;
+                    entry.author = false;
+                    break;
+                }
+            } else {
+                entries[n] = hdr;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    // Everything that picks the connection.
+    fn configureRoute(self: *Transfer, conn: *http.Connection) !void {
+        const client = self.client;
+        try conn.setProxy(client.http_proxy);
+        try conn.setTlsVerify(client.tls_verify, client.use_proxy);
+        try conn.setHttpVersion(client.http_version);
+        if (try self.partitionKey(self.arena.allocator(), false)) |key| {
+            try conn.setPartition(try client.partition(key));
+        }
+        try conn.setURL(self.req.url);
     }
 
     fn configureConn(self: *Transfer, conn: *http.Connection) anyerror!void {
@@ -4309,15 +4637,7 @@ pub const Transfer = struct {
         try conn.setWriteCallback(Transfer.dataCallback);
         try conn.setHeaderCallback(Transfer.headerCallback);
         try conn.setFollowLocation(false);
-        try conn.setProxy(client.http_proxy);
-        try conn.setTlsVerify(client.tls_verify, client.use_proxy);
-        try conn.setHttpVersion(client.http_version);
-
-        if (try self.partitionKey(self.arena.allocator(), false)) |key| {
-            try conn.setPartition(try client.partition(key));
-        }
-
-        try conn.setURL(req.url);
+        try self.configureRoute(conn);
         try conn.setMethod(req.method);
         if (req.body) |b| {
             try conn.setBody(b);
@@ -4338,13 +4658,32 @@ pub const Transfer = struct {
             // the list too (libcurl would otherwise append its own at the
             // end); CURLOPT_ACCEPT_ENCODING still drives decoding.
             const cookies = try self.getCookieString(arena);
-            const ordered = try arena.alloc(ChromeHeaderOrder.Entry, self.req_headers.items.len + 5);
+            const ordered = try arena.alloc(ChromeHeaderOrder.Entry, self.req_headers.items.len + 7);
+            const as_chrome = client.isStealth();
+            const trustworthy = URL.isPotentiallyTrustworthy(req.url);
             var n: usize = 0;
             for (self.req_headers.items) |hdr| {
-                ordered[n] = .{ .name = hdr.name, .value = hdr.value, .author = hdr.source == .author };
+                // Chrome gives its client hints to trustworthy origins only.
+                if (as_chrome and trustworthy == false and hdr.source == .fixed) continue;
+                ordered[n] = .{
+                    .name = hdr.name,
+                    .value = hdr.value,
+                    .author = hdr.source == .author or
+                        (std.ascii.eqlIgnoreCase(hdr.name, "origin") and self.blinkSetsOrigin()),
+                };
                 n += 1;
             }
             const navigation = req.resource_type == .document;
+            n = self.cacheModeHeaders(ordered, n);
+            // The cache takes a script's range request apart, and puts it
+            // back together after everything else.
+            const range = for (ordered[0..n]) |*hdr| {
+                if (hdr.author and std.ascii.eqlIgnoreCase(hdr.name, "range")) break hdr;
+            } else null;
+            if (range) |hdr| {
+                hdr.name = "Range";
+                hdr.author = false;
+            }
             if (self.findRequestHeader("content-length") == null) {
                 // Chrome sends a body's length first; libcurl would add it
                 // last. https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
@@ -4369,7 +4708,17 @@ pub const Transfer = struct {
                 }
             }
             if (self.findRequestHeader("accept-encoding") == null) {
-                ordered[n] = .{ .name = "Accept-Encoding", .value = ChromeHeaderOrder.accept_encoding };
+                ordered[n] = .{
+                    .name = "Accept-Encoding",
+                    // https://fetch.spec.whatwg.org/#http-network-or-cache-fetch:
+                    // part of an encoded body couldn't be decoded.
+                    .value = if (range != null)
+                        "identity"
+                    else if (as_chrome and trustworthy == false)
+                        ChromeHeaderOrder.accept_encoding_insecure
+                    else
+                        ChromeHeaderOrder.accept_encoding,
+                };
                 n += 1;
             }
             if (cookies) |c| merge: {
@@ -7052,6 +7401,124 @@ test "HttpClient: abort survives an error_callback that tears down the owner" {
     }
 }
 
+// Chrome 155's order for a page of these, before and after its <body>.
+test "HttpClient: a document without a body holds back what matters less" {
+    var pool = ArenaPool.init(testing.allocator, .{});
+    defer pool.deinit();
+
+    var net: Network = undefined;
+    net.cache = Cache.noop;
+    net.adblocker = null;
+    net.web_bot_auth = null;
+    net.rate_limiter = null;
+    // Nothing to put a request on the wire with: .queued is "sent".
+    net.available = .{};
+    net.conn_mutex = .init;
+
+    var client: Client = undefined;
+    initTestClient(&client, &pool);
+    defer client.processGraveyard();
+    client.network = &net;
+    defer client.transfers.deinit(testing.allocator);
+
+    const url: [:0]const u8 = "http://a.example.com/";
+    var owner = testOwner(&url, null);
+    owner.tight = true;
+
+    const Helper = struct {
+        client: *Client,
+        pool: *ArenaPool,
+        owner: *Owner,
+        next_id: u32 = 0,
+
+        fn submit(self: *@This(), resource_type: Request.ResourceType, h2_priority: ?[]const u8) !*Transfer {
+            const arena = try self.pool.acquire(.small, "test");
+            const transfer = try arena.create(Transfer);
+            self.next_id += 1;
+            transfer.* = .{
+                .arena = arena,
+                .owner = self.owner,
+                .req = .{
+                    .method = .GET,
+                    .url = "http://a.example.com/x",
+                    .origin = null,
+                    .credentials_mode = .omit,
+                    .request_mode = .no_cors,
+                    .resource_type = resource_type,
+                    .h2_priority = h2_priority,
+                    .shutdown_callback = noopShutdown,
+                    .ctx = undefined,
+                },
+                .client = self.client,
+                .id = self.next_id,
+                .start_time = 0,
+            };
+            try self.client.transfers.putNoClobber(testing.allocator, transfer.id, transfer);
+            self.owner.transfers.append(&transfer.owner_node);
+            try transfer.submit();
+            return transfer;
+        }
+    };
+    var helper: Helper = .{ .client = &client, .pool = &pool, .owner = &owner };
+
+    // What blocks the page always goes.
+    const sheet = try helper.submit(.stylesheet, null);
+    const script = try helper.submit(.script, "u=1");
+    try testing.expectEqual(true, sheet.state == .queued);
+    try testing.expectEqual(true, script.state == .queued);
+
+    // Two of medium priority may join them, whatever else loads.
+    const image1 = try helper.submit(.image, "u=2, i");
+    const image2 = try helper.submit(.image, "u=2, i");
+    const image3 = try helper.submit(.image, "u=2, i");
+    try testing.expectEqual(true, image1.state == .queued);
+    try testing.expectEqual(true, image2.state == .queued);
+    try testing.expectEqual(true, image3.state == .delayed);
+
+    // The rest wait while two resources are loading.
+    const low = try helper.submit(.script, null);
+    try testing.expectEqual(true, low.state == .delayed);
+    // They don't count as delayed by a time, which would keep a poll busy.
+    try testing.expectEqual(200, client.clampToDelayed(200));
+
+    // One done, the next medium one goes.
+    image1.deinit();
+    try client.startPending();
+    try testing.expectEqual(true, image3.state == .queued);
+    try testing.expectEqual(true, low.state == .delayed);
+
+    // With the <body> in, everything goes.
+    client.loosenLoads(&owner);
+    try testing.expectEqual(true, low.state == .queued);
+    try testing.expectEqual(null, client.delayed_queue.first);
+    const late = try helper.submit(.image, null);
+    try testing.expectEqual(true, late.state == .queued);
+
+    for ([_]*Transfer{ sheet, script, image2, image3, low, late }) |t| {
+        t.deinit();
+    }
+
+    // What one task asks for goes out most urgent first, in order otherwise.
+    client.cork();
+    const corked = [_]*Transfer{
+        try helper.submit(.image, null),
+        try helper.submit(.script, "u=1"),
+        try helper.submit(.script, null),
+        try helper.submit(.stylesheet, null),
+        try helper.submit(.script, "u=1"),
+    };
+    client.uncork();
+    var node = client.pending_queue.first;
+    for ([_]usize{ 3, 1, 4, 0, 2 }) |i| {
+        try testing.expectEqual(corked[i], @as(*Transfer, @fieldParentPtr("_node", node.?)));
+        node = node.?.next;
+    }
+    try testing.expectEqual(null, node);
+    for (corked) |t| {
+        t.deinit();
+    }
+}
+
 test "HttpClient: throttled navigations wait for their per-host slot" {
     var pool = ArenaPool.init(testing.allocator, .{});
     defer pool.deinit();
@@ -7253,11 +7720,11 @@ test "HttpClient: baselineHeaders present as Chrome" {
         try testing.expectEqual(5, headers.len);
         try testing.expectEqual("User-Agent", headers[0].name);
         try testing.expectEqual(testing.stealth_test_user_agent, headers[0].value);
-        try testing.expectEqual("Sec-Ch-Ua", headers[1].name);
+        try testing.expectEqual("sec-ch-ua", headers[1].name);
         try testing.expectEqual(lp.Config.HttpHeaders.Chrome.hints.sec_ch_ua, headers[1].value);
-        try testing.expectEqual("Sec-Ch-Ua-Mobile", headers[2].name);
+        try testing.expectEqual("sec-ch-ua-mobile", headers[2].name);
         try testing.expectEqual("?0", headers[2].value);
-        try testing.expectEqual("Sec-Ch-Ua-Platform", headers[3].name);
+        try testing.expectEqual("sec-ch-ua-platform", headers[3].name);
         try testing.expectEqual("\"" ++ lp.Config.HttpHeaders.Chrome.ua_platform ++ "\"", headers[3].value);
         try testing.expectEqual("Accept-Language", headers[4].name);
         try testing.expectEqual("en-US,en;q=0.9", headers[4].value);

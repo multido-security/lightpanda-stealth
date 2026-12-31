@@ -27,6 +27,7 @@ const Session = @import("Session.zig");
 const DocumentRegistry = @import("DocumentRegistry.zig");
 const EventManager = @import("EventManager.zig");
 const ScriptManager = @import("ScriptManager.zig");
+const MediaQuery = @import("css/MediaQuery.zig");
 const StyleManager = @import("StyleManager.zig");
 const Layout = @import("layout/Layout.zig");
 
@@ -145,9 +146,15 @@ _queued_events_1: std.ArrayList(QueuedEvent) = .empty,
 _queued_events_2: std.ArrayList(QueuedEvent) = .empty,
 _queued_events: *std.ArrayList(QueuedEvent) = undefined,
 
-// <link rel=preload as=image> fetches by URL, for an <img> to take its
-// response from. In the page arena; reset when the frame navigates.
+// The image and stylesheet fetches of the prescan and <link rel=preload>, by
+// URL, for the element to take the response from. In the page arena; reset
+// when the frame navigates.
 _image_preloads: std.StringHashMapUnmanaged(*resource_load.ImagePreload) = .empty,
+_stylesheet_preloads: std.StringHashMapUnmanaged(*preload.Stylesheet) = .empty,
+
+// How many images have gone out at a higher priority, see
+// resource_load.imagePriority.
+_boosted_images: u8 = 0,
 
 _focus_fixup_pending: bool = false,
 
@@ -997,6 +1004,8 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         // cookies would say "same-site" for any top-level navigation.
         .cookie_origin = opts.initiator_url,
         .resource_type = .document,
+        // A forced reload is Page.reload with ignoreCache.
+        .cache_mode = if (opts.kind != .reload) .default else if (opts.force) .reload else .no_cache,
         .request_mode = .navigate,
         .credentials_mode = .include,
         .header_callback = frameHeaderDoneCallback,
@@ -1014,11 +1023,6 @@ pub fn navigate(self: *Frame, request_url: [:0]const u8, opts: NavigateOpts) !vo
         try transfer.setHeader("Accept", lp.Config.HttpHeaders.navigation_accept, .{});
         // What Chrome adds to every navigation.
         try transfer.setHeader("Upgrade-Insecure-Requests", "1", .{});
-        if (self.parent == null) {
-            // Over HTTP/1.1 too; an iframe's is HTTP/2's only, which the
-            // HTTP client adds (Transfer.chromeH2Priority).
-            try transfer.setHeader("Priority", "u=0, i", .{});
-        }
         if (opts.header) |hdr| {
             // Arrives pre-joined ("Name: Value"), e.g. from the CLI.
             if (HttpClient.Header.parse(hdr)) |parsed| {
@@ -2104,6 +2108,9 @@ fn frameDoneCallback(ctx: *anyopaque) !void {
 
                 const raw_html = html.buffer.items;
 
+                const http_client = &self._session.browser.http_client;
+                self._http_owner.tight = http_client.isStealth();
+                defer http_client.loosenLoads(&self._http_owner);
                 preload.prescan(self, raw_html);
 
                 // A document of one chunk parses in the task that commits
@@ -3011,8 +3018,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     const generation = link._generation;
     const element = link.asElement();
 
-    // HttpClient will take out a larger arena for the body, if necessary
-    const arena = try session.getArena(.large, "Frame.loadExternalStylesheet");
+    const arena = try session.getArena(.small, "Frame.loadExternalStylesheet");
     defer arena.release();
 
     const resolved = URL.resolve(arena.allocator(), self.base(), href, .{ .encoding = self.charset }) catch |err| {
@@ -3021,37 +3027,16 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
         return;
     };
 
-    const http_client = &session.browser.http_client;
-
-    // `syncRequest` below registers a blocking request for this frame; the
-    // client's dispatcher holds back every OTHER transfer's callbacks for
-    // the frame while it's registered (they'd run JS on the parser's stack)
-    // and delivers them on the next tick after the sync fetch returns.
-
-    // A potential-CORS request, as a classic script's: without crossorigin,
-    // no-cors with credentials (Chrome sends cookies to a cross-site one).
-    const cors = ScriptManager.corsSettings(element, false);
-    const transfer = http_client.newRequest(.{
-        .url = resolved,
-        .method = .GET,
-        .origin = self.origin,
-        .request_mode = cors.request_mode,
-        .credentials_mode = cors.credentials_mode,
-        .resource_type = .stylesheet,
-        .shutdown_callback = HttpClient.noopShutdown, // syncRequest installs its own
-    }, &self._http_owner) catch |err| {
-        log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-        return self.queueLinkEvent(link, .@"error", generation);
-    };
-    {
-        errdefer transfer.deinit();
-        try transfer.setHeader("Accept", "text/css,*/*;q=0.1", .{});
-        try self.headersForRequest(transfer, .{});
+    if (MediaQuery.matches(link.getMedia(), self.page.getViewport()) == false) {
+        return preload.Stylesheet.loadUnused(self, link, resolved) catch |err| {
+            log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
+            return self.queueLinkEvent(link, .@"error", generation);
+        };
     }
 
     // Set the script-manager `is_evaluating` flag for the same reason
-    // `ScriptManager.addFromElement` does: `syncRequest` pumps the CDP
-    // socket inline, so a `Target.closeTarget` / `Page.close` arriving
+    // `ScriptManager.addFromElement` does: waiting for the response pumps the
+    // CDP socket inline, so a `Target.closeTarget` / `Page.close` arriving
     // mid-fetch would otherwise drive `Session.removePage` while this
     // function still holds pointers to `self`. The check in
     // `Session.removePage` (Session.zig:253) consults
@@ -3061,20 +3046,51 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     sm.is_evaluating = true;
     defer sm.endEvaluationWindow(was_evaluating);
 
-    var response = transfer.submitSync(.{}) catch |err| {
-        log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
-        return self.queueLinkEvent(link, .@"error", generation);
-    };
-    defer response.deinit();
+    var fetched: ?HttpClient.SyncResponse = null;
+    defer if (fetched) |*response| response.deinit();
 
-    if (response.status < 200 or response.status >= 300) {
-        log.info(.http, "external stylesheet status", .{ .status = response.status, .url = resolved });
+    const loaded: StylesheetResponse = blk: {
+        if (preload.Stylesheet.take(self, resolved)) |sheet| {
+            break :blk sheet.response();
+        }
+        fetched = self.fetchStylesheet(element, resolved) catch |err| {
+            log.debug(.http, "external stylesheet fetch", .{ .err = err, .url = resolved });
+            return self.queueLinkEvent(link, .@"error", generation);
+        };
+        const response = &fetched.?;
+        break :blk .{
+            .url = resolved,
+            .status = response.status,
+            .content_type = response.content_type,
+            .body = response.body.items,
+        };
+    };
+    try self.applyStylesheet(link, loaded, generation);
+}
+
+pub const StylesheetResponse = struct {
+    url: [:0]const u8,
+    // 0 when the request failed.
+    status: u16,
+    content_type: ?[]const u8,
+    body: []const u8,
+};
+
+// Gives a link the stylesheet it asked for when it was at `generation`.
+pub fn applyStylesheet(self: *Frame, link: *Element.Html.Link, response: StylesheetResponse, generation: u32) !void {
+    const status = response.status;
+    const body = response.body;
+    const resolved = response.url;
+    const element = link.asElement();
+
+    if (status < 200 or status >= 300) {
+        log.info(.http, "external stylesheet status", .{ .status = status, .url = resolved });
         return self.queueLinkEvent(link, .@"error", generation);
     }
 
-    if (response.body.items.len > MAX_STYLESHEET_BYTES) {
+    if (body.len > MAX_STYLESHEET_BYTES) {
         log.debug(.http, "external stylesheet too large", .{
-            .bytes = response.body.items.len,
+            .bytes = body.len,
             .max = MAX_STYLESHEET_BYTES,
             .url = resolved,
         });
@@ -3110,7 +3126,9 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     else
         null;
     const protocol_charset = if (content_type) |*mime| mime.explicitCharset() else null;
-    const text = try css_charset.decode(arena.allocator(), response.body.items, protocol_charset, self.charset);
+    const arena = try self._session.getArena(.large, "Frame.applyStylesheet");
+    defer arena.release();
+    const text = try css_charset.decode(arena.allocator(), body, protocol_charset, self.charset);
     sheet.replaceSync(text, self) catch |err| {
         log.debug(.http, "external stylesheet parse", .{ .err = err, .url = resolved });
         return self.queueLinkEvent(link, .@"error", generation);
@@ -3118,6 +3136,32 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     sheet._href = try self.page_arena.dupe(u8, resolved);
 
     try self.queueLinkEvent(link, .load, generation);
+}
+
+fn fetchStylesheet(self: *Frame, element: *Element, url: [:0]const u8) !HttpClient.SyncResponse {
+    // `submitSync` registers a blocking request for this frame; the client's
+    // dispatcher holds back every OTHER transfer's callbacks for the frame
+    // while it's registered (they'd run JS on the parser's stack) and delivers
+    // them on the next tick after the sync fetch returns.
+
+    // A potential-CORS request, as a classic script's: without crossorigin,
+    // no-cors with credentials (Chrome sends cookies to a cross-site one).
+    const cors = ScriptManager.corsSettings(element, false);
+    const transfer = try self.newRequest(.{
+        .url = url,
+        .method = .GET,
+        .origin = self.origin,
+        .request_mode = cors.request_mode,
+        .credentials_mode = cors.credentials_mode,
+        .resource_type = .stylesheet,
+        .shutdown_callback = HttpClient.noopShutdown, // submitSync installs its own
+    });
+    {
+        errdefer transfer.deinit();
+        try transfer.setHeader("Accept", preload.Stylesheet.accept, .{});
+        try self.headersForRequest(transfer, .{});
+    }
+    return transfer.submitSync(.{});
 }
 
 // https://html.spec.whatwg.org/multipage/iframe-embed-object.html#iframe-load-event-steps

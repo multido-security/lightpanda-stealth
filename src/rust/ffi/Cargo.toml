@@ -11,5 +11,6 @@ crate-type = ["staticlib"]
 [dependencies]
 lightpanda-hint = { path = "../hint" }
 lightpanda-html5ever = { path = "../html5ever" }
+lightpanda-image = { path = "../image" }
 lightpanda-render = { path = "../render" }
 lightpanda-webaudio = { path = "../webaudio" }

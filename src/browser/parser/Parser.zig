@@ -221,11 +221,12 @@ const Error = struct {
     };
 };
 
-pub const PrescanResource = h5e.PrescanResource;
+pub const PrescanFound = h5e.PrescanFound;
+pub const PrescanPriority = h5e.PrescanPriority;
 const PrescanCallback = h5e.PrescanCallback;
 
 // Preload scanner: a tokenizer-only pass over a buffered document, reporting
-// fetchable script resources (and the first <base href>) through `callback`.
+// fetchable resources (and the first <base href>) through `callback`.
 // Builds no tree; purely a hint source.
 pub fn prescan(html: []const u8, charset: []const u8, ctx: *anyopaque, callback: PrescanCallback) void {
     h5e.html5ever_prescan(html.ptr, html.len, charset.ptr, charset.len, ctx, callback);
@@ -803,6 +804,11 @@ fn _appendCallback(self: *Parser, parent_pn: *ParsedNode, node_or_text: h5e.Node
             try self.frame.appendNew(parent, child, root);
             child_pn.root = root;
             child_pn.root_version = parent_pn.root_version;
+
+            const http_owner = &self.frame._http_owner;
+            if (http_owner.tight and self.frame._parse_mode == .document and child.is(Element.Html.Body) != null) {
+                self.frame._session.browser.http_client.loosenLoads(http_owner);
+            }
         },
         .text => |txt| {
             const parent = parent_pn.node;

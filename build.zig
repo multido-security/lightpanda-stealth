@@ -137,6 +137,7 @@ pub fn build(b: *Build) !void {
     linkV8(b, lightpanda_module, enable_asan, enable_tsan, v8_for_link, shared_v8);
     linkCurl(b, lightpanda_module, deps, enable_tsan, orderfile != null);
     linkRust(b, lightpanda_module, deps, prebuilt_rust_path);
+    linkImageCodecs(b, lightpanda_module, deps, enable_tsan, orderfile != null);
     linkZenai(b, lightpanda_module);
     linkIsocline(b, lightpanda_module);
     linkSqlite(b, lightpanda_module, deps, enable_csan, enable_tsan, orderfile != null);
@@ -388,9 +389,8 @@ fn actionDefault(action: []const u8, key: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Applies build_tools/patch_http2.zig to libcurl's lib/http2.c or lib/http.c,
-/// or nghttp2's lib/nghttp2_submit.c.
-fn patchHttp2(b: *Build, library: enum { curl, curl_http, nghttp2 }, source: Build.LazyPath) Build.LazyPath {
+/// Applies build_tools/patch_http2.zig to one of libcurl's or nghttp2's files.
+fn patchHttp2(b: *Build, library: enum { curl, curl_http, curl_request, curl_conncache, curl_multi, curl_url, curl_https_connect, curl_ws, nghttp2, nghttp2_hd }, source: Build.LazyPath) Build.LazyPath {
     const tool = b.addExecutable(.{
         .name = "patch_http2",
         .root_module = b.createModule(.{
@@ -405,7 +405,14 @@ fn patchHttp2(b: *Build, library: enum { curl, curl_http, nghttp2 }, source: Bui
     return run.addOutputFileArg2(switch (library) {
         .curl => "http2.c",
         .curl_http => "http.c",
+        .curl_request => "request.c",
+        .curl_conncache => "conncache.c",
+        .curl_multi => "multi.c",
+        .curl_url => "url.c",
+        .curl_https_connect => "cf-https-connect.c",
+        .curl_ws => "ws.c",
         .nghttp2 => "nghttp2_submit.c",
+        .nghttp2_hd => "nghttp2_hd.c",
     }, .{});
 }
 
@@ -495,6 +502,262 @@ fn linkRust(b: *Build, mod: *Build.Module, deps: Deps, prebuilt_rust_path: ?[]co
 
     const obj = out_dir.path(b, out_subdir).path(b, "liblightpanda_ffi.a");
     mod.addObjectFile(obj);
+}
+
+/// libjpeg-turbo and libwebp, as Chrome has them, behind src/sys/image_codecs.c.
+fn linkImageCodecs(b: *Build, mod: *Build.Module, deps: Deps, is_tsan: bool, section: bool) void {
+    const jpeg = b.dependency("libjpeg_turbo", .{});
+    const webp = b.dependency("libwebp", .{});
+
+    const c = cLibModule(b, deps.target, deps.optimize, is_tsan);
+    const lib = sectionize(b.addLibrary(.{ .name = "image_codecs", .root_module = c }), section);
+
+    const jconfig = b.addWriteFiles();
+    _ = jconfig.add("jconfig.h",
+        \\#define JPEG_LIB_VERSION 62
+        \\#define LIBJPEG_TURBO_VERSION 3.1.3
+        \\#define LIBJPEG_TURBO_VERSION_NUMBER 3001003
+        \\#define MEM_SRCDST_SUPPORTED 1
+        \\#ifndef BITS_IN_JSAMPLE
+        \\#define BITS_IN_JSAMPLE 8
+        \\#endif
+        \\
+    );
+    _ = jconfig.add("jconfigint.h",
+        \\#define BUILD ""
+        \\#define HIDDEN __attribute__((visibility("hidden")))
+        \\#undef inline
+        \\#define INLINE __inline__
+        \\#define THREAD_LOCAL __thread
+        \\#define PACKAGE_NAME "libjpeg-turbo"
+        \\#define VERSION "3.1.3"
+        \\#define SIZEOF_SIZE_T __SIZEOF_SIZE_T__
+        \\#define HAVE_BUILTIN_CTZL
+        \\#define FALLTHROUGH __attribute__((fallthrough));
+        \\#ifndef BITS_IN_JSAMPLE
+        \\#define BITS_IN_JSAMPLE 8
+        \\#endif
+        \\
+    );
+    _ = jconfig.add("jversion.h",
+        \\#define JVERSION "6b  27-Mar-1998"
+        \\#define JCOPYRIGHT1 "Copyright (C) 1991-2025 The libjpeg-turbo Project and many others"
+        \\#define JCOPYRIGHT2 ""
+        \\#define JCOPYRIGHT_SHORT "Copyright (C) 1991-2025 The libjpeg-turbo Project and many others"
+        \\
+    );
+    c.addIncludePath(jconfig.getDirectory());
+    c.addIncludePath(jpeg.path("src"));
+    c.addIncludePath(webp.path(""));
+    c.addIncludePath(webp.path("src"));
+    c.addCSourceFile(.{ .file = b.path("src/sys/image_codecs.c") });
+    // No SIMD: the C code gives the same values.
+    c.addCSourceFiles(.{
+        .root = jpeg.path("src"),
+        .files = &.{
+            "jcapimin.c",
+            "wrapper/jcapistd-8.c",
+            "wrapper/jcapistd-12.c",
+            "wrapper/jcapistd-16.c",
+            "wrapper/jccoefct-8.c",
+            "wrapper/jccoefct-12.c",
+            "wrapper/jccolor-8.c",
+            "wrapper/jccolor-12.c",
+            "wrapper/jccolor-16.c",
+            "wrapper/jcdctmgr-8.c",
+            "wrapper/jcdctmgr-12.c",
+            "wrapper/jcdiffct-8.c",
+            "wrapper/jcdiffct-12.c",
+            "wrapper/jcdiffct-16.c",
+            "jchuff.c",
+            "jcicc.c",
+            "jcinit.c",
+            "jclhuff.c",
+            "wrapper/jclossls-8.c",
+            "wrapper/jclossls-12.c",
+            "wrapper/jclossls-16.c",
+            "wrapper/jcmainct-8.c",
+            "wrapper/jcmainct-12.c",
+            "wrapper/jcmainct-16.c",
+            "jcmarker.c",
+            "jcmaster.c",
+            "jcomapi.c",
+            "jcparam.c",
+            "jcphuff.c",
+            "wrapper/jcprepct-8.c",
+            "wrapper/jcprepct-12.c",
+            "wrapper/jcprepct-16.c",
+            "wrapper/jcsample-8.c",
+            "wrapper/jcsample-12.c",
+            "wrapper/jcsample-16.c",
+            "jctrans.c",
+            "jdapimin.c",
+            "wrapper/jdapistd-8.c",
+            "wrapper/jdapistd-12.c",
+            "wrapper/jdapistd-16.c",
+            "jdatadst.c",
+            "jdatasrc.c",
+            "wrapper/jdcoefct-8.c",
+            "wrapper/jdcoefct-12.c",
+            "wrapper/jdcolor-8.c",
+            "wrapper/jdcolor-12.c",
+            "wrapper/jdcolor-16.c",
+            "wrapper/jddctmgr-8.c",
+            "wrapper/jddctmgr-12.c",
+            "wrapper/jddiffct-8.c",
+            "wrapper/jddiffct-12.c",
+            "wrapper/jddiffct-16.c",
+            "jdhuff.c",
+            "jdicc.c",
+            "jdinput.c",
+            "jdlhuff.c",
+            "wrapper/jdlossls-8.c",
+            "wrapper/jdlossls-12.c",
+            "wrapper/jdlossls-16.c",
+            "wrapper/jdmainct-8.c",
+            "wrapper/jdmainct-12.c",
+            "wrapper/jdmainct-16.c",
+            "jdmarker.c",
+            "jdmaster.c",
+            "wrapper/jdmerge-8.c",
+            "wrapper/jdmerge-12.c",
+            "jdphuff.c",
+            "wrapper/jdpostct-8.c",
+            "wrapper/jdpostct-12.c",
+            "wrapper/jdpostct-16.c",
+            "wrapper/jdsample-8.c",
+            "wrapper/jdsample-12.c",
+            "wrapper/jdsample-16.c",
+            "jdtrans.c",
+            "jerror.c",
+            "jfdctflt.c",
+            "wrapper/jfdctfst-8.c",
+            "wrapper/jfdctfst-12.c",
+            "wrapper/jfdctint-8.c",
+            "wrapper/jfdctint-12.c",
+            "wrapper/jidctflt-8.c",
+            "wrapper/jidctflt-12.c",
+            "wrapper/jidctfst-8.c",
+            "wrapper/jidctfst-12.c",
+            "wrapper/jidctint-8.c",
+            "wrapper/jidctint-12.c",
+            "wrapper/jidctred-8.c",
+            "wrapper/jidctred-12.c",
+            "jmemmgr.c",
+            "jmemnobs.c",
+            "jpeg_nbits.c",
+            "wrapper/jquant1-8.c",
+            "wrapper/jquant1-12.c",
+            "wrapper/jquant2-8.c",
+            "wrapper/jquant2-12.c",
+            "wrapper/jutils-8.c",
+            "wrapper/jutils-12.c",
+            "wrapper/jutils-16.c",
+        },
+    });
+    c.addCSourceFiles(.{
+        .root = webp.path(""),
+        .files = &.{
+            "src/dec/alpha_dec.c",
+            "src/dec/buffer_dec.c",
+            "src/dec/frame_dec.c",
+            "src/dec/idec_dec.c",
+            "src/dec/io_dec.c",
+            "src/dec/quant_dec.c",
+            "src/dec/tree_dec.c",
+            "src/dec/vp8_dec.c",
+            "src/dec/vp8l_dec.c",
+            "src/dec/webp_dec.c",
+            "src/demux/demux.c",
+            "src/dsp/alpha_processing.c",
+            "src/dsp/alpha_processing_sse2.c",
+            "src/dsp/alpha_processing_sse41.c",
+            "src/dsp/cost.c",
+            "src/dsp/cost_sse2.c",
+            "src/dsp/cpu.c",
+            "src/dsp/dec.c",
+            "src/dsp/dec_clip_tables.c",
+            "src/dsp/dec_sse2.c",
+            "src/dsp/dec_sse41.c",
+            "src/dsp/enc.c",
+            "src/dsp/enc_sse2.c",
+            "src/dsp/enc_sse41.c",
+            "src/dsp/filters.c",
+            "src/dsp/filters_sse2.c",
+            "src/dsp/lossless.c",
+            "src/dsp/lossless_avx2.c",
+            "src/dsp/lossless_enc.c",
+            "src/dsp/lossless_enc_avx2.c",
+            "src/dsp/lossless_enc_sse2.c",
+            "src/dsp/lossless_enc_sse41.c",
+            "src/dsp/lossless_sse2.c",
+            "src/dsp/lossless_sse41.c",
+            "src/dsp/rescaler.c",
+            "src/dsp/rescaler_sse2.c",
+            "src/dsp/ssim.c",
+            "src/dsp/ssim_sse2.c",
+            "src/dsp/upsampling.c",
+            "src/dsp/upsampling_sse2.c",
+            "src/dsp/upsampling_sse41.c",
+            "src/dsp/yuv.c",
+            "src/dsp/yuv_sse2.c",
+            "src/dsp/yuv_sse41.c",
+            "src/dsp/alpha_processing_neon.c",
+            "src/dsp/cost_neon.c",
+            "src/dsp/dec_neon.c",
+            "src/dsp/enc_neon.c",
+            "src/dsp/filters_neon.c",
+            "src/dsp/lossless_enc_neon.c",
+            "src/dsp/lossless_neon.c",
+            "src/dsp/rescaler_neon.c",
+            "src/dsp/upsampling_neon.c",
+            "src/dsp/yuv_neon.c",
+            "src/enc/alpha_enc.c",
+            "src/enc/analysis_enc.c",
+            "src/enc/backward_references_cost_enc.c",
+            "src/enc/backward_references_enc.c",
+            "src/enc/config_enc.c",
+            "src/enc/cost_enc.c",
+            "src/enc/filter_enc.c",
+            "src/enc/frame_enc.c",
+            "src/enc/histogram_enc.c",
+            "src/enc/iterator_enc.c",
+            "src/enc/near_lossless_enc.c",
+            "src/enc/picture_csp_enc.c",
+            "src/enc/picture_enc.c",
+            "src/enc/picture_psnr_enc.c",
+            "src/enc/picture_rescale_enc.c",
+            "src/enc/picture_tools_enc.c",
+            "src/enc/predictor_enc.c",
+            "src/enc/quant_enc.c",
+            "src/enc/syntax_enc.c",
+            "src/enc/token_enc.c",
+            "src/enc/tree_enc.c",
+            "src/enc/vp8l_enc.c",
+            "src/enc/webp_enc.c",
+            "src/utils/bit_reader_utils.c",
+            "src/utils/bit_writer_utils.c",
+            "src/utils/color_cache_utils.c",
+            "src/utils/filters_utils.c",
+            "src/utils/huffman_encode_utils.c",
+            "src/utils/huffman_utils.c",
+            "src/utils/palette.c",
+            "src/utils/quant_levels_dec_utils.c",
+            "src/utils/quant_levels_utils.c",
+            "src/utils/random_utils.c",
+            "src/utils/rescaler_utils.c",
+            "src/utils/thread_utils.c",
+            "src/utils/utils.c",
+            "sharpyuv/sharpyuv.c",
+            "sharpyuv/sharpyuv_cpu.c",
+            "sharpyuv/sharpyuv_csp.c",
+            "sharpyuv/sharpyuv_dsp.c",
+            "sharpyuv/sharpyuv_gamma.c",
+            "sharpyuv/sharpyuv_sse2.c",
+            "sharpyuv/sharpyuv_neon.c",
+        },
+    });
+    mod.linkLibrary(lib);
 }
 
 /// Registers every file under `root` (relative to the build root) as an
@@ -775,23 +1038,29 @@ fn buildNghttp2(b: *Build, target: Build.ResolvedTarget, optimize: std.lang.Opti
         "-DHAVE_ARPA_INET_H",
         "-DHAVE_NETINET_IN_H",
     };
-    // Patched so requests carry Chrome's priority.
+    // Patched so requests carry Chrome's priority and header compression.
     mod.addIncludePath(dep.path("lib"));
     mod.addCSourceFile(.{
         .file = patchHttp2(b, .nghttp2, dep.path("lib/nghttp2_submit.c")),
+        .flags = flags,
+    });
+    mod.addCSourceFile(.{
+        .file = patchHttp2(b, .nghttp2_hd, dep.path("lib/nghttp2_hd.c")),
         .flags = flags,
     });
     mod.addCSourceFiles(.{
         .root = dep.path("lib"),
         .flags = flags,
         .files = &.{
-            "sfparse.c",                 "nghttp2_alpn.c",   "nghttp2_buf.c",
-            "nghttp2_callbacks.c",       "nghttp2_debug.c",  "nghttp2_extpri.c",
-            "nghttp2_frame.c",           "nghttp2_hd.c",     "nghttp2_hd_huffman.c",
-            "nghttp2_hd_huffman_data.c", "nghttp2_helper.c", "nghttp2_http.c",
-            "nghttp2_map.c",             "nghttp2_mem.c",    "nghttp2_option.c",
-            "nghttp2_outbound_item.c",   "nghttp2_pq.c",     "nghttp2_priority_spec.c",
-            "nghttp2_queue.c",           "nghttp2_rcbuf.c",  "nghttp2_session.c",
+            "sfparse.c",           "nghttp2_alpn.c",  "nghttp2_buf.c",
+            "nghttp2_callbacks.c", "nghttp2_debug.c", "nghttp2_extpri.c",
+            "nghttp2_frame.c",           "nghttp2_hd_huffman.c", // nghttp2_hd.c: patched, above
+            "nghttp2_hd_huffman_data.c", "nghttp2_helper.c",
+            "nghttp2_http.c",            "nghttp2_map.c",
+            "nghttp2_mem.c",             "nghttp2_option.c",
+            "nghttp2_outbound_item.c",   "nghttp2_pq.c",
+            "nghttp2_priority_spec.c",   "nghttp2_queue.c",
+            "nghttp2_rcbuf.c",           "nghttp2_session.c",
             "nghttp2_stream.c",  "nghttp2_version.c", // nghttp2_submit.c: patched, above
             "nghttp2_ratelim.c", "nghttp2_time.c",
         },
@@ -1030,96 +1299,104 @@ fn buildCurl(
 
     const lib = sectionize(b.addLibrary(.{ .name = "curl", .root_module = mod }), section);
     mod.addConfigHeader(curl_config);
-    // lib/http2.c and lib/http.c, patched so the HTTP/2 connection looks like
-    // Chrome's.
-    mod.addCSourceFile(.{
-        .file = patchHttp2(b, .curl, dep.path("lib/http2.c")),
-        .flags = &.{
-            "-D_GNU_SOURCE",
-            "-DHAVE_CONFIG_H",
-            "-DCURL_STATICLIB",
-            "-DBUILDING_LIBCURL",
-        },
-    });
-    mod.addCSourceFile(.{
-        .file = patchHttp2(b, .curl_http, dep.path("lib/http.c")),
-        .flags = &.{
-            "-D_GNU_SOURCE",
-            "-DHAVE_CONFIG_H",
-            "-DCURL_STATICLIB",
-            "-DBUILDING_LIBCURL",
-        },
-    });
+    const flags: []const []const u8 = &.{
+        "-D_GNU_SOURCE",
+        "-DHAVE_CONFIG_H",
+        "-DCURL_STATICLIB",
+        "-DBUILDING_LIBCURL",
+    };
+    // Patched so connections look like Chrome's.
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl, dep.path("lib/http2.c")), .flags = flags });
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl_http, dep.path("lib/http.c")), .flags = flags });
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl_request, dep.path("lib/request.c")), .flags = flags });
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl_conncache, dep.path("lib/conncache.c")), .flags = flags });
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl_multi, dep.path("lib/multi.c")), .flags = flags });
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl_url, dep.path("lib/url.c")), .flags = flags });
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl_https_connect, dep.path("lib/cf-https-connect.c")), .flags = flags });
+    mod.addCSourceFile(.{ .file = patchHttp2(b, .curl_ws, dep.path("lib/ws.c")), .flags = flags });
     lib.installHeadersDirectory(dep.path("include/curl"), "curl", .{});
     mod.addCSourceFiles(.{
         .root = dep.path("lib"),
-        .flags = &.{
-            "-D_GNU_SOURCE",
-            "-DHAVE_CONFIG_H",
-            "-DCURL_STATICLIB",
-            "-DBUILDING_LIBCURL",
-        },
+        .flags = flags,
         .files = &.{
             // You can include all files from lib, libcurl uses #ifdef-guards to exclude code for disabled functions
-            "altsvc.c",           "amigaos.c",          "api.c",               "bufq.c",
-            "bufref.c",           "cf-h1-proxy.c",      "cf-h2-proxy.c",       "cf-haproxy.c",
-            "cf-https-connect.c", "cfilters.c",         "cf-ip-happy.c",       "cf-recvbuf.c",
-            "cf-setup.c",         "cf-socket.c",        "conncache.c",         "connect.c",
-            "content_encoding.c", "cookie.c",           "creds.c",             "cshutdn.c",
-            "curl_addrinfo.c",    "curl_ed25519.c",     "curl_endian.c",       "curl_fnmatch.c",
-            "curl_fopen.c",       "curl_gethostname.c", "curl_get_line.c",     "curl_gssapi.c",
-            "curl_memrchr.c",     "curl_ntlm_core.c",   "curl_range.c",        "curl_sasl.c",
-            "curl_sha512_256.c",  "curl_share.c",       "curl_sspi.c",         "curl_threads.c",
-            "curl_trc.c",         "curlx/base64.c",     "curlx/basename.c",    "curlx/dynbuf.c",
-            "curlx/inet_ntop.c",  "curlx/inet_pton.c",  "curlx/multibyte.c",   "curlx/nonblock.c",
-            "curlx/snprintf.c",   "curlx/strcopy.c",    "curlx/strdup.c",      "curlx/strerr.c",
-            "curlx/strparse.c",   "curlx/timediff.c",   "curlx/timeval.c",     "curlx/version_win32.c",
-            "curlx/wait.c",       "curlx/warnless.c",   "curlx/win32-fopen.c", "curlx/winapi.c",
-            "cw-out.c",           "cw-pause.c",         "dict.c",              "dllmain.c",
-            "dynhds.c",           "easy.c",             "easygetopt.c",        "easyoptions.c",
-            "escape.c",           "fake_addrinfo.c",    "file.c",              "fileinfo.c",
-            "formdata.c",         "ftp.c",              "ftplistparser.c",     "getenv.c",
-            "getinfo.c",          "gopher.c",           "hash.c",              "headers.c",
-            "hmac.c",                "hsts.c",                  "http1.c", // http2.c, http.c: patched, below
-            "http_aws_sigv4.c",      "http_chunks.c",           "http_digest.c",
-            "http_httpsig.c",        "http_negotiate.c",        "http_ntlm.c",
-            "http_proxy.c",          "idn.c",                   "if2ip.c",
-            "imap.c",                "ldap.c",                  "llist.c",
-            "macos.c",               "md4.c",                   "md5.c",
-            "memdebug.c",            "mime.c",                  "mprintf.c",
-            "mqtt.c",                "multi.c",                 "multi_ev.c",
-            "multi_ntfy.c",          "netrc.c",                 "openldap.c",
-            "parsedate.c",           "peer.c",                  "pingpong.c",
-            "pop3.c",                "progress.c",              "protocol.c",
-            "proxy.c",               "psl.c",                   "ptrarray.c",
-            "rand.c",                "ratelimit.c",             "request.c",
-            "rtsp.c",                "select.c",                "sendf.c",
-            "setopt.c",              "sha256.c",                "slist.c",
-            "smtp.c",                "socketpair.c",            "socks.c",
-            "socks_gssapi.c",        "socks_sspi.c",            "splay.c",
-            "strcase.c",             "strequal.c",              "strerror.c",
-            "telnet.c",              "tftp.c",                  "thrdpool.c",
-            "thrdqueue.c",           "transfer.c",              "u32_ptrset.c",
-            "u8_strset.c",           "uint-bset.c",             "uint-spbset.c",
-            "uint-table.c",          "urlapi.c",                "url.c",
-            "vauth/cleartext.c",     "vauth/cram.c",            "vauth/digest.c",
-            "vauth/digest_sspi.c",   "vauth/gsasl.c",           "vauth/krb5_gssapi.c",
-            "vauth/krb5_sspi.c",     "vauth/ntlm.c",            "vauth/ntlm_sspi.c",
-            "vauth/oauth2.c",        "vauth/spnego_gssapi.c",   "vauth/spnego_sspi.c",
-            "vauth/vauth.c",         "vdns/asyn-ares.c",        "vdns/asyn-base.c",
-            "vdns/asyn-thrdd.c",     "vdns/cf-dns.c",           "vdns/dnscache.c",
-            "vdns/doh.c",            "vdns/hostip4.c",          "vdns/hostip6.c",
-            "vdns/hostip.c",         "vdns/httpsrr.c",          "version.c",
-            "vquic/capsule.c",       "vquic/cf-capsule.c",      "vquic/cf-ngtcp2.c",
-            "vquic/cf-ngtcp2-cmn.c", "vquic/cf-ngtcp2-proxy.c", "vquic/cf-quiche.c",
-            "vquic/vquic.c",         "vquic/vquic-tls.c",       "vssh/libssh2.c",
-            "vssh/libssh.c",         "vssh/vssh.c",             "vtls/apple.c",
-            "vtls/cipher_suite.c",   "vtls/gtls.c",             "vtls/hostcheck.c",
-            "vtls/keylog.c",         "vtls/mbedtls.c",          "vtls/openssl.c",
-            "vtls/rustls.c",         "vtls/schannel.c",         "vtls/schannel_verify.c",
-            "vtls/vtls.c",           "vtls/vtls_config.c",      "vtls/vtls_scache.c",
-            "vtls/vtls_spack.c",     "vtls/wolfssl.c",          "vtls/x509asn1.c",
-            "ws.c",
+            "altsvc.c",   "amigaos.c",     "api.c",         "bufq.c",
+            "bufref.c",   "cf-h1-proxy.c", "cf-h2-proxy.c", "cf-haproxy.c",
+            "cfilters.c", "cf-ip-happy.c", "cf-recvbuf.c",
+            "cf-setup.c",         "cf-socket.c",       "connect.c", // conncache.c: patched, above
+            "content_encoding.c", "cookie.c",          "creds.c",
+            "cshutdn.c",          "curl_addrinfo.c",   "curl_ed25519.c",
+            "curl_endian.c",      "curl_fnmatch.c",    "curl_fopen.c",
+            "curl_gethostname.c", "curl_get_line.c",   "curl_gssapi.c",
+            "curl_memrchr.c",     "curl_ntlm_core.c",  "curl_range.c",
+            "curl_sasl.c",        "curl_sha512_256.c", "curl_share.c",
+            "curl_sspi.c",        "curl_threads.c",    "curl_trc.c",
+            "curlx/base64.c",     "curlx/basename.c",  "curlx/dynbuf.c",
+            "curlx/inet_ntop.c",  "curlx/inet_pton.c", "curlx/multibyte.c",
+            "curlx/nonblock.c",   "curlx/snprintf.c",  "curlx/strcopy.c",
+            "curlx/strdup.c",     "curlx/strerr.c",    "curlx/strparse.c",
+            "curlx/timediff.c",   "curlx/timeval.c",   "curlx/version_win32.c",
+            "curlx/wait.c",       "curlx/warnless.c",  "curlx/win32-fopen.c",
+            "curlx/winapi.c",     "cw-out.c",          "cw-pause.c",
+            "dict.c",             "dllmain.c",         "dynhds.c",
+            "easy.c",             "easygetopt.c",      "easyoptions.c",
+            "escape.c",           "fake_addrinfo.c",   "file.c",
+            "fileinfo.c",         "formdata.c",        "ftp.c",
+            "ftplistparser.c",    "getenv.c",          "getinfo.c",
+            "gopher.c",           "hash.c",            "headers.c",
+            "hmac.c",           "hsts.c",           "http1.c", // http2.c, http.c: patched, above
+            "http_aws_sigv4.c", "http_chunks.c",    "http_digest.c",
+            "http_httpsig.c",   "http_negotiate.c", "http_ntlm.c",
+            "http_proxy.c",     "idn.c",            "if2ip.c",
+            "imap.c",           "ldap.c",           "llist.c",
+            "macos.c",          "md4.c",            "md5.c",
+            "memdebug.c",       "mime.c",           "mprintf.c",
+            "mqtt.c",           "multi_ev.c",       "multi_ntfy.c",
+            "netrc.c",          "openldap.c",       "parsedate.c",
+            "peer.c",           "pingpong.c",       "pop3.c",
+            "progress.c",       "protocol.c",       "proxy.c",
+            "psl.c",            "ptrarray.c",
+            "rand.c",                  "ratelimit.c", // request.c: patched, above
+            "rtsp.c",                  "select.c",
+            "sendf.c",                 "setopt.c",
+            "sha256.c",                "slist.c",
+            "smtp.c",                  "socketpair.c",
+            "socks.c",                 "socks_gssapi.c",
+            "socks_sspi.c",            "splay.c",
+            "strcase.c",               "strequal.c",
+            "strerror.c",              "telnet.c",
+            "tftp.c",                  "thrdpool.c",
+            "thrdqueue.c",             "transfer.c",
+            "u32_ptrset.c",            "u8_strset.c",
+            "uint-bset.c",             "uint-spbset.c",
+            "uint-table.c",            "urlapi.c",
+            "vauth/cleartext.c",       "vauth/cram.c",
+            "vauth/digest.c",          "vauth/digest_sspi.c",
+            "vauth/gsasl.c",           "vauth/krb5_gssapi.c",
+            "vauth/krb5_sspi.c",       "vauth/ntlm.c",
+            "vauth/ntlm_sspi.c",       "vauth/oauth2.c",
+            "vauth/spnego_gssapi.c",   "vauth/spnego_sspi.c",
+            "vauth/vauth.c",           "vdns/asyn-ares.c",
+            "vdns/asyn-base.c",        "vdns/asyn-thrdd.c",
+            "vdns/cf-dns.c",           "vdns/dnscache.c",
+            "vdns/doh.c",              "vdns/hostip4.c",
+            "vdns/hostip6.c",          "vdns/hostip.c",
+            "vdns/httpsrr.c",          "version.c",
+            "vquic/capsule.c",         "vquic/cf-capsule.c",
+            "vquic/cf-ngtcp2.c",       "vquic/cf-ngtcp2-cmn.c",
+            "vquic/cf-ngtcp2-proxy.c", "vquic/cf-quiche.c",
+            "vquic/vquic.c",           "vquic/vquic-tls.c",
+            "vssh/libssh2.c",          "vssh/libssh.c",
+            "vssh/vssh.c",             "vtls/apple.c",
+            "vtls/cipher_suite.c",     "vtls/gtls.c",
+            "vtls/hostcheck.c",        "vtls/keylog.c",
+            "vtls/mbedtls.c",          "vtls/openssl.c",
+            "vtls/rustls.c",           "vtls/schannel.c",
+            "vtls/schannel_verify.c",  "vtls/vtls.c",
+            "vtls/vtls_config.c",      "vtls/vtls_scache.c",
+            "vtls/vtls_spack.c",       "vtls/wolfssl.c",
+            "vtls/x509asn1.c",
+            // ws.c: patched, above
         },
     });
 

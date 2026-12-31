@@ -1,0 +1,14 @@
+[package]
+name = "lightpanda-image"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "lightpanda_image"
+path = "lib.rs"
+
+[dependencies]
+# Chrome 155 encodes canvases with this crate: its rows and deflate blocks are
+# the bytes toDataURL gives.
+png = "0.18"
+gif = { version = "0.14", default-features = false, features = ["std"] }

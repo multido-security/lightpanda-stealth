@@ -254,6 +254,11 @@ test "WebApi: HTML.Link preload as image" {
     try testing.htmlRunner("element/html/link_preload_image.html", .{ .load_resources = .{ .image = true } });
 }
 
+test "WebApi: HTML.Link and images the prescan fetched" {
+    testing.silenceLog(&.{.http});
+    try testing.htmlRunner("element/html/link_prescan.html", .{ .load_resources = .{ .stylesheet = true, .image = true } });
+}
+
 test "WebApi: HTML.Link external stylesheet" {
     testing.silenceLog(&.{.http});
     try testing.htmlRunner("css/external_stylesheet.html", .{ .load_resources = .{ .stylesheet = true } });

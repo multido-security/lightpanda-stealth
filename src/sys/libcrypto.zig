@@ -323,6 +323,7 @@ pub extern fn SSL_CTX_set_verify_algorithm_prefs(ctx: *SSL_CTX, prefs: [*]const 
 pub const SSL_OP_NO_TICKET: u32 = 0x00004000;
 pub extern fn SSL_CTX_clear_options(ctx: *SSL_CTX, options: u32) u32;
 pub extern fn SSL_CTX_set_grease_enabled(ctx: *SSL_CTX, enabled: c_int) void;
+pub extern fn SSL_CTX_set_quiet_shutdown(ctx: *SSL_CTX, mode: c_int) void;
 pub extern fn SSL_CTX_set_grease_sigalgs_enabled(ctx: *SSL_CTX, enabled: c_int) void;
 pub extern fn SSL_CTX_set1_requested_trust_anchors(ctx: *SSL_CTX, ids: ?[*]const u8, ids_len: usize) c_int;
 pub extern fn SSL_CTX_set_permute_extensions(ctx: *SSL_CTX, enabled: c_int) void;

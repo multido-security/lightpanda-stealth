@@ -41,7 +41,21 @@ var serve_counts = [_]struct { name: []const u8, count: u32 = 0 }{
     .{ .name = "prescan_blocking" },
     .{ .name = "prescan_defer" },
     .{ .name = "prescan_module" },
+    .{ .name = "prescan_sheet" },
+    .{ .name = "prescan_print_sheet" },
+    .{ .name = "prescan_image" },
 };
+
+// Null for a name that isn't in serve_counts.
+fn countServed(name: []const u8) ?u32 {
+    for (&serve_counts) |*sc| {
+        if (std.mem.eql(u8, sc.name, name)) {
+            sc.count += 1;
+            return sc.count;
+        }
+    }
+    return null;
+}
 
 // Written byte for byte by /raw/<name>, so the encodedDataLength tests know
 // how many header and body bytes crossed the wire. A request carrying
@@ -473,6 +487,32 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
+    if (std.mem.startsWith(u8, path, "/serve-count/") and std.mem.endsWith(u8, path, ".css")) {
+        // The same count, as the custom property --served.
+        const name = path["/serve-count/".len .. path.len - ".css".len];
+        const count = countServed(name) orelse return req.respond("unknown counter", .{ .status = .not_found });
+        var buf: [64]u8 = undefined;
+        return req.respond(try std.mem.print(&buf, ":root {{ --served: {d}; }}", .{count}), .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/css" },
+                .{ .name = "Cache-Control", .value = "no-store" },
+            },
+        });
+    }
+
+    if (std.mem.startsWith(u8, path, "/serve-count/") and std.mem.endsWith(u8, path, ".svg")) {
+        // An image as wide as the count.
+        const name = path["/serve-count/".len .. path.len - ".svg".len];
+        const count = countServed(name) orelse return req.respond("unknown counter", .{ .status = .not_found });
+        var buf: [128]u8 = undefined;
+        return req.respond(try std.mem.print(&buf, "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{d}\" height=\"9\"/>", .{count}), .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "image/svg+xml" },
+                .{ .name = "Cache-Control", .value = "no-store" },
+            },
+        });
+    }
+
     if (std.mem.startsWith(u8, path, "/serve-count/") and std.mem.endsWith(u8, path, ".js")) {
         // Serves `window.__serve_count_<name> = N;` where N counts how many
         // times this URL has been served. Lets a fixture assert a preloaded
@@ -480,15 +520,9 @@ pub fn handle(req: *std.http.Server.Request) !void {
         // carries N == 1, while a duplicate fetch would execute N == 2.
         // no-store so the second fetch can't be satisfied by the HTTP cache.
         const name = path["/serve-count/".len .. path.len - ".js".len];
-        const slot: *u32 = blk: {
-            for (&serve_counts) |*sc| {
-                if (std.mem.eql(u8, sc.name, name)) break :blk &sc.count;
-            }
-            return req.respond("unknown counter", .{ .status = .not_found });
-        };
-        slot.* += 1;
+        const count = countServed(name) orelse return req.respond("unknown counter", .{ .status = .not_found });
         var buf: [64]u8 = undefined;
-        const body = try std.mem.print(&buf, "window.__serve_count_{s} = {d};", .{ name, slot.* });
+        const body = try std.mem.print(&buf, "window.__serve_count_{s} = {d};", .{ name, count });
         return req.respond(body, .{
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "application/javascript" },

@@ -163,6 +163,9 @@ const PreloadOpts = struct {
     // hint came from one.
     hint_element: ?*Element.Html = null,
 };
+// The Priority Blink gives a module, wherever it's asked for.
+pub const module_priority = "u=1";
+
 pub fn preloadImport(self: *ScriptManagerBase, url: [:0]const u8, referrer: []const u8, opts: PreloadOpts) !void {
     const gop = try self.imported_modules.getOrPut(self.allocator, url);
     if (gop.found_existing) {
@@ -224,6 +227,7 @@ pub fn preloadImport(self: *ScriptManagerBase, url: [:0]const u8, referrer: []co
             .request_mode = .cors,
             .credentials_mode = .same_origin,
             .resource_type = .script,
+            .h2_priority = module_priority,
             .start_callback = if (log.enabled(.http, .debug)) Script.startCallback else null,
             .header_callback = Script.headerCallback,
             .data_callback = Script.dataCallback,
@@ -246,8 +250,25 @@ pub fn preloadImport(self: *ScriptManagerBase, url: [:0]const u8, referrer: []co
 // started (the module is already fetched/fetching): no event will fire on
 // the link.
 pub fn preloadModuleHint(self: *ScriptManagerBase, element: ?*Element.Html, url: [:0]const u8, referrer: []const u8) !bool {
-    if (self.imported_modules.contains(url)) {
-        return false;
+    if (self.imported_modules.getPtr(url)) |entry| {
+        // A <link rel=modulepreload> the prescan got to first.
+        const link = element orelse return false;
+        switch (entry.state) {
+            .loading => |script| {
+                if (script.hint_element != null) {
+                    return false;
+                }
+                script.hint_element = link;
+                return true;
+            },
+            .done => return false,
+            // https://html.spec.whatwg.org/#link-type-modulepreload: a failed
+            // module fires error, however long ago it failed.
+            .err => {
+                try self.owner.frame.queueElementEvent(link, .@"error");
+                return true;
+            },
+        }
     }
     try self.preloadImport(url, referrer, .{ .hint = true, .hint_element = element });
     return true;
@@ -461,6 +482,7 @@ pub fn getAsyncImport(self: *ScriptManagerBase, url: [:0]const u8, cb: ImportAsy
         .url = url,
         .method = .GET,
         .resource_type = .script,
+        .h2_priority = module_priority,
         .origin = owner.origin(),
         .request_mode = .cors,
         .credentials_mode = .same_origin,

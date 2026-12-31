@@ -302,7 +302,7 @@ pub fn send(self: *XMLHttpRequest, body_: ?BodyInit, exec_: *const Execution) !v
             // setRequestHeader.
             if (extracted.content_type) |ct| {
                 if (try self._request_headers.has("content-type", exec_) == false) {
-                    try self._request_headers.append("content-type", ct, exec_);
+                    try self._request_headers.append("Content-Type", ct, exec_);
                 }
             }
         }
@@ -323,6 +323,7 @@ pub fn send(self: *XMLHttpRequest, body_: ?BodyInit, exec_: *const Execution) !v
         .request_mode = .cors,
         .origin = exec.origin(),
         .resource_type = .xhr,
+        .h2_priority = if (self._async) null else "u=0, i",
         .timeout_ms = self._timeout,
         .header_callback = httpHeaderDoneCallback,
         .data_callback = httpDataCallback,

@@ -1,6 +1,6 @@
 # Handoff: Chrome parity for Cloudflare's challenge
 
-Branch: `experimental-chrome-parity`. State as of 2026-12-29.
+Branch: `experimental-chrome-parity`. State as of 2026-12-30. Current work: "Canvas and WebGL output (in progress)" below.
 
 ## Goal and status
 
@@ -102,14 +102,12 @@ The default `--wait-ms 5000` allows only one challenge round. Use 20000 to see a
 
 ### Probe pages: Chrome vs Lightpanda on the same read
 
-`tools/chrome-parity/run_probe.sh NAME [lp-binary]` serves `probe/NAME.html`. It opens the page in the local Chrome, then in Lightpanda, and diffs the JSON each posts back. Options are documented in the script header:
+`tools/chrome-parity/run_probe.sh NAME [lp-binary]` serves `probe/NAME.html`. It opens the page in Chrome (driven by zendriver, headed, in a private compositor, so no window appears) and in Lightpanda at the same time, and diffs the JSON each posts back. Options are environment variables, documented in the script header: `HEADLESS`, `SKIP_CHROME=1` (diff against the saved `work/results/NAME_chrome.json`), `SERIAL=1`, `CHROME_WAIT`, `LP_EXTRA`, `LP_WAIT`, `WIDTH`, `PROBES=dir`.
 
-- `HEADLESS=1`
-- `SKIP_CHROME=1`
-- `LP_EXTRA="--load-resources worker"` (workers are off by default in `fetch`)
-
-Two probes are included:
-
+- **`probe/webgl.html`** and **`probe/canvas2d.html`:** what a page, an OffscreenCanvas and a worker read back from each. Run them with images and workers on:
+  ```bash
+  LP_EXTRA="--load-resources worker,image" LP_WAIT=60000 WIDTH=2500 tools/chrome-parity/run_probe.sh canvas2d
+  ```
 - **`probe/measure.html`:** the 90 font and text pairs the challenge passes to `measureText`, taken from a trace, with every TextMetrics field.
 - **`probe/timeres.html`:** the challenge's own timer-resolution loop, in a page and in a worker.
 
@@ -182,7 +180,7 @@ The challenge's verdict is server-side, so these come from what Chrome sends rat
   - Validated against 42 Chrome 155 captures (XHR, fetch, script, css, img, beacon, string bodies, explicit Accept, 26 custom headers). It also predicts Chrome's real topps challenge POST exactly.
   - Lightpanda now sends `Content-Length` and the default `Accept: */*` itself. libcurl had put them last and right after Host.
 - **Navigation POST order:** `content-type` and `origin` moved to Chrome's places (after `upgrade-insecure-requests` and `user-agent`), per the NetLog of topps's form POST.
-- **HTTP/2 `priority`:** Chrome sends `priority` per load priority over h2/h3 only: XHR/fetch/beacon `u=1, i`, iframe `u=0, i`, stylesheet `u=0`, image `i`, async scripts none. Over HTTP/1.1 only the top-level page sends one.
+- **HTTP/2 `priority`:** Chrome sends `priority` per load priority over h2/h3 only: XHR/fetch/beacon `u=1, i`, iframe `u=0, i`, stylesheet `u=0`, image `i`, async scripts none. Over HTTP/1.1 nothing sends one (corrected 2026-12-30 from a capture).
   - Lightpanda asks for it as `Lp-H2-Priority`. A new `lib/http.c` patch (`patch_http2.zig` `curl_http`) sends that as `priority` on HTTP/2 and drops it on HTTP/1.1.
   - The nghttp2 patch turns the urgency into the HEADERS weight, so the XHRs now carry Chrome's 220 instead of 147.
   - Checked with a local Node HTTP/2 server. `tests/net/header_order.html` checks the HTTP/1.1 side.
@@ -230,6 +228,63 @@ topps62 to topps67. All were still challenged after the click.
 - **Real threaded workers** would be a large refactor: an isolate per worker, messages through V8's ValueSerializer, and network through the page's HttpClient so that connections and cookies stay Chrome's. Not started, since topps67 says it would not be enough alone.
 - **Idle waits** (cb863f063): the solver's loop slept a fixed 20 ms when only intervals were pending, past intervals already due (the challenge sets 900 ms and 1000 ms ones). It now wakes for the next task.
 - **Round 1's slow steps** (lead 6): the V8 profile of the window between `pat` and `di` (topps65) has no hotspot. About three quarters is the challenge's own JS and V8 builtins, and a quarter is Lightpanda's Zig, which a debug build runs unoptimized.
+
+## On the wire, byte for byte (2026-12-30)
+
+`tools/chrome-parity/tcp` captures zendriver-driven Chrome 155 and Lightpanda against the same local server, in a container, and decodes both. `./all.sh lp|chrome [SCENARIO...]` captures; `show.py DIR...` prints segments, TLS records and HTTP/2 frames, `headers.py NAME...` diffs HPACK blocks, `h1.py NAME...` diffs HTTP/1.1 requests. Captures land in `work/NAME.lp` and `work/NAME.chrome`. Chrome drops its sockets when a network interface comes or goes, so don't start or stop bridge containers during its captures.
+
+- **What now matches:** every HPACK block and HTTP/1.1 request in the scenarios, frames and TLS records, WebSocket bytes, WINDOW_UPDATE thresholds, keepalive, the second socket opened next to a page's first, idle PINGs, and when connections close (no close_notify, no GOAWAY).
+- **Sockets:** an HTTP/2 session never expires, a used HTTP/1.1 one lasts 5 minutes, and an unused one a minute (Chrome's value is at most 75 s by capture; 60 s is from memory of its source). `HttpClient.sleep` keeps idle connections served while a wait has nothing in flight.
+- **Order and priority:** the prescan also fetches stylesheets and images. Until `<body>` is in, `Owner.hasLoadSlot` holds back what Blink's ResourceLoadScheduler does; `loosenLoads` ends it. `cork`/`uncork` sort what one task asks for.
+- **Cache modes:** `fetch()`'s `cache`, a script's conditional header, a range request, EventSource and a reload send Chrome's `Pragma`/`Cache-Control` (`Transfer.cacheMode`).
+- **wss:** offers `http/1.1` by ALPN, no ALPS, and resumes the page's TLS session (`setWebSocketPartition`).
+- **Known differences:**
+  - `fetch()` resolves when the body is complete, Chrome's at the headers. So a request that waits for one, or an abort halfway through a body, goes out later.
+  - Not loaded at all: `@import`, fonts, video, CSS backgrounds, prefetch, `as=font` and `as=fetch` preloads.
+  - Chrome's PRIORITY frames for images once laid out, the moment a lazy image loads, and the place of a script at the end of `<body>` (`prio`: `body.js`, `lazy.svg`, `dynamic.css`).
+  - Segment sizes under a full window, the second SYN (2 to 9 ms after the first in Chrome, under 1 ms here) and how a large compressed WebSocket message is cut depend on timing.
+  - `Sec-Fetch-User: ?1` on Chrome's second navigations comes from zendriver evaluating with `user_gesture=True`.
+  - Not measured: WebSockets over HTTP/2, redirects to another origin, cross-origin subresources.
+- **Imperva's "Pardon Our Interruption":** `fetch` dumps at `load` by default, before that page's script has set its cookie and reloaded. `--wait-until done` waits for both (checked on a local copy with a stand-in script, not on a real site).
+
+## Canvas and WebGL output (in progress, 2026-12-30)
+
+The aim is that every read of a WebGL or 2D canvas returns what headed Chrome 155 returns. **Only the groundwork is in the tree; no Web API uses it yet**, so the probes still give the numbers below.
+
+Probe results before any fix: `webgl` 550 answers the same and 557 different, `canvas2d` 99 and 496.
+
+### Groundwork in the tree
+
+- `src/rust/image` (PNG encode, PNG and GIF decode), `src/sys/image_codecs.c` with libjpeg-turbo 3.1.3 and libwebp 1.6.0 (`linkImageCodecs` in `build.zig`), Chrome's two ICC profiles in `webapi/canvas/icc`, and `webapi/canvas/image_codec.zig` over all of them.
+- The same encoder settings gave Chrome's bytes in a harness outside Lightpanda: 13 of 13 JPEG and WebP cases, 3 of 3 PNG. Not checked inside Lightpanda, nor is the PNG `iCCP` chunk for display-p3.
+- **Fix before first use:**
+  1. `lp_webp_encode` in `image_codecs.c` still has an `int opaque` parameter that the Zig extern lacks. Remove it from the C side.
+  2. `image_codec.zig` calls `image_dimensions.orientation(file)`, which doesn't exist. Split it out of `jpeg()` in `src/browser/image_dimensions.zig`, and add BMP and ICO sizes to `parse`.
+
+### Chrome's encoders
+
+- **PNG:** `Filter::Up`, deflate level 1, 4096-byte IDATs. No profile chunk for sRGB, `iCCP` for display-p3. A `float16` canvas gives a 16-bit PNG.
+- **JPEG:** premultiplied RGBX on black, 4:2:0 (4:4:4 at quality 100), `optimize_coding`, default quality 92, ICC in APP2.
+- **WebP:** lossy method 3, default quality 80. Quality 1 means lossless, method 0, quality 75. Then VP8X (flag 0x20 for the profile, 0x10 for alpha) and `ICCP`.
+- A quality outside 0..1 uses the default. Types are case-insensitive. `image/jpg`, bmp, gif and avif fall back to PNG. `convertToBlob` defaults to quality 1.
+- WebGL `alpha:false`: RGBA PNG from `toDataURL`, RGB from `toBlob` and `convertToBlob`. A 2D `alpha:false` canvas gives RGBA.
+- WebGL `premultipliedAlpha:false`: `toDataURL` and `toBlob` encode the raw values, `convertToBlob` goes through a premultiply round trip (51 becomes 52).
+
+### What differs, and the order to do it in
+
+1. **Encoders:** use `image_codec` for `toDataURL`, `toBlob` and `convertToBlob` (type, quality, the blob's MIME type), in place of `png.encode`.
+2. **WebGL pixels:** every way out of a WebGL canvas is blank (`toDataURL`, `toBlob`, `convertToBlob`, `drawImage`, `createImageBitmap`, `transferToImageBitmap`), and so are textures made from a 2D canvas, an OffscreenCanvas, an image or an ImageBitmap. Use one premultiplied snapshot: raw when `premultipliedAlpha`, alpha 255 when `alpha:false`.
+3. **Images:** keep each image's file bytes, refcounted, decode on first draw, budget about 64 MB a page. Read the whole body (`ImageLoad` tears larger images off the wire at 16 KB). `data:` and `blob:` images always load. An undecodable file fires `error`. `img.decode()` rejects with EncodingError "The source image cannot be decoded.". Cross-origin images taint the canvas (SecurityError "Tainted canvases may not be exported.").
+4. **ImageBitmap** options, the `bitmaprenderer` context, `transferControlToOffscreen` painting.
+5. **2D:** filters other than grayscale (`drop-shadow(... rgba())` is rejected for its nested parentheses), medium and high smoothing, `destination-in`/`destination-out`, gradients, paths, transforms, display-p3, float16, `ImageData`'s member order (data, width, height, colorSpace, pixelFormat).
+6. **WebGL:** contexts in workers (there are none), WebGL2 queries, syncs, samplers, transform feedback, uniform and pixel buffers, and 4x MSAA with resolved edges. `clear` rounds half to even (0.1 is 26, 0.3 is 76, 0.5 is 128); `toUnorm8` in `webgl/Image.zig` gives 25, which is right for shader output only. Extension parameters return an error; Chrome's values: CLIP_ORIGIN 36001, CLIP_DEPTH_MODE 37726, DEPTH_CLAMP false, TIMESTAMP 0, GPU_DISJOINT false, POLYGON_OFFSET_CLAMP 0, MAX_DUAL_SOURCE_DRAW_BUFFERS 1, MIN and MAX_FRAGMENT_INTERPOLATION_OFFSET -0.5 and 0.5 with 4 OFFSET_BITS, MAX_CLIP, CULL and COMBINED distances 8, CLIP_DISTANCE0 to 7 false.
+7. **SVG images** drawn through the canvas core. `createImageBitmap` of an SVG blob rejects with InvalidStateError "The source image could not be decoded.".
+8. **Text:** Arabic is much too wide, CJK, emoji, the Georgia fallback, `fontStretch` (Chrome reads back `normal`).
+9. **Last:** headed Chrome draws default 2D canvases on the GPU, so antialiased edges there vary by machine. With `willReadFrequently: true` it uses the CPU, and Lightpanda already matches many of those byte for byte.
+
+Then drop the `webgl` "unsupported feature" notice (`Canvas.zig`, `PageStatus.zig`, `tools.zig`, `cdp/domains/lp.zig`, `lightpanda.zig`) and add tests.
+
+Not tested yet: whether Chrome clears an in-document WebGL canvas after compositing without `preserveDrawingBuffer`. A detached one keeps its pixels.
 
 ## Pointer events (2026-12-29, from the pointer probe)
 
@@ -311,4 +366,4 @@ This branch carries several sessions of uncommitted work, by area:
 
 ## Tests
 
-`make test` passes 2320 of 2320 with everything up to cb863f063. Earlier, two tests failed now and then on timing (`WebApi: Frames`, and `server: HTTP command errors`, which deletes a session while page creation is still running); both pass when run alone. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.
+`make test` passed 2326 of 2326 (9 skipped) with the network work of 2026-12-30, before the canvas groundwork was added. Earlier, two tests failed now and then on timing (`WebApi: Frames`, and `server: HTTP command errors`, which deletes a session while page creation is still running); both pass when run alone. Run `zig fmt --check ./*.zig ./**/*.zig` before pushing; CI runs the same command.

@@ -22,5 +22,6 @@
 
 extern crate lightpanda_hint;
 extern crate lightpanda_html5ever;
+extern crate lightpanda_image;
 extern crate lightpanda_render;
 extern crate lightpanda_webaudio;

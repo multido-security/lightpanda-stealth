@@ -26,6 +26,7 @@ const lp = @import("lightpanda");
 const URL = @import("../URL.zig");
 const Frame = @import("../Frame.zig");
 const Factory = @import("../Factory.zig");
+const Parser = @import("../parser/Parser.zig");
 const Element = @import("../webapi/Element.zig");
 const HTMLDocument = @import("../webapi/HTMLDocument.zig");
 const image_dimensions = @import("../image_dimensions.zig");
@@ -57,12 +58,12 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         break :blk null;
     };
 
-    // A <link rel=preload as=image> already has the response: Blink takes it
+    // A <link rel=preload as=image> or the prescan already has the response: Blink takes it
     // from the memory cache at once (ImageLoader::ShouldLoadImmediately), so
     // the size is known to the next line of script. The event waits for a
     // task.
-    const preload = if (resolved_) |resolved| frame._image_preloads.get(resolved) else null;
-    if (preload) |p| {
+    const preloaded = if (resolved_) |resolved| frame._image_preloads.get(resolved) else null;
+    if (preloaded) |p| {
         if (p.state != .pending) {
             const kind = p.eventKind();
             img._complete = true;
@@ -103,7 +104,7 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         return;
     };
 
-    if (preload) |p| {
+    if (preloaded) |p| {
         // Still in flight: its response settles this image too, without a
         // second request or a second timing entry.
         try p.waiters.append(frame.page_arena, load);
@@ -118,6 +119,7 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         .request_mode = .no_cors,
         .credentials_mode = .include,
         .resource_type = .image,
+        .h2_priority = priorityOf(frame, img),
         .partial = 16 * 1024,
         .header_callback = ImageLoad.headerCallback,
         .data_callback = ImageLoad.dataCallback,
@@ -142,6 +144,52 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
     transfer.submit() catch |err| {
         log.debug(.http, "image fetch", .{ .err = err, .url = resolved });
     };
+}
+
+// The Priority of an <img>'s request that the prescan didn't make. Only the
+// parser's count towards the boosted ones.
+fn priorityOf(frame: *Frame, img: *Element.Html.Image) ?[]const u8 {
+    const element = img.asElement();
+    const fetch_priority: Parser.PrescanPriority = blk: {
+        const value = element.getAttributeSafe(.wrap("fetchpriority")) orelse break :blk .auto;
+        break :blk if (std.ascii.eqlIgnoreCase(value, "high"))
+            .high
+        else if (std.ascii.eqlIgnoreCase(value, "low"))
+            .low
+        else
+            .auto;
+    };
+    const parsed = frame._load_state == .parsing and frame.js.call_depth == 0;
+    const lazy = std.ascii.eqlIgnoreCase(element.getAttributeInterned("loading") orelse "", "lazy");
+    return imagePriority(frame, .{
+        .small = !parsed or lazy or isSmallImage(element),
+        .fetch_priority = fetch_priority,
+    });
+}
+
+// Keep in sync with scan_img in prescan.rs.
+fn isSmallImage(element: *const Element) bool {
+    var area: u64 = 1;
+    inline for (.{ "width", "height" }) |name| {
+        const value = element.getAttributeSafe(comptime .wrap(name)) orelse return false;
+        area *|= std.fmt.parseInt(u64, std.mem.trim(u8, value, " \t\n\r\x0C"), 10) catch return false;
+    }
+    return area <= 10_000;
+}
+
+// Blink takes the first few images that aren't known to be small for what the
+// user came to see.
+fn imagePriority(frame: *Frame, opts: ImagePreload.Hint.Image) ?[]const u8 {
+    switch (opts.fetch_priority) {
+        .high => return "u=1, i",
+        .low => return null,
+        .auto, _ => {},
+    }
+    if (opts.small or frame._boosted_images == 5) {
+        return null;
+    }
+    frame._boosted_images += 1;
+    return "u=2, i";
 }
 
 // What Chrome 155 sends for an image.
@@ -296,39 +344,69 @@ pub fn imagePreload(frame: *Frame, link: *Element.Html.Link, href: []const u8) !
         return false;
     }
 
-    // In the page arena: the map's key and the image loads waiting on it
-    // outlive any one call, and the frame resets the map when it navigates.
+    // In the page arena: the map's key outlives this call, and the frame
+    // resets the map when it navigates.
     const url = URL.resolve(frame.page_arena, frame.base(), href, .{ .encoding = frame.charset }) catch return false;
     if (!URL.isRemoteScheme(url)) {
         return false;
     }
+    return preload(frame, url, .{ .link = link });
+}
+
+// Fetches an image ahead of the <img> that shows it, for a <link rel=preload>
+// or the prescan. `url` is in the page arena. False when there's nothing to
+// fetch for the hint.
+pub fn preload(frame: *Frame, url: [:0]const u8, hint: ImagePreload.Hint) !bool {
+    if (frame._session.load_resources.image == false) {
+        return false;
+    }
+    const link: ?*Element.Html.Link = switch (hint) {
+        .link => |link| link,
+        .image => null,
+    };
+    const generation = if (link) |l| l._generation else 0;
+
     const entry = try frame._image_preloads.getOrPut(frame.page_arena, url);
     if (entry.found_existing) {
-        // Already preloaded: Blink sends nothing again.
-        return false;
+        // Already preloaded: Blink sends nothing again. When it was the
+        // prescan's doing, this is the link that it's for.
+        const existing = entry.value_ptr.*;
+        if (link == null or existing.link != null) {
+            return false;
+        }
+        existing.link = link;
+        existing.generation = generation;
+        if (existing.state != .pending) {
+            try frame.queueElementEvent(Factory.protoOf(link.?), existing.eventKind());
+        }
+        return true;
     }
     errdefer _ = frame._image_preloads.remove(url);
 
-    const preload = try frame.page_arena.create(ImagePreload);
-    preload.* = .{
+    const self = try frame.page_arena.create(ImagePreload);
+    self.* = .{
         .frame = frame,
         .link = link,
-        .generation = link._generation,
+        .generation = generation,
     };
-    entry.value_ptr.* = preload;
+    entry.value_ptr.* = self;
 
     frame._pending_loads += 1;
     errdefer frame._pending_loads -= 1;
 
     const transfer = try frame._session.browser.http_client.newRequest(.{
-        .ctx = preload,
+        .ctx = self,
         .url = url,
         .method = .GET,
         .origin = frame.origin,
         .request_mode = .no_cors,
         .credentials_mode = .include,
         .resource_type = .image,
-        .initiator_type = "link",
+        .initiator_type = if (hint == .link) "link" else null,
+        .h2_priority = switch (hint) {
+            .link => null,
+            .image => |opts| imagePriority(frame, opts),
+        },
         .partial = 16 * 1024,
         .header_callback = ImagePreload.headerCallback,
         .data_callback = ImagePreload.dataCallback,
@@ -351,7 +429,8 @@ pub fn imagePreload(frame: *Frame, link: *Element.Html.Link, href: []const u8) !
 
 pub const ImagePreload = struct {
     frame: *Frame,
-    link: *Element.Html.Link,
+    // Whose load event follows the response, once it's known.
+    link: ?*Element.Html.Link,
     // The link's generation when the fetch began; a later href owns its
     // events.
     generation: u32,
@@ -360,6 +439,18 @@ pub const ImagePreload = struct {
     state: enum { pending, loaded, failed } = .pending,
     // Images of this URL that asked while it was in flight.
     waiters: std.ArrayList(*ImageLoad) = .empty,
+
+    pub const Hint = union(enum) {
+        // A <link rel=preload as=image>, null when the prescan found it.
+        link: ?*Element.Html.Link,
+        // An <img> the prescan found.
+        image: Image,
+
+        const Image = struct {
+            small: bool,
+            fetch_priority: Parser.PrescanPriority,
+        };
+    };
 
     fn eventKind(self: *const ImagePreload) Frame.QueuedEvent.Kind {
         return if (self.state == .loaded) .load else .@"error";
@@ -419,10 +510,12 @@ pub const ImagePreload = struct {
             frame._pending_loads -|= 1;
             return;
         }
-        if (self.link._generation == self.generation) {
-            frame.queueElementEvent(Factory.protoOf(self.link), kind) catch |err| {
-                log.warn(.frame, "preload queue event", .{ .err = err, .kind = kind });
-            };
+        if (self.link) |link| {
+            if (link._generation == self.generation) {
+                frame.queueElementEvent(Factory.protoOf(link), kind) catch |err| {
+                    log.warn(.frame, "preload queue event", .{ .err = err, .kind = kind });
+                };
+            }
         }
         frame.pendingLoadCompleted();
     }

@@ -239,6 +239,15 @@ pub fn append(self: *Headers, name: []const u8, value: []const u8, exec: *const 
         return;
     }
     try self._list.append(exec.page_arena, normalized_name, normalized_value);
+    try self.keepGivenName(name, normalized_name, exec);
+}
+
+// Script only ever sees lowercase names, but over HTTP/1.1 Chrome sends a
+// header spelled the way it was first given.
+fn keepGivenName(self: *Headers, given: []const u8, normalized: []const u8, exec: *const Execution) !void {
+    if (std.mem.eql(u8, given, normalized)) return;
+    const list = self._list._entries.items;
+    list[list.len - 1].given_name = try exec.page_arena.dupe(u8, given);
 }
 
 pub fn delete(self: *Headers, name: []const u8, exec: *const Execution) !void {
@@ -277,7 +286,11 @@ pub fn set(self: *Headers, name: []const u8, value_: []const u8, exec: *const Ex
     if (try self.checkGuard(normalized_name, value) == .ignore) {
         return;
     }
-    try self._list.set(exec.page_arena, normalized_name, value);
+    if (self._list.has(normalized_name, null)) {
+        return self._list.set(exec.page_arena, normalized_name, value);
+    }
+    try self._list.append(exec.page_arena, normalized_name, value);
+    try self.keepGivenName(name, normalized_name, exec);
 }
 
 pub fn keys(self: *Headers, exec: *const js.Execution) !*KeyIterator {
@@ -366,7 +379,7 @@ pub const EntryIterator = GenericIterator(Iterator, null);
 const HttpClient = @import("../../../network/HttpClient.zig");
 pub fn populateRequestHeaders(self: *Headers, transfer: *HttpClient.Transfer) !void {
     for (self._list._entries.items) |entry| {
-        try transfer.appendHeader(entry.name.str(), entry.value.str(), .{ .source = .author });
+        try transfer.appendHeader(entry.given_name orelse entry.name.str(), entry.value.str(), .{ .source = .author });
     }
 }
 
