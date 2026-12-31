@@ -190,12 +190,17 @@
 </script>
 
 <script id="decode" type=module>
+  const reason = (p) => p.then((v) => v, (e) => `${e instanceof DOMException} ${e.name}: ${e.message}`);
+  const cannot = 'true EncodingError: The source image cannot be decoded.';
   const img = new Image();
   const p = img.decode();
   testing.expectEqual(true, p instanceof Promise);
-  testing.expectEqual(undefined, await p);
+  testing.expectEqual(cannot, await reason(p));
+  img.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  testing.expectEqual(undefined, await reason(img.decode()));
+  // Cut short before its first frame.
   img.src = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
-  testing.expectEqual(undefined, await img.decode());
+  testing.expectEqual(cannot, await reason(img.decode()));
 </script>
 
 <script id="legacy_factory_function">

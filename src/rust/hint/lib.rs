@@ -28,7 +28,7 @@
 //! GenerateMetricsFromPath). Text bigger than 256px is measured as paths:
 //! unhinted at 64px and scaled (SkStrikeSpec::MakeCanonicalized).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use skrifa::{
     instance::{LocationRef, Size},
@@ -49,6 +49,8 @@ const MAX_INSTANCES: usize = 8;
 pub struct HintFont {
     outlines: OutlineGlyphCollection<'static>,
     state: Mutex<State>,
+    file: (&'static [u8], u32),
+    shaper: OnceLock<Option<(harfrust::FontRef<'static>, harfrust::ShaperData)>>,
 }
 
 #[derive(Default)]
@@ -291,7 +293,117 @@ pub unsafe extern "C" fn lp_hint_font_new(
     Box::into_raw(Box::new(HintFont {
         outlines,
         state: Mutex::default(),
+        file: (bytes, index),
+        shaper: OnceLock::new(),
     }))
+}
+
+/// A glyph of shaped text, in 16.16 px, y up.
+#[repr(C)]
+pub struct ShapedGlyph {
+    id: u32,
+    /// The byte its cluster starts at.
+    cluster: u32,
+    advance: i32,
+    x: i32,
+    y: i32,
+}
+
+/// The advances Blink's HarfBuzz font functions give: FreeType's, at a 26.6
+/// size (see freeTypeAdvance in text.zig).
+struct Advances {
+    scale: i64,
+}
+
+impl harfrust::font::FontFuncs for Advances {
+    fn advance_width(&mut self, builtin: &harfrust::font::BuiltinFontFuncs, glyph: harfrust::GlyphId) -> i32 {
+        ((i64::from(builtin.advance_width(glyph)) * self.scale + 32) / 64) as i32
+    }
+}
+
+/// Shapes `text` (one direction, and script) at `size` px into `out`, in
+/// visual order. How many glyphs there are, of which up to `cap` are
+/// written; 0 when the font can't be read.
+///
+/// # Safety
+/// `font` came from `lp_hint_font_new`, `text` holds `len` bytes of UTF-8 and
+/// `out` has room for `cap`.
+#[no_mangle]
+pub unsafe extern "C" fn lp_hint_shape(
+    font: *const HintFont,
+    text: *const u8,
+    len: usize,
+    size: f32,
+    rtl: bool,
+    kerning: bool,
+    ligatures: bool,
+    out: *mut ShapedGlyph,
+    cap: usize,
+) -> usize {
+    let font = &*font;
+    let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(text, len)) else {
+        return 0;
+    };
+    let Some((face, data)) = font.shaper.get_or_init(|| {
+        let face = harfrust::FontRef::from_index(font.file.0, font.file.1).ok()?;
+        let data = harfrust::ShaperData::new(&face);
+        Some((face, data))
+    }) else {
+        return 0;
+    };
+    let shaper = data.shaper(face).build();
+    let upem = i64::from(shaper.units_per_em()).max(1);
+    let size26 = (f64::from(size) * 64.0).floor() as i64;
+    let mut advances = Advances { scale: ((size26 << 16) + upem / 2) / upem };
+
+    let mut buffer = harfrust::UnicodeBuffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    buffer.set_direction(if rtl { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
+    let off = |tag: &[u8; 4]| harfrust::Feature::new(harfrust::Tag::new(tag), 0, ..);
+    let mut features = Vec::new();
+    if !kerning {
+        features.push(off(b"kern"));
+    }
+    if !ligatures {
+        features.extend([off(b"liga"), off(b"clig")]);
+    }
+    let shaped = shaper.shape(
+        buffer,
+        harfrust::ShapeOptions::new()
+            .scale(Some((f64::from(size) * 65536.0).round() as i32))
+            .features(&features)
+            .font_funcs(Some(&mut advances)),
+    );
+    let infos = shaped.glyph_infos();
+    for (i, (info, pos)) in infos.iter().zip(shaped.glyph_positions()).enumerate().take(cap) {
+        out.add(i).write(ShapedGlyph {
+            id: info.glyph_id,
+            cluster: info.cluster,
+            advance: pos.x_advance,
+            x: pos.x_offset,
+            y: pos.y_offset,
+        });
+    }
+    infos.len()
+}
+
+/// Writes the bidi embedding level of every byte of `text`, a paragraph at
+/// level 1 when `rtl`, else 0. False when it isn't UTF-8.
+///
+/// # Safety
+/// `text` points to `len` bytes and `out` to as many writable ones.
+#[no_mangle]
+pub unsafe extern "C" fn lp_bidi_levels(text: *const u8, len: usize, rtl: bool, out: *mut u8) -> bool {
+    let Ok(text) = std::str::from_utf8(std::slice::from_raw_parts(text, len)) else {
+        return false;
+    };
+    let base = if rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
+    let info = unicode_bidi::BidiInfo::new(text, Some(base));
+    for (i, level) in info.levels.iter().enumerate() {
+        out.add(i).write(level.number());
+    }
+    true
 }
 
 /// # Safety
@@ -306,8 +418,8 @@ pub unsafe extern "C" fn lp_hint_font_free(font: *mut HintFont) {
 /// Writes glyph `glyph`'s box at `size` px, y down, as left, top, right,
 /// bottom: whole pixels up to 256px, an empty glyph's all zero. `skew_x` is
 /// Skia's fake italic (-1/4), which isn't hinted: a skewed strike isn't axis
-/// aligned (SkTypeface_Fontations::onFilterRec). False when the font has no
-/// outline for it.
+/// aligned (SkTypeface_Fontations::onFilterRec); nor is one without
+/// `hinted`. False when the font has no outline for it.
 ///
 /// # Safety
 /// `font` came from `lp_hint_font_new`; `out` points to four writable floats.
@@ -316,6 +428,7 @@ pub unsafe extern "C" fn lp_hint_glyph_box(
     font: *const HintFont,
     size: f32,
     skew_x: f32,
+    hinted: bool,
     glyph: u16,
     out: *mut f32,
 ) -> bool {
@@ -324,7 +437,7 @@ pub unsafe extern "C" fn lp_hint_glyph_box(
         return false;
     };
     let mut pen = BoundsPen::new(skew_x);
-    let (scale, drawn) = if size > MAX_STRIKE_SIZE || skew_x != 0.0 {
+    let (scale, drawn) = if size > MAX_STRIKE_SIZE || skew_x != 0.0 || !hinted {
         let path_size = if size > MAX_STRIKE_SIZE {
             PATH_SIZE
         } else {

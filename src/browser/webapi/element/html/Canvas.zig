@@ -26,11 +26,13 @@ const Blob = @import("../../Blob.zig");
 const Node = @import("../../Node.zig");
 const Element = @import("../../Element.zig");
 
-const Surface = @import("../../canvas/Surface.zig");
+const image_codec = @import("../../canvas/image_codec.zig");
 const context2d = @import("../../canvas/context2d.zig");
 const OffscreenCanvas = @import("../../canvas/OffscreenCanvas.zig");
 const WebGLRenderingContext = @import("../../canvas/WebGLRenderingContext.zig");
 const WebGL2RenderingContext = @import("../../canvas/WebGL2RenderingContext.zig");
+const GPUCanvasContext = @import("../../canvas/GPUCanvasContext.zig");
+const ImageBitmapRenderingContext = @import("../../canvas/ImageBitmapRenderingContext.zig");
 const PermissionsPolicy = @import("../../PermissionsPolicy.zig");
 const CanvasRenderingContext2D = @import("../../canvas/CanvasRenderingContext2D.zig");
 const WebGLState = @import("../../canvas/webgl/State.zig");
@@ -49,6 +51,8 @@ const Canvas = @This();
 pub const Proto = HtmlElement;
 _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 _cached: ?DrawingContext = null,
+/// What transferControlToOffscreen handed out, which this canvas then shows.
+_offscreen: ?*OffscreenCanvas = null,
 
 pub fn asElement(self: *Canvas) *Element {
     return Factory.protoOf(self).asElement();
@@ -61,11 +65,13 @@ pub fn asNode(self: *Canvas) *Node {
 }
 
 pub fn getWidth(self: *const Canvas) u32 {
+    if (self._offscreen) |o| return o._width;
     const attr = self.asConstElement().getAttributeInterned("width") orelse return 300;
     return parseDimension(attr) orelse 300;
 }
 
 pub fn getHeight(self: *const Canvas) u32 {
+    if (self._offscreen) |o| return o._height;
     const attr = self.asConstElement().getAttributeInterned("height") orelse return 150;
     return parseDimension(attr) orelse 150;
 }
@@ -107,12 +113,28 @@ fn sizeChanged(self: *Canvas) void {
     }
 }
 
-/// The bitmap a 2D context draws into, or null when there is none.
-fn surface(self: *const Canvas) ?*const Surface {
-    const cached = self._cached orelse return null;
-    return switch (cached) {
-        .@"2d" => |ctx| &ctx._core.surface,
-        else => null,
+/// The pixels the canvas shows, for whoever draws or encodes them. A WebGL
+/// context's are read into `allocator`, any other's are its own.
+pub fn contents(self: *const Canvas, allocator: std.mem.Allocator) !image_codec.Bitmap {
+    if (self._offscreen) |o| return o.contents(allocator);
+    if (self._cached) |cached| switch (cached) {
+        .@"2d" => |ctx| return ctx._core.bitmap(),
+        .bitmaprenderer => |ctx| return ctx.bitmap(),
+        .webgpu => {},
+        inline .webgl, .webgl2 => |ctx| return ctx.bitmap(allocator),
+    };
+    return .{ .width = self.getWidth(), .height = self.getHeight(), .pixels = &.{} };
+}
+
+/// Whether something from another origin was drawn on it: its pixels can't
+/// be read then.
+pub fn isTainted(self: *const Canvas) bool {
+    if (self._offscreen) |o| return o.isTainted();
+    return switch (self._cached orelse return false) {
+        .@"2d" => |ctx| ctx._core.tainted,
+        .bitmaprenderer => |ctx| ctx._tainted,
+        // They refuse such sources.
+        .webgl, .webgl2, .webgpu => false,
     };
 }
 
@@ -122,19 +144,19 @@ const DrawingContext = union(enum) {
     @"2d": *CanvasRenderingContext2D,
     webgl: *WebGLRenderingContext,
     webgl2: *WebGL2RenderingContext,
+    bitmaprenderer: *ImageBitmapRenderingContext,
+    webgpu: *GPUCanvasContext,
 };
 
 fn getContext(self: *Canvas, context_type: []const u8, options: ?js.Value, frame: *Frame) !?DrawingContext {
-    if (isWebGL(context_type)) {
-        // Every WebGL request: the context exists, but nothing it draws is
-        // rendered (page status, and the agent tools' note, report it).
-        frame.page.status.noteUnsupported(.webgl);
+    if (self._offscreen != null) {
+        return frame.js.fail(error.InvalidStateError, "Cannot get context from a canvas that has transferred its control to offscreen.", .{});
     }
     if (self._cached) |cached| {
         const matches = switch (cached) {
             .@"2d" => std.mem.eql(u8, context_type, "2d"),
             .webgl => std.mem.eql(u8, context_type, "webgl") or std.mem.eql(u8, context_type, "experimental-webgl"),
-            .webgl2 => std.mem.eql(u8, context_type, "webgl2"),
+            else => std.mem.eql(u8, context_type, @tagName(cached)),
         };
         return if (matches) cached else null;
     }
@@ -153,21 +175,24 @@ fn getContext(self: *Canvas, context_type: []const u8, options: ?js.Value, frame
             break :blk .{ .@"2d" = ctx };
         }
 
-        // A WebGL context that renders nothing but implements the whole API
-        // (see canvas/webgl_impl.zig): every call exists and succeeds, so
-        // WebGL libraries draw nothing rather than throw, and pages see the
-        // WebGL Chrome has.
+        // Drawn in software, see canvas/webgl_impl.zig.
         if (std.mem.eql(u8, context_type, "webgl") or std.mem.eql(u8, context_type, "experimental-webgl")) {
-            const attributes = try webglAttributes(options, "HTMLCanvasElement", frame);
+            const attributes = try webglAttributes(options, "HTMLCanvasElement", &frame.js.execution);
             const ctx = try frame._factory.create(WebGLRenderingContext{ ._canvas = .{ .canvas = self } });
             ctx.setAttributes(attributes);
             break :blk .{ .webgl = ctx };
         }
         if (std.mem.eql(u8, context_type, "webgl2")) {
-            const attributes = try webglAttributes(options, "HTMLCanvasElement", frame);
+            const attributes = try webglAttributes(options, "HTMLCanvasElement", &frame.js.execution);
             const ctx = try frame._factory.create(WebGL2RenderingContext{ ._canvas = .{ .canvas = self } });
             ctx.setAttributes(attributes);
             break :blk .{ .webgl2 = ctx };
+        }
+        if (std.mem.eql(u8, context_type, "bitmaprenderer")) {
+            break :blk .{ .bitmaprenderer = try frame._factory.create(ImageBitmapRenderingContext{ ._canvas = .{ .canvas = self } }) };
+        }
+        if (std.mem.eql(u8, context_type, "webgpu")) {
+            break :blk .{ .webgpu = try frame._factory.create(GPUCanvasContext{ ._canvas = .{ .canvas = self } }) };
         }
         return null;
     };
@@ -178,15 +203,15 @@ fn getContext(self: *Canvas, context_type: []const u8, options: ?js.Value, frame
 // getContext's WebGLContextAttributes, which getContextAttributes() reports
 // back as asked, as Chrome's does; but a document cross-origin to the top
 // one gets the low-power GPU, whatever it asks.
-pub fn webglAttributes(options: ?js.Value, comptime interface: []const u8, frame: *Frame) !WebGLState.Attributes {
-    var attributes = try requestedWebglAttributes(options, interface, frame);
-    if (PermissionsPolicy.crossOriginToTop(frame)) {
-        attributes.powerPreference = "low-power";
+pub fn webglAttributes(options: ?js.Value, comptime interface: []const u8, exec: *const Execution) !WebGLState.Attributes {
+    var attributes = try requestedWebglAttributes(options, interface, exec);
+    if (PermissionsPolicy.executionFrame(exec)) |frame| {
+        if (PermissionsPolicy.crossOriginToTop(frame)) attributes.powerPreference = "low-power";
     }
     return attributes;
 }
 
-fn requestedWebglAttributes(options: ?js.Value, comptime interface: []const u8, frame: *Frame) !WebGLState.Attributes {
+fn requestedWebglAttributes(options: ?js.Value, comptime interface: []const u8, exec: *const Execution) !WebGLState.Attributes {
     const o = options orelse return .{};
     if (!o.isObject()) return .{};
     const attributes = try o.toZig(WebGLState.Attributes);
@@ -197,44 +222,39 @@ fn requestedWebglAttributes(options: ?js.Value, comptime interface: []const u8, 
             return copy;
         }
     }
-    return frame.js.fail(error.TypeError, "Failed to execute 'getContext' on '" ++ interface ++ "': Failed to read the 'powerPreference' property from 'WebGLContextAttributes': The provided value '{s}' is not a valid enum value of type WebGLPowerPreference.", .{attributes.powerPreference});
+    return exec.js.fail(error.TypeError, "Failed to execute 'getContext' on '" ++ interface ++ "': Failed to read the 'powerPreference' property from 'WebGLContextAttributes': The provided value '{s}' is not a valid enum value of type WebGLPowerPreference.", .{attributes.powerPreference});
 }
 
-pub fn isWebGL(context_type: []const u8) bool {
-    inline for (&.{ "webgl", "webgl2", "experimental-webgl" }) |needle| {
-        if (std.mem.eql(u8, context_type, needle)) {
-            return true;
-        }
-    }
-    return false;
+const tainted_message = "Tainted canvases may not be exported.";
+
+fn toDataURL(self: *const Canvas, type_: ?[]const u8, quality: ?js.Value, exec: *const Execution) ![]const u8 {
+    if (self.isTainted()) return exec.js.fail(error.SecurityError, tainted_message, .{});
+    var b = try self.contents(exec.local_arena);
+    // Only toBlob makes it an RGB file.
+    b.is_opaque = false;
+    return image_codec.dataUrl(exec.local_arena, b, .parse(type_), numberOf(quality));
 }
 
-/// The PNG of the bitmap (transparent without a 2D context), or null when
-/// the canvas has no bitmap.
-fn encodePng(self: *const Canvas, allocator: std.mem.Allocator) !?[]u8 {
-    if (self.surface()) |s| return context2d.encodeSurface(allocator, s);
-    const blank: Surface = .{ .width = self.getWidth(), .height = self.getHeight() };
-    return context2d.encodeSurface(allocator, &blank);
-}
-
-/// Serializes the canvas as a PNG. Per spec an unsupported `type` falls
-/// back to image/png, which has no `quality` to control.
-fn toDataURL(self: *const Canvas, _: ?[]const u8, _: ?f64, exec: *const Execution) ![]const u8 {
-    if (self.surface()) |s| return context2d.dataUrl(exec.local_arena, s);
-    const blank: Surface = .{ .width = self.getWidth(), .height = self.getHeight() };
-    return context2d.dataUrl(exec.local_arena, &blank);
+/// The quality argument (any): used when it is a number.
+fn numberOf(value: ?js.Value) ?f64 {
+    const v = value orelse return null;
+    if (!v.isNumber()) return null;
+    return v.toF64() catch null;
 }
 
 /// Same image as `toDataURL`, handed to `callback` as a Blob from a task.
 /// A canvas with no pixels calls back with null, per spec.
-pub fn toBlob(self: *const Canvas, callback: js.Function.Global, _: ?[]const u8, _: ?f64, exec: *Execution) !void {
+pub fn toBlob(self: *const Canvas, callback: js.Function.Global, type_: ?[]const u8, quality: ?js.Value, exec: *Execution) !void {
+    if (self.isTainted()) return exec.js.fail(error.SecurityError, tainted_message, .{});
     // The spec takes the bitmap now, not when the task runs.
     const allocator = exec._factory.storageAllocator();
-    const bytes = try self.encodePng(allocator);
+    const format: image_codec.Format = .parse(type_);
+    const bytes = try image_codec.encode(allocator, try self.contents(exec.local_arena), format, numberOf(quality));
     errdefer if (bytes) |b| allocator.free(b);
     const task = try exec._factory.create(ToBlobCallback{
         .exec = exec,
         .bytes = bytes,
+        .mime = format.mime(),
         .callback = callback,
     });
     errdefer exec._factory.destroy(task);
@@ -248,6 +268,7 @@ pub fn toBlob(self: *const Canvas, callback: js.Function.Global, _: ?[]const u8,
 const ToBlobCallback = struct {
     exec: *Execution,
     bytes: ?[]u8,
+    mime: []const u8,
     callback: js.Function.Global,
 
     fn cancelled(ctx: *anyopaque) void {
@@ -268,7 +289,7 @@ const ToBlobCallback = struct {
 
         var blob: ?*Blob = null;
         if (self.bytes) |bytes| {
-            const b = try Blob.initFromBytes(bytes, "image/png", exec);
+            const b = try Blob.initFromBytes(bytes, self.mime, exec);
             // The page can hold on to the Blob, in which case the JS wrapper
             // takes its own ref; ours only has to cover the call.
             b.acquireRef();
@@ -291,13 +312,37 @@ const ToBlobCallback = struct {
     }
 };
 
-/// Transfers control of the canvas to an OffscreenCanvas.
-/// Returns an OffscreenCanvas with the same dimensions.
+/// An OffscreenCanvas of the same size, whose pixels this canvas shows.
 fn transferControlToOffscreen(self: *Canvas, exec: *Execution) !*OffscreenCanvas {
-    if (self._cached != null) return error.InvalidStateError;
-    const width = self.getWidth();
-    const height = self.getHeight();
-    return OffscreenCanvas.constructor(width, height, exec);
+    if (self._offscreen != null) {
+        return exec.js.fail(error.InvalidStateError, "Cannot transfer control from a canvas for more than one time.", .{});
+    }
+    if (self._cached != null) {
+        return exec.js.fail(error.InvalidStateError, "Cannot transfer control from a canvas that has a rendering context.", .{});
+    }
+    const offscreen = try OffscreenCanvas.constructor(self.getWidth(), self.getHeight(), exec);
+    offscreen._placeholder = self;
+    self._offscreen = offscreen;
+    return offscreen;
+}
+
+fn setWidth(self: *Canvas, value: u32, frame: *Frame) !void {
+    try self.setDimension("width", value, 300, frame);
+}
+
+fn setHeight(self: *Canvas, value: u32, frame: *Frame) !void {
+    try self.setDimension("height", value, 150, frame);
+}
+
+fn setDimension(self: *Canvas, comptime name: []const u8, value: u32, default: u32, frame: *Frame) !void {
+    if (self._offscreen != null) {
+        return frame.js.fail(error.InvalidStateError, "Failed to set the '" ++ name ++ "' property on 'HTMLCanvasElement': Cannot resize canvas after call to transferControlToOffscreen().", .{});
+    }
+    // Reflection's range: past it, the default.
+    const v = if (value > std.math.maxInt(i32)) default else value;
+    var buf: [16]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
+    try self.asElement().setAttributeSafe(comptime .wrap(name), .wrap(text), frame);
 }
 
 // A stream of one CanvasCaptureMediaStreamTrack. No frames are ever
@@ -322,10 +367,8 @@ pub const JsApi = struct {
         pub var class_id: bridge.ClassId = undefined;
     };
 
-    const reflect = Element.Reflect(Canvas);
-
-    pub const width = reflect.unsignedLong("width", .{ .default = 300 });
-    pub const height = reflect.unsignedLong("height", .{ .default = 150 });
+    pub const width = bridge.accessor(Canvas.getWidth, Canvas.setWidth, .{ .ce_reactions = true });
+    pub const height = bridge.accessor(Canvas.getHeight, Canvas.setHeight, .{ .ce_reactions = true });
     pub const captureStream = bridge.function(Canvas.captureStream, .{});
     pub const getContext = bridge.function(Canvas.getContext, .{});
     pub const toBlob = bridge.function(Canvas.toBlob, .{});

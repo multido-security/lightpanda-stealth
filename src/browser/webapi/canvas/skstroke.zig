@@ -40,6 +40,8 @@ pub const Style = struct {
     cap: Cap = .butt,
     join: Join = .miter,
     res_scale: f32 = 1,
+    /// The shape with its stroke (kStrokeAndFill_Style).
+    and_fill: bool = false,
 };
 
 const nearly_zero = skgeom.nearly_zero;
@@ -120,7 +122,7 @@ fn ieeeDivide(n: f32, d: f32) f32 {
 // Geometry ---------------------------------------------------------------------
 
 /// SkEvalQuadAt.
-fn evalQuadAt(q: [3]Point, t: f32) Point {
+pub fn evalQuadAt(q: [3]Point, t: f32) Point {
     const c = q[0];
     const b: Point = .{ .x = 2 * (q[1].x - c.x), .y = 2 * (q[1].y - c.y) };
     const a: Point = .{ .x = q[2].x - 2 * q[1].x + c.x, .y = q[2].y - 2 * q[1].y + c.y };
@@ -154,7 +156,7 @@ fn findQuadMaxCurvature(src: [3]Point) f32 {
 }
 
 /// SkEvalCubicAt's point.
-fn evalCubicAt(c: [4]Point, t: f32) Point {
+pub fn evalCubicAt(c: [4]Point, t: f32) Point {
     var out: Point = undefined;
     inline for (.{ "x", "y" }) |f| {
         const p0 = @field(c[0], f);
@@ -575,6 +577,8 @@ const Stroker = struct {
 
     cap: Cap,
     joiner: Join,
+    /// A filled convex shape of lines is covered by its stroke's outer edge.
+    ignore_center: bool = false,
 
     inner: Builder = .{},
     outer: Builder = .{},
@@ -643,8 +647,15 @@ const Stroker = struct {
             if (close) {
                 try join(a, self.joiner, &self.outer, &self.inner, self.prev_unit_normal, self.prev_pt, self.first_unit_normal, self.radius, self.inv_miter_limit, self.prev_is_line, curr_is_line);
                 try self.outer.close(a);
-                // The inner contour on its own, backwards.
-                if (self.inner.lastPoint()) |pt| {
+                if (self.ignore_center) {
+                    // The larger of the two is all that shows.
+                    const o = skgeom.Rect.bounds(self.outer.points.items);
+                    const in = skgeom.Rect.bounds(self.inner.points.items);
+                    if (!(o.left <= in.left and o.top <= in.top and o.right >= in.right and o.bottom >= in.bottom)) {
+                        std.mem.swap(Builder, &self.outer, &self.inner);
+                    }
+                } else if (self.inner.lastPoint()) |pt| {
+                    // The inner contour on its own, backwards.
                     try self.outer.moveTo(a, pt);
                     try reversePathTo(a, &self.outer, &self.inner);
                     try self.outer.close(a);
@@ -795,11 +806,78 @@ const Stroker = struct {
     }
 
     fn conicTo(self: *Stroker, pt1: Point, pt2: Point, w: f32) !void {
-        // Glyph outlines have no conics: as quads, to the same tolerance
-        // the fill takes them in.
-        var pts: [65]Point = undefined;
-        const n = skgeom.conicToQuads(.{ self.prev_pt, pt1, pt2 }, w, 0.25, &pts);
-        for (0..n) |i| try self.quadTo(pts[i * 2 + 1], pts[i * 2 + 2]);
+        const conic: skgeom.Conic = .{ .pts = .{ self.prev_pt, pt1, pt2 }, .w = w };
+        // CheckConicLinear, which goes by the quad on the same points.
+        const degenerate_ab = degenerateVector(sub(pt1, conic.pts[0]));
+        const degenerate_bc = degenerateVector(sub(pt2, pt1));
+        if (degenerate_ab or degenerate_bc) return self.lineTo(pt2, null);
+        if (quadInLine(conic.pts)) {
+            const t = findQuadMaxCurvature(conic.pts);
+            if (t == 0 or std.math.isNan(t)) return self.lineTo(pt2, null);
+            try self.lineTo(conic.evalAt(t), null);
+            const saved = self.joiner;
+            self.joiner = .round;
+            try self.lineTo(pt2, null);
+            self.joiner = saved;
+            return;
+        }
+        var normal_ab: Point = undefined;
+        var unit_ab: Point = undefined;
+        var normal_bc: Point = undefined;
+        var unit_bc: Point = undefined;
+        if (!try self.preJoinTo(pt1, &normal_ab, &unit_ab, false)) return self.lineTo(pt2, null);
+        var q: QuadConstruct = .{};
+        self.initQuad(.outer, &q, 0, 1);
+        _ = try self.conicStroke(&conic, &q);
+        self.initQuad(.inner, &q, 0, 1);
+        _ = try self.conicStroke(&conic, &q);
+        self.setQuadEndNormal(conic.pts, normal_ab, unit_ab, &normal_bc, &unit_bc);
+        self.postJoinTo(pt2, normal_bc, unit_bc);
+    }
+
+    fn conicPerpRay(self: *const Stroker, conic: *const skgeom.Conic, t: f32, t_pt: *Point, on_pt: *Point, tangent: ?*Point) void {
+        t_pt.* = conic.evalAt(t);
+        var dxy = conic.tangentAt(t);
+        if (isZero(dxy)) dxy = sub(conic.pts[2], conic.pts[0]);
+        self.setRayPts(t_pt.*, dxy, on_pt, tangent);
+    }
+
+    fn compareQuadConic(self: *const Stroker, conic: *const skgeom.Conic, q: *QuadConstruct) ResultType {
+        var tmp: Point = undefined;
+        if (!q.start_set) {
+            self.conicPerpRay(conic, q.start_t, &tmp, &q.quad[0], &q.tangent_start);
+            q.start_set = true;
+        }
+        if (!q.end_set) {
+            self.conicPerpRay(conic, q.end_t, &tmp, &q.quad[2], &q.tangent_end);
+            q.end_set = true;
+        }
+        const result = self.intersectRay(q, .ctrl_pt);
+        if (result != .quad) return result;
+        var ray: [2]Point = undefined;
+        self.conicPerpRay(conic, q.mid_t, &ray[1], &ray[0], null);
+        return self.strokeCloseEnough(q.quad, ray, q);
+    }
+
+    fn conicStroke(self: *Stroker, conic: *const skgeom.Conic, q: *QuadConstruct) !bool {
+        const result = self.compareQuadConic(conic, q);
+        if (result == .quad) {
+            try self.sink().quadTo(self.allocator, q.quad[1], q.quad[2]);
+            return true;
+        }
+        if (result == .degenerate) {
+            try self.addDegenerateLine(q);
+            return true;
+        }
+        self.recursion_depth += 1;
+        if (self.recursion_depth > recursive_limits[2]) return false;
+        var half: QuadConstruct = .{};
+        _ = half.initWithStart(q);
+        if (!try self.conicStroke(conic, &half)) return false;
+        _ = half.initWithEnd(q);
+        if (!try self.conicStroke(conic, &half)) return false;
+        self.recursion_depth -= 1;
+        return true;
     }
 
     fn setRayPts(self: *const Stroker, t_pt: Point, dxy_: Point, on_pt: *Point, tangent: ?*Point) void {
@@ -1183,7 +1261,7 @@ fn hasValidTangent(iter_: Iter) bool {
 
 /// The rectangle `path` is, its direction: SkPathPriv::IsRectContour for a
 /// whole path, closed.
-fn closedRect(path: skgeom.Path) ?struct { rect: skgeom.Rect, dir: skgeom.Direction } {
+pub fn closedRect(path: skgeom.Path) ?struct { rect: skgeom.Rect, dir: skgeom.Direction } {
     const pts = path.points;
     const verbs = path.verbs;
     for (verbs) |v| {
@@ -1297,7 +1375,7 @@ fn strokeRect(allocator: Allocator, rect_: skgeom.Rect, dir_: skgeom.Direction, 
     var kind = style.join;
     if (kind == .miter and style.miter_limit < std.math.sqrt2) kind = .bevel;
     switch (kind) {
-        .miter => try addRect(allocator, out, r, dir),
+        .miter => try out.addRect(allocator, r, dir, 0),
         .bevel => {
             var p: [8]Point = undefined;
             if (dir == .cw) {
@@ -1319,32 +1397,12 @@ fn strokeRect(allocator: Allocator, rect_: skgeom.Rect, dir_: skgeom.Direction, 
             for (p[1..]) |q| try out.lineTo(allocator, q);
             try out.close(allocator);
         },
-        // Glyphs that are rectangles don't take round joins in canvas
-        // often enough to matter: the general stroker stands in.
-        .round => return error.Unsupported,
+        .round => try out.addRRect(allocator, r, @splat(.{ .x = radius, .y = radius }), dir, if (dir == .cw) 6 else 7),
     }
-    if (style.width < @min(rw, rh)) {
+    if (style.width < @min(rw, rh) and !style.and_fill) {
         const inner: skgeom.Rect = .{ .left = rect.left + radius, .top = rect.top + radius, .right = rect.right - radius, .bottom = rect.bottom - radius };
-        try addRect(allocator, out, inner, if (dir == .cw) .ccw else .cw);
+        try out.addRect(allocator, inner, if (dir == .cw) .ccw else .cw, 0);
     }
-}
-
-/// SkPathBuilder::addRect, from its first corner.
-fn addRect(allocator: Allocator, out: *Builder, r: skgeom.Rect, dir: skgeom.Direction) !void {
-    const corners = [4]Point{
-        .{ .x = r.left, .y = r.top },
-        .{ .x = r.right, .y = r.top },
-        .{ .x = r.right, .y = r.bottom },
-        .{ .x = r.left, .y = r.bottom },
-    };
-    try out.moveTo(allocator, corners[0]);
-    if (dir == .cw) {
-        for (corners[1..]) |c| try out.lineTo(allocator, c);
-    } else {
-        var i: usize = 3;
-        while (i > 0) : (i -= 1) try out.lineTo(allocator, corners[i]);
-    }
-    try out.close(allocator);
 }
 
 /// SkStroke::strokePath: the outline of `src` stroked with `style`,
@@ -1355,14 +1413,7 @@ pub fn strokePath(allocator: Allocator, src: skgeom.Path, style: Style, out: *Bu
     for (src.points) |p| {
         if (!p.isFinite()) return;
     }
-    if (closedRect(src)) |r| {
-        if (strokeRect(allocator, r.rect, r.dir, style, out)) |_| {
-            return;
-        } else |err| switch (err) {
-            error.Unsupported => out.reset(),
-            else => return err,
-        }
-    }
+    if (closedRect(src)) |r| return strokeRect(allocator, r.rect, r.dir, style, out);
 
     var join_kind = style.join;
     var inv_miter: f32 = 0;
@@ -1383,6 +1434,7 @@ pub fn strokePath(allocator: Allocator, src: skgeom.Path, style: Style, out: *Bu
         .inv_res_scale_squared = inv_res_scale * inv_res_scale,
         .cap = style.cap,
         .joiner = join_kind,
+        .ignore_center = style.and_fill and onlyLines(src) and src.verbs[src.verbs.len - 1] == .close and skgeom.isConvex(src),
     };
     defer stroker.deinit();
 
@@ -1429,6 +1481,84 @@ pub fn strokePath(allocator: Allocator, src: skgeom.Path, style: Style, out: *Bu
     }
     try stroker.finishContour(false, last_segment == .line);
     try appendPath(allocator, out, &stroker.outer);
+    if (!style.and_fill or stroker.ignore_center) return;
+    // The shape itself, turned the way the stroke's outer edge runs.
+    if (isCounterClockwise(src)) {
+        try reverseAddPath(allocator, src, out);
+    } else {
+        try out.verbs.appendSlice(allocator, src.verbs);
+        try out.points.appendSlice(allocator, src.points);
+        try out.weights.appendSlice(allocator, src.weights);
+    }
+}
+
+fn onlyLines(path: skgeom.Path) bool {
+    for (path.verbs) |verb| switch (verb) {
+        .move, .line, .close => {},
+        else => return false,
+    };
+    return path.verbs.len > 0;
+}
+
+/// Whether the contour reaching lowest, an outer one, runs counterclockwise
+/// (SkPathPriv::ComputeFirstDirection).
+fn isCounterClockwise(path: skgeom.Path) bool {
+    var lowest = -std.math.inf(f32);
+    var area: f64 = 0;
+    var start: usize = 0;
+    var at: usize = 0;
+    for (path.verbs, 0..) |verb, i| {
+        at += skgeom.ptsInVerb(verb);
+        if (i + 1 < path.verbs.len and path.verbs[i + 1] != .move) continue;
+        const contour = path.points[start..at];
+        start = at;
+        var bottom = -std.math.inf(f32);
+        for (contour) |p| bottom = @max(bottom, p.y);
+        if (bottom <= lowest) continue;
+        lowest = bottom;
+        area = 0;
+        for (contour, 0..) |p, k| {
+            const q = contour[(k + 1) % contour.len];
+            area += @as(f64, p.x) * q.y - @as(f64, q.x) * p.y;
+        }
+    }
+    return area < 0;
+}
+
+/// SkPathBuilder::privateReverseAddPath
+fn reverseAddPath(allocator: Allocator, src: skgeom.Path, out: *skgeom.Builder) !void {
+    try out.verbs.ensureUnusedCapacity(allocator, src.verbs.len + 1);
+    try out.points.ensureUnusedCapacity(allocator, src.points.len + 1);
+    var at = src.points.len;
+    var needs_move = true;
+    var needs_close = false;
+    var i = src.verbs.len;
+    while (i > 0) {
+        i -= 1;
+        const verb = src.verbs[i];
+        if (needs_move) {
+            at -= 1;
+            out.verbs.appendAssumeCapacity(.move);
+            out.points.appendAssumeCapacity(src.points[at]);
+            needs_move = false;
+        }
+        const n = skgeom.ptsInVerb(verb);
+        // A contour's first point is there already.
+        if (verb != .move) at -= n;
+        switch (verb) {
+            .move => {
+                if (needs_close) out.verbs.appendAssumeCapacity(.close);
+                needs_close = false;
+                needs_move = true;
+            },
+            .close => needs_close = true,
+            else => {
+                out.verbs.appendAssumeCapacity(verb);
+                var k = n;
+                while (k > 0) : (k -= 1) out.points.appendAssumeCapacity(src.points[at + k - 1]);
+            },
+        }
+    }
 }
 
 const testing = std.testing;

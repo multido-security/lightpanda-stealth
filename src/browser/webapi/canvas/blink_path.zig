@@ -21,9 +21,8 @@
 //! arc, which Chrome draws with SkCanvas::drawArc. Fills turn it into the
 //! device-space path Chrome hands its rasterizer, point for point.
 //!
-//! Operations not modeled here (arcTo, roundRect, addPath, SVG data, a
-//! singular transform) mark the path inexact, and fills of it take the
-//! general rasterizer instead.
+//! A path built through a singular transform isn't modeled: it is marked
+//! inexact, and draws of it take the general rasterizer instead.
 
 const std = @import("std");
 
@@ -40,6 +39,9 @@ builder: skgeom.Builder = .{},
 /// CanvasPath's arc_builder_: set while the whole path is one arc.
 lone_arc: ?Arc = null,
 inexact: bool = false,
+/// An SVG circle or rounded rectangle, an SkPath made convex, which stays
+/// that way under a matrix that keeps rectangles.
+convex: bool = false,
 
 pub const Arc = struct {
     x: f32,
@@ -59,6 +61,7 @@ pub fn reset(self: *BlinkPath) void {
     self.builder.reset();
     self.lone_arc = null;
     self.inexact = false;
+    self.convex = false;
 }
 
 pub fn copyFrom(self: *BlinkPath, allocator: Allocator, other: *const BlinkPath) !void {
@@ -69,6 +72,7 @@ pub fn copyFrom(self: *BlinkPath, allocator: Allocator, other: *const BlinkPath)
     self.builder.last_move = other.builder.last_move;
     self.lone_arc = other.lone_arc;
     self.inexact = other.inexact;
+    self.convex = other.convex;
 }
 
 pub fn markInexact(self: *BlinkPath) void {
@@ -183,8 +187,7 @@ pub fn ellipse(self: *BlinkPath, allocator: Allocator, x_: f64, y_: f64, rx_: f6
     skgeom.canonicalizeAngle(&start, &end);
     end = skgeom.adjustEndAngle(start, end, ccw);
     if (rx == 0 or ry == 0 or start == end) {
-        // DegenerateEllipse: lines along the ellipse; not modeled.
-        return self.markInexact();
+        return self.degenerateEllipse(allocator, .{ .x = x, .y = y }, rx, ry, rotation, start, end, ccw);
     }
     if (rotation == 0) {
         return self.builder.addEllipse(allocator, x, y, rx, ry, start, end);
@@ -199,6 +202,93 @@ pub fn ellipse(self: *BlinkPath, allocator: Allocator, x_: f64, y_: f64, rx_: f6
     self.builder.transform(inverse.toMatrix());
     try self.builder.addEllipse(allocator, 0, 0, rx, ry, start, end);
     self.builder.transform(forward.toMatrix());
+}
+
+/// Blink's DegenerateEllipse: lines through the ellipse's quadrants.
+fn degenerateEllipse(self: *BlinkPath, allocator: Allocator, center: Point, rx: f32, ry: f32, rotation: f32, start: f32, end: f32, ccw: bool) !void {
+    const c = @cos(@as(f64, rotation));
+    const s = @sin(@as(f64, rotation));
+    const turn: Affine = .{ .a = c, .b = s, .c = -s, .d = c };
+    const Line = struct {
+        fn to(p: *BlinkPath, a: Allocator, o: Point, t: Affine, x: f32, y: f32) !void {
+            const q = t.apply(.{ .x = x, .y = y });
+            try p.lineTo(a, o.x + q.x, o.y + q.y);
+        }
+    };
+    try Line.to(self, allocator, center, turn, rx * @cos(start), ry * @sin(start));
+    if ((rx == 0 and ry == 0) or start == end) return;
+    const quarter: f32 = skgeom.pi / 2.0;
+    if (!ccw) {
+        var a = start - @rem(start, quarter) + quarter;
+        while (a < end) : (a += quarter) try Line.to(self, allocator, center, turn, rx * @cos(a), ry * @sin(a));
+    } else {
+        var a = start - @rem(start, quarter);
+        while (a > end) : (a -= quarter) try Line.to(self, allocator, center, turn, rx * @cos(a), ry * @sin(a));
+    }
+    try Line.to(self, allocator, center, turn, rx * @cos(end), ry * @sin(end));
+}
+
+/// CanvasPath::arcTo, once the radius is known not to be negative.
+pub fn arcTo(self: *BlinkPath, allocator: Allocator, x1: f64, y1: f64, x2: f64, y2: f64, r_: f64) !void {
+    const p1: Point = .{ .x = toFloat(x1), .y = toFloat(y1) };
+    const p2: Point = .{ .x = toFloat(x2), .y = toFloat(y2) };
+    const r = toFloat(r_);
+    if (!finitePoints(&.{ p1, p2 }) or !std.math.isFinite(r)) return;
+    try self.materialize(allocator);
+    if (!self.hasCurrentPoint()) return self.builder.moveTo(allocator, p1);
+    if (p1.eql(self.builder.lastPoint().?) or p1.eql(p2) or r == 0) return self.lineTo(allocator, p1.x, p1.y);
+    try self.builder.tangentArcTo(allocator, p1, p2, r);
+}
+
+/// An SVG path's elliptical arc command, its angle in degrees.
+pub fn svgArcTo(self: *BlinkPath, allocator: Allocator, rx: f64, ry: f64, angle: f64, large: bool, sweep: bool, x: f64, y: f64) !void {
+    try self.materialize(allocator);
+    try self.builder.svgArcTo(allocator, .{ .x = toFloat(rx), .y = toFloat(ry) }, toFloat(angle), large, sweep, .{ .x = toFloat(x), .y = toFloat(y) });
+}
+
+/// CanvasPath::roundRect, with its radii from the top left clockwise, as
+/// given (not yet scaled to fit, nor flipped for a negative size).
+pub fn roundRect(self: *BlinkPath, allocator: Allocator, x_: f64, y_: f64, w_: f64, h_: f64, radii_: [4]Point) !void {
+    var x = toFloat(x_);
+    var y = toFloat(y_);
+    var w = toFloat(w_);
+    var h = toFloat(h_);
+    inline for (.{ x, y, w, h }) |v| {
+        if (!std.math.isFinite(v)) return;
+    }
+    if (w == 0 or h == 0) return self.rect(allocator, x, y, w, h);
+    try self.materialize(allocator);
+    var radii = radii_;
+    var cw = true;
+    if (w < 0) {
+        cw = false;
+        x += w;
+        w = -w;
+        std.mem.swap(Point, &radii[0], &radii[1]);
+        std.mem.swap(Point, &radii[2], &radii[3]);
+    }
+    if (h < 0) {
+        cw = !cw;
+        y += h;
+        h = -h;
+        std.mem.swap(Point, &radii[0], &radii[3]);
+        std.mem.swap(Point, &radii[1], &radii[2]);
+    }
+    const r: Rect = .{ .left = x, .top = y, .right = x + w, .bottom = y + h };
+    try self.builder.addRRect(allocator, r, radii, if (cw) .cw else .ccw, if (cw) 0 else 1);
+    try self.builder.moveTo(allocator, .{ .x = x, .y = y });
+}
+
+/// Path2D::addPath.
+pub fn addPath(self: *BlinkPath, allocator: Allocator, other: *const BlinkPath, t: Affine) !void {
+    if (other.inexact) self.markInexact();
+    try self.materialize(allocator);
+    if (other.lone_arc == null) return self.builder.addPath(allocator, &other.builder, t.toMatrix());
+    var copy: BlinkPath = .{};
+    defer copy.deinit(allocator);
+    try copy.copyFrom(allocator, other);
+    try copy.materialize(allocator);
+    try self.builder.addPath(allocator, &copy.builder, t.toMatrix());
 }
 
 pub fn rect(self: *BlinkPath, allocator: Allocator, x_: f64, y_: f64, w_: f64, h_: f64) !void {
@@ -266,6 +356,13 @@ pub const Affine = struct {
             .e = (t.c * t.f - t.d * t.e) / det,
             .f = (t.b * t.e - t.a * t.f) / det,
         };
+    }
+
+    /// AffineTransform::MapPoint.
+    pub fn apply(t: Affine, p: Point) Point {
+        const x: f64 = p.x;
+        const y: f64 = p.y;
+        return .{ .x = @floatCast(t.a * x + t.c * y + t.e), .y = @floatCast(t.b * x + t.d * y + t.f) };
     }
 
     /// AffineTransform::ToSkMatrix.
@@ -357,6 +454,10 @@ fn devicePathAs(self: *const BlinkPath, allocator: Allocator, ctm: Matrix, out: 
     try out.weights.appendSlice(allocator, self.builder.weights.items);
     // A rect or oval made from an empty path has its convexity known; it
     // is what computing it gives.
+    if (self.convex and ctm.keepsRects()) {
+        out.transform(ctm);
+        return true;
+    }
     return finish(out, ctm, null);
 }
 

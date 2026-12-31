@@ -21,6 +21,8 @@ const lp = @import("lightpanda");
 
 const js = @import("../js/js.zig");
 
+const ImageBitmap = @import("canvas/ImageBitmap.zig");
+const OffscreenCanvas = @import("canvas/OffscreenCanvas.zig");
 const EventTarget = @import("EventTarget.zig");
 const MessageEvent = @import("event/MessageEvent.zig");
 
@@ -184,8 +186,10 @@ pub fn cloneMessage(message: js.Value, transfer: []const *MessagePort, target: *
 }
 
 // The `transfer` argument of postMessage: a sequence of transferables, or a
-// StructuredSerializeOptions dictionary. Only MessagePorts move; an
-// ArrayBuffer is accepted but left attached (the clone copies it).
+// StructuredSerializeOptions dictionary. The MessagePorts are returned; an
+// ImageBitmap or OffscreenCanvas is marked, and moves when the message that
+// holds it is cloned. An ArrayBuffer is accepted but left attached (the clone
+// copies it).
 pub fn transferList(arg: ?js.Value) ![]const *MessagePort {
     const value = arg orelse return &.{};
     if (value.isNullOrUndefined()) {
@@ -211,7 +215,20 @@ pub fn transferList(arg: ?js.Value) ![]const *MessagePort {
         if (item.isArrayBuffer()) {
             continue;
         }
-        const port = if (item.isObject()) if (item.taggedOpaque()) |tao| tao.as(MessagePort) else null else null;
+        const object = if (item.isObject()) item.taggedOpaque() else null;
+        if (object) |tao| {
+            if (tao.as(ImageBitmap)) |bitmap| {
+                if (bitmap._closed) return error.DataClone;
+                bitmap._transferring = true;
+                continue;
+            }
+            if (tao.as(OffscreenCanvas)) |canvas| {
+                if (canvas._detached or canvas._cached != null) return error.DataClone;
+                canvas._transferring = true;
+                continue;
+            }
+        }
+        const port = if (object) |tao| tao.as(MessagePort) else null;
         ports[count] = port orelse return error.DataClone;
         count += 1;
     }

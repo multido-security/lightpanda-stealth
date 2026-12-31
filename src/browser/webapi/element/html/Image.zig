@@ -28,8 +28,9 @@ const Element = @import("../../Element.zig");
 const HtmlElement = @import("../Html.zig");
 
 const Picture = @import("Picture.zig");
-const data_url = @import("../../../data_url.zig");
-const image_dimensions = @import("../../../image_dimensions.zig");
+const DOMException = @import("../../DOMException.zig");
+const ImageResource = @import("../../../ImageResource.zig");
+const image_codec = @import("../../canvas/image_codec.zig");
 const Source = @import("Source.zig");
 
 const log = lp.log;
@@ -46,6 +47,10 @@ _natural_width: u32 = 0,
 _natural_height: u32 = 0,
 // The last load failed: Chrome then renders its 16x16 broken-image icon.
 _broken: bool = false,
+// The file it shows, once loaded.
+_resource: ?*ImageResource = null,
+// decode() calls waiting for the load.
+_decodes: std.ArrayList(js.PromiseResolver.Global) = .empty,
 // Hash of the URL the last update selected, so a <picture> mutation that
 // leaves the selection unchanged doesn't restart the load.
 _selected_hash: u64 = 0,
@@ -170,10 +175,80 @@ fn getComplete(self: *const Image) bool {
     return self._complete;
 }
 
-/// Nothing is decoded here, so the image is always ready to insert.
-pub fn decode(_: *const Image, frame: *Frame) !js.Promise {
-    return frame.js.local.?.resolvePromise(js.Undefined{});
+/// Resolves once the image has loaded (after its load event), rejects when it
+/// can't be, or when it gets another source first.
+pub fn decode(self: *Image, frame: *Frame) !js.Promise {
+    const local = frame.js.local.?;
+    if (!self._complete) {
+        const resolver = local.createPromiseResolver();
+        try self._decodes.append(frame.page_arena, try resolver.persist());
+        return resolver.promise();
+    }
+    if (self._broken or self.selectSource(frame).len == 0) {
+        const resolver = local.createPromiseResolver();
+        resolver.reject("Image.decode", DOMException.init(undecodable, "EncodingError"));
+        return resolver.promise();
+    }
+    return local.resolvePromise(js.Undefined{});
 }
+
+const undecodable = "The source image cannot be decoded.";
+
+/// The decode() calls that waited for the load.
+pub fn settleDecodes(self: *Image, frame: *Frame) void {
+    if (self._decodes.items.len == 0) return;
+    const pending = self._decodes;
+    self._decodes = .empty;
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    for (pending.items) |global| {
+        const resolver = global.local(&ls.local);
+        if (self._complete and !self._broken) {
+            resolver.resolve("Image.decode", js.Undefined{});
+        } else {
+            resolver.reject("Image.decode", DOMException.init(undecodable, "EncodingError"));
+        }
+        global.release();
+    }
+}
+
+/// What the element shows from now on: takes over the reference. Null for an
+/// image that has no file here (image loading is off).
+pub fn show(self: *Image, resource: ?*ImageResource) void {
+    if (self._resource) |old| old.release();
+    self._resource = resource;
+    self._complete = true;
+    self._broken = false;
+    self._natural_width = if (resource) |r| r.width else 0;
+    self._natural_height = if (resource) |r| r.height else 0;
+}
+
+/// The load failed.
+pub fn showBroken(self: *Image) void {
+    self.show(null);
+    self._broken = true;
+}
+
+pub fn isTainted(self: *const Image) bool {
+    const r = self._resource orelse return false;
+    return r.cross_origin;
+}
+
+/// The image's pixels, for a canvas. Null when there are none to read.
+pub fn contents(self: *const Image, exec: *const js.Execution) !?image_codec.Bitmap {
+    const r = self._resource orelse {
+        // Loaded for the page's sake only: whatever it draws stays blank.
+        if (self._selected_hash != empty_hash) exec.page.status.noteUnsupported(.canvas2d);
+        return null;
+    };
+    if (try r.bitmap(exec.local_arena, exec)) |b| return b;
+    exec.page.status.noteUnsupported(.canvas2d);
+    return null;
+}
+
+const empty_hash = std.hash.Wyhash.hash(0, "");
 
 /// The one funnel for "this element's selected source may have changed":
 /// parser-created images, `img.src = ...`, `setAttribute`/`removeAttribute`
@@ -191,10 +266,11 @@ fn imageAddedCallback(self: *Image, frame: *Frame) !void {
     }
 
     self._generation +%= 1;
-    self._complete = true;
-    self._natural_width = 0;
-    self._natural_height = 0;
-    self._broken = false;
+    if (self._decodes.items.len > 0) {
+        self._broken = true;
+        self.settleDecodes(frame);
+    }
+    self.show(null);
 
     const src = self.selectSource(frame);
     self._selected_hash = std.hash.Wyhash.hash(0, src);
@@ -202,40 +278,22 @@ fn imageAddedCallback(self: *Image, frame: *Frame) !void {
         return;
     }
 
+    // In the page already: nothing to load.
+    if (std.mem.startsWith(u8, src, "data:")) {
+        return Frame.resource_load.dataImage(frame, self, src);
+    }
+
     // If image loading not desired, we just do fake "load" event.
-    if (frame._session.load_resources.image == false) {
+    if (frame._session.load_resources.image == false and !std.mem.startsWith(u8, src, "blob:")) {
         frame.page.status.noteSkipped(.image);
         return frame.queueImageEvent(self, .load);
     }
 
-    // Blink loads a data: URL at once (ImageLoader::ShouldLoadImmediately):
-    // its size is known to the next script and layout. The event still
-    // waits for a task.
-    if (std.mem.startsWith(u8, src, "data:")) {
-        self.loadDataUrl(frame, src) catch |err| {
-            log.debug(.http, "image data url", .{ .err = err });
-            self._broken = true;
-            return frame.queueImageEvent(self, .@"error");
-        };
-        return;
-    }
-
     Frame.resource_load.image(frame, self, src) catch |err| {
         log.debug(.http, "image fetch", .{ .err = err, .src = src });
-        self._broken = true;
+        self.showBroken();
         return frame.queueImageEvent(self, .@"error");
     };
-}
-
-fn loadDataUrl(self: *Image, frame: *Frame, src: []const u8) !void {
-    const arena = try frame._session.getArena(.small, "Image.loadDataUrl");
-    defer arena.release();
-    const parsed = try data_url.parse(arena.allocator(), src);
-    if (image_dimensions.parse(parsed.body)) |d| {
-        self._natural_width = d.width;
-        self._natural_height = d.height;
-    }
-    try frame.queueImageEvent(self, .load);
 }
 
 /// An insertion or <picture> mutation: only restart the load if it changed the

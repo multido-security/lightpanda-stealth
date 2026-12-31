@@ -23,6 +23,7 @@
 
 const std = @import("std");
 
+const paint = @import("paint.zig");
 const Surface = @import("Surface.zig");
 const image_dimensions = @import("../../image_dimensions.zig");
 
@@ -35,28 +36,25 @@ const Output = extern struct {
     height: u32,
 };
 
-extern "c" fn lp_png_encode(rgba: [*]const u8, width: u32, height: u32, is_opaque: bool, icc: [*]const u8, icc_len: usize, out: *Output) bool;
+extern "c" fn lp_png_encode(rgba: [*]const u8, width: u32, height: u32, is_opaque: bool, deep: bool, icc: [*]const u8, icc_len: usize, out: *Output) bool;
 extern "c" fn lp_image_decode(data: [*]const u8, len: usize, out: *Output) bool;
 extern "c" fn lp_image_free(ptr: [*]u8, len: usize) void;
 
 extern "c" fn lp_jpeg_encode(rgba: [*]const u8, width: u32, height: u32, quality: c_int, icc: [*]const u8, icc_len: u32, len: *usize) ?[*]u8;
 extern "c" fn lp_webp_encode(rgba: [*]const u8, width: u32, height: u32, quality: f32, lossless: c_int, len: *usize) ?[*]u8;
-extern "c" fn lp_jpeg_decode(data: [*]const u8, len: usize, max_pixels: u32, width: *u32, height: *u32) ?[*]u8;
+extern "c" fn lp_jpeg_decode(data: [*]const u8, len: usize, max_pixels: u32, width: *u32, height: *u32, complete: *c_int) ?[*]u8;
 extern "c" fn lp_webp_decode(data: [*]const u8, len: usize, max_pixels: u32, premultiply: c_int, width: *u32, height: *u32) ?[*]u8;
 extern "c" fn lp_codec_free(ptr: [*]u8) void;
 
-pub const ColorSpace = enum {
-    srgb,
-    display_p3,
+pub const ColorSpace = @import("colorspace.zig").ColorSpace;
 
-    /// The profile Skia writes for it.
-    fn icc(self: ColorSpace) []const u8 {
-        return switch (self) {
-            .srgb => @embedFile("icc/srgb.icc"),
-            .display_p3 => @embedFile("icc/display_p3.icc"),
-        };
-    }
-};
+/// The profile Skia writes for it.
+fn profileOf(space: ColorSpace) []const u8 {
+    return switch (space) {
+        .srgb => @embedFile("icc/srgb.icc"),
+        .display_p3 => @embedFile("icc/display_p3.icc"),
+    };
+}
 
 /// Top-down RGBA8 rows.
 pub const Bitmap = struct {
@@ -68,12 +66,36 @@ pub const Bitmap = struct {
     color_space: ColorSpace = .srgb,
     /// Known to have no transparency, which makes the PNG an RGB one.
     is_opaque: bool = false,
+    /// A float16 canvas' are half floats; everyone else gets them from `as`.
+    format: paint.Format = .rgba8,
+
+    /// The pixels in bytes, as `premultiplied` or not: these, or a copy in
+    /// `allocator`. Empty when nothing was drawn.
+    pub fn as(self: Bitmap, allocator: Allocator, premultiplied: bool) ![]const u8 {
+        if (self.pixels.len == 0 or (self.format == .rgba8 and self.premultiplied == premultiplied)) return self.pixels;
+        return self.converted(allocator, premultiplied);
+    }
+
+    /// A float16 bitmap's pixel, as `premultiplied` or not.
+    fn float(self: *const Bitmap, i: usize, premultiplied: bool) [4]f32 {
+        var c = self.format.load(self.pixels[i * 8 ..][0..8]);
+        if (self.premultiplied == premultiplied) return c;
+        const s: f32 = if (premultiplied) c[3] else if (c[3] == 0) 0 else 1 / c[3];
+        for (c[0..3]) |*v| v.* *= s;
+        return c;
+    }
 
     /// The colors as `premultiplied` or not, in `allocator`.
     fn converted(self: Bitmap, allocator: Allocator, premultiplied: bool) ![]u8 {
         const out = try allocator.alloc(u8, @as(usize, self.width) * self.height * 4);
         if (self.pixels.len == 0) {
             @memset(out, 0);
+            return out;
+        }
+        if (self.format == .rgba16f) {
+            for (0..out.len / 4) |i| {
+                paint.Format.rgba8.store(out[i * 4 ..][0..4], self.float(i, premultiplied));
+            }
             return out;
         }
         @memcpy(out, self.pixels[0..out.len]);
@@ -119,17 +141,18 @@ pub fn encode(allocator: Allocator, bitmap: Bitmap, format: Format, quality_: ?f
     if (@as(u64, bitmap.width) * bitmap.height > max_encoded_area) return null;
 
     const quality: ?f64 = if (quality_) |q| (if (q >= 0 and q <= 1) q else null) else null;
+    if (format == .png and bitmap.format == .rgba16f) return try encodeDeepPng(allocator, bitmap);
     // JPEG has no alpha: Blink lays the picture on black.
     const rgba = try bitmap.converted(allocator, format == .jpeg);
     defer allocator.free(rgba);
-    const icc = bitmap.color_space.icc();
+    const icc = profileOf(bitmap.color_space);
 
     switch (format) {
         .png => {
             var out: Output = undefined;
             // An sRGB canvas' PNG has no profile.
             const profile = if (bitmap.color_space == .srgb) "" else icc;
-            if (!lp_png_encode(rgba.ptr, bitmap.width, bitmap.height, bitmap.is_opaque, profile.ptr, profile.len, &out)) return error.EncodingFailed;
+            if (!lp_png_encode(rgba.ptr, bitmap.width, bitmap.height, bitmap.is_opaque, false, profile.ptr, profile.len, &out)) return error.EncodingFailed;
             defer lp_image_free(out.ptr, out.len);
             return try allocator.dupe(u8, out.ptr[0..out.len]);
         },
@@ -184,8 +207,37 @@ fn extendedWebp(allocator: Allocator, width: u32, height: u32, file: []const u8,
     return out.toOwnedSlice();
 }
 
+/// A float16 canvas' PNG: 16 bits a channel.
+fn encodeDeepPng(allocator: Allocator, bitmap: Bitmap) ![]u8 {
+    const n = @as(usize, bitmap.width) * bitmap.height;
+    const rgba = try allocator.alloc(u8, n * 8);
+    defer allocator.free(rgba);
+    @memset(rgba, 0);
+    for (0..if (bitmap.pixels.len == 0) 0 else n) |i| {
+        for (bitmap.float(i, false), 0..) |v, k| {
+            const deep: u16 = @intFromFloat(std.math.clamp(v, 0, 1) * 65535 + 0.5);
+            std.mem.writeInt(u16, rgba[i * 8 + k * 2 ..][0..2], deep, .big);
+        }
+    }
+    const profile = if (bitmap.color_space == .srgb) "" else profileOf(bitmap.color_space);
+    var out: Output = undefined;
+    if (!lp_png_encode(rgba.ptr, bitmap.width, bitmap.height, bitmap.is_opaque, true, profile.ptr, profile.len, &out)) return error.EncodingFailed;
+    defer lp_image_free(out.ptr, out.len);
+    return allocator.dupe(u8, out.ptr[0..out.len]);
+}
+
 /// A `data:` URL for the bitmap, or "data:," when there is none.
-pub fn dataUrl(allocator: Allocator, bitmap: Bitmap, format: Format, quality: ?f64) ![]const u8 {
+pub fn dataUrl(allocator: Allocator, bitmap_: Bitmap, format: Format, quality: ?f64) ![]const u8 {
+    var bitmap = bitmap_;
+    var halves: []u8 = &.{};
+    defer allocator.free(halves);
+    if (bitmap.format == .rgba16f and bitmap.premultiplied) {
+        // Unlike toBlob, by way of unpremultiplied half floats.
+        halves = try allocator.alloc(u8, bitmap.pixels.len);
+        for (0..halves.len / 8) |i| bitmap.format.store(halves[i * 8 ..][0..8], bitmap.float(i, false));
+        bitmap.pixels = halves;
+        bitmap.premultiplied = false;
+    }
     const bytes = (try encode(allocator, bitmap, format, quality)) orelse return "data:,";
     defer allocator.free(bytes);
     const encoder = std.base64.standard.Encoder;
@@ -204,6 +256,8 @@ pub const Decoded = struct {
     height: u32,
     pixels: []u8,
     premultiplied: bool,
+    /// False for a file cut short or damaged, with the rows it has.
+    complete: bool = true,
 
     pub fn deinit(self: Decoded, allocator: Allocator) void {
         allocator.free(self.pixels);
@@ -234,14 +288,18 @@ fn decodeAny(allocator: Allocator, file: []const u8, premultiply: bool) !?Decode
         var out: Output = undefined;
         if (!lp_image_decode(file.ptr, file.len, &out)) return null;
         defer lp_image_free(out.ptr, out.len);
-        return .{ .width = out.width, .height = out.height, .pixels = try allocator.dupe(u8, out.ptr[0..out.len]), .premultiplied = false };
+        return .{ .width = out.width, .height = out.height, .pixels = try allocator.dupe(u8, out.ptr[0..out.len]), .premultiplied = false, .complete = file[0] == 'G' or image_dimensions.isWholePng(file) };
     }
     if (file[0] == 0xff and file[1] == 0xd8) {
         var width: u32 = 0;
         var height: u32 = 0;
-        const pixels = lp_jpeg_decode(file.ptr, file.len, max_decoded_area, &width, &height) orelse return null;
+        var complete: c_int = 0;
+        const pixels = lp_jpeg_decode(file.ptr, file.len, max_decoded_area, &width, &height, &complete) orelse return null;
         defer lp_codec_free(pixels);
-        return try oriented(allocator, width, height, pixels[0 .. @as(usize, width) * height * 4], image_dimensions.orientation(file));
+        var out = try oriented(allocator, width, height, pixels[0 .. @as(usize, width) * height * 4], image_dimensions.orientation(file));
+        // The rows it lacks stay transparent: 0 either way.
+        out.complete = complete != 0;
+        return out;
     }
     if (std.mem.eql(u8, file[0..4], "RIFF") and std.mem.eql(u8, file[8..12], "WEBP")) {
         var width: u32 = 0;

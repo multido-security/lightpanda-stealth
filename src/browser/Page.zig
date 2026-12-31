@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 
 const js = @import("js/js.zig");
 
+const ImageResource = @import("ImageResource.zig");
 const Frame = @import("Frame.zig");
 const Session = @import("Session.zig");
 const Factory = @import("Factory.zig");
@@ -98,6 +99,12 @@ loaf: LongAnimationFrames = .{},
 // The browsing context group is cross-origin isolated: its top-level document
 // sent Cross-Origin-Opener-Policy: same-origin and a Cross-Origin-Embedder-Policy.
 cross_origin_isolated: bool = false,
+
+// What its images hold, files and pixels (ImageResource.max_page_bytes).
+image_bytes: usize = 0,
+
+// Its data: and blob: images, by a hash of their URL.
+image_cache: ImageResource.Cache = .empty,
 
 // Entered (logScope) around any work done on this Page's behalf.
 log_context: log.PageContext,

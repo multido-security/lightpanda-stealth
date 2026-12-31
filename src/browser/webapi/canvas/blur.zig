@@ -49,6 +49,11 @@ pub const Plan = union(enum) {
             }
             return .{ .small = .{ .radius = @intCast(n - 1), .factors = factors } };
         }
+        return boxesFor(sigma);
+    }
+
+    fn boxesFor(sigma_: f64) Plan {
+        const sigma = std.math.clamp(sigma_, 0, max_sigma);
         const possible: i64 = @intFromFloat(@floor(sigma * 3 * @sqrt(2 * std.math.pi) / 4 + 0.5));
         const window: u32 = @intCast(@max(1, possible));
         const w: u64 = window;
@@ -87,33 +92,36 @@ pub const Plan = union(enum) {
                     dst[i] = @intCast((acc & 0xffff) >> 8);
                 }
             },
-            .boxes => |b| {
-                // Three running boxes: the exact sums Skia's are, then its
-                // rounding of sum * weight.
-                const w: usize = b.window;
-                const sizes = [3]usize{ w, w, if (w & 1 == 1) w else w + 1 };
-                const reach: usize = self.border();
-                const n = len + 2 * reach;
-                const z = sums[0..n];
-                for (z, 0..) |*v, k| v.* = if (k < len) src[k * src_stride] else 0;
-                for (sizes) |size| {
-                    // In place: prefix sums, then (back to front) each
-                    // value less the one `size` before it.
-                    var running: u64 = 0;
-                    for (z) |*v| {
-                        running += v.*;
-                        v.* = running;
-                    }
-                    var k = n;
-                    while (k > 0) {
-                        k -= 1;
-                        z[k] = if (k >= size) z[k] - z[k - size] else z[k];
-                    }
-                }
-                for (0..len) |i| {
-                    dst[i] = @intCast(@min(255, (b.weight * z[i + reach] + (1 << 31)) >> 32));
-                }
-            },
+            .boxes => self.runBoxes(src, src_stride, dst, len, sums, 1 << 31),
+        }
+    }
+
+    /// Three running boxes: the exact sums Skia's are, then its rounding
+    /// of sum * weight.
+    fn runBoxes(self: Plan, src: []const u8, src_stride: usize, dst: []u8, len: usize, sums: []u64, bias: u64) void {
+        const b = self.boxes;
+        const w: usize = b.window;
+        const sizes = [3]usize{ w, w, if (w & 1 == 1) w else w + 1 };
+        const reach: usize = self.border();
+        const n = len + 2 * reach;
+        const z = sums[0..n];
+        for (z, 0..) |*v, k| v.* = if (k < len) src[k * src_stride] else 0;
+        for (sizes) |size| {
+            // In place: prefix sums, then (back to front) each value less
+            // the one `size` before it.
+            var running: u64 = 0;
+            for (z) |*v| {
+                running += v.*;
+                v.* = running;
+            }
+            var k = n;
+            while (k > 0) {
+                k -= 1;
+                z[k] = if (k >= size) z[k] - z[k - size] else z[k];
+            }
+        }
+        for (0..len) |i| {
+            dst[i] = @intCast(@min(255, (b.weight * z[i + reach] + bias) >> 32));
         }
     }
 
@@ -143,6 +151,85 @@ pub const Plan = union(enum) {
         }
     }
 };
+
+/// SkBlurMask::BlurRect: the shadow of a rectangle that is large next to its
+/// blur, from the profile of a blurred edge.
+pub const Rect = struct {
+    sigma: f32,
+    size: i32,
+
+    pub fn init(sigma: f32) ?Rect {
+        if (!(sigma > 0) or sigma > max_sigma) return null;
+        return .{ .sigma = sigma, .size = @intFromFloat(@ceil(6 * sigma)) };
+    }
+
+    /// How far it reaches past the rectangle.
+    pub fn pad(self: Rect) i32 {
+        return @divTrunc(self.size, 2);
+    }
+
+    /// Coverage at `x` of a scan line `width` long, pads included.
+    pub fn at(self: Rect, x: i32, width: i32) u8 {
+        // ComputeBlurredScanline and ProfileLookup.
+        const center = (self.size & ~@as(i32, 1)) - 1;
+        const inside = width - self.size;
+        if (self.size > inside) {
+            const span = @as(f32, @floatFromInt(inside)) / (2 * self.sigma);
+            const from = 1.5 - (@as(f32, @floatFromInt(x)) + 0.5) / (2 * self.sigma);
+            return @intFromFloat(std.math.clamp(255 * (edge(from) - edge(from + span)), 0, 255));
+        }
+        const sharp = inside - center;
+        const dx = @as(i32, @intCast(@abs(2 * x + 1 - width))) - sharp;
+        return self.profile(@max(0, dx >> 1));
+    }
+
+    fn profile(self: Rect, x: i32) u8 {
+        if (x == 0) return 255;
+        const from_edge = @as(f32, @floatFromInt((self.size >> 1) - x)) - 0.5;
+        const v = 255.0 * edge(from_edge * (1.0 / (2 * self.sigma)));
+        return 255 - @as(u8, @intFromFloat(std.math.clamp(v, 0, 255)));
+    }
+
+    /// The integral of a box convolved with itself three times.
+    fn edge(x: f32) f32 {
+        if (x > 1.5) return 0;
+        if (x < -1.5) return 1;
+        const x2 = x * x;
+        const x3 = x2 * x;
+        if (x > 0.5) return 0.5625 - (x3 / 6.0 - 3.0 * x2 * 0.25 + 1.125 * x);
+        if (x > -0.5) return 0.5 - (0.75 * x - x3 / 3.0);
+        return 0.4375 + (-x3 / 6.0 - 3.0 * x2 * 0.25 - 1.125 * x);
+    }
+};
+
+/// How far image() spreads a pixel, each way.
+pub fn imageRadius(sigma: f32) u32 {
+    return Plan.boxesFor(sigma).border();
+}
+
+/// Blurs an RGBA8 image in place as Skia's image filters do on the CPU:
+/// three box blurs across, then down, whatever the sigma (a small one's
+/// window is a single pixel).
+pub fn image(allocator: Allocator, sigma: f32, pixels: []u8, width: usize, height: usize) !void {
+    const plan = Plan.boxesFor(sigma);
+    if (plan.boxes.window == 1 or width == 0 or height == 0) return;
+    const longest = @max(width, height);
+    const line = try allocator.alloc(u8, longest);
+    defer allocator.free(line);
+    const sums = try allocator.alloc(u64, longest + 2 * @as(usize, plan.border()));
+    defer allocator.free(sums);
+    for (0..height) |y| for (0..4) |k| boxLine(plan, pixels[(y * width) * 4 + k ..], 4, line[0..width], sums);
+    for (0..width) |x| for (0..4) |k| boxLine(plan, pixels[x * 4 + k ..], width * 4, line[0..height], sums);
+}
+
+fn boxLine(plan: Plan, px: []u8, stride: usize, line: []u8, sums: []u64) void {
+    const b = plan.boxes;
+    const w: u64 = b.window;
+    const divisor = if (b.window & 1 == 1) w * w * w else w * w * w + w * w;
+    // SkRasterBlurEngine's rounding: half the divisor added to the sum.
+    plan.runBoxes(px, stride, line, line.len, sums, b.weight * ((divisor + 1) / 2));
+    for (line, 0..) |v, i| px[i * stride] = v;
+}
 
 const max_small_radius = 8;
 

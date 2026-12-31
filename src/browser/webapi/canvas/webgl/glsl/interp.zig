@@ -30,7 +30,8 @@ const Node = ir.Node;
 
 pub const Sampler = struct {
     ctx: *anyopaque,
-    sample: *const fn (ctx: *anyopaque, unit: u32, dim: types.SamplerDim, coord: [3]f32, lod: ?f32, bias: f32) [4]u32,
+    // `ref`: a shadow lookup's, compared to each texel; the result is x.
+    sample: *const fn (ctx: *anyopaque, unit: u32, dim: types.SamplerDim, coord: [3]f32, lod: ?f32, bias: f32, ref: ?f32) [4]u32,
     fetch: *const fn (ctx: *anyopaque, unit: u32, dim: types.SamplerDim, coord: [3]i32, lod: i32) [4]u32,
     size: *const fn (ctx: *anyopaque, unit: u32, dim: types.SamplerDim, lod: i32) [3]i32,
 };

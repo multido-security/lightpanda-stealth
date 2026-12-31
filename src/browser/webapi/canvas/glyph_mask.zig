@@ -192,6 +192,34 @@ pub const Finish = union(enum) {
     none,
 };
 
+/// `stroke` (null to fill) for a face Skia makes bold itself, at `size` px
+/// (SkScalerContext::MakeRecAndEffects).
+pub fn boldFrame(stroke: ?skstroke.Style, size: f32) skstroke.Style {
+    // kStdFakeBoldInterpKeys and Values.
+    const share: f32 = if (size <= 9) 1.0 / 24.0 else if (size >= 36) 1.0 / 32.0 else 1.0 / 24.0 + (size - 9) / (36.0 - 9.0) * (1.0 / 32.0 - 1.0 / 24.0);
+    const extra = size * share;
+    if (stroke) |s| {
+        var style = s;
+        style.width += extra;
+        return style;
+    }
+    return .{ .width = extra, .and_fill = true };
+}
+
+/// The bounds of a thickened glyph. Null when it covers nothing.
+pub fn boundsOf(allocator: Allocator, strike: *const Strike, face: *const hint.Face, id: u16, frame: skstroke.Style) !?skgeom.Rect {
+    var outline: skgeom.Builder = .{};
+    defer outline.deinit(allocator);
+    if (!try hint.glyphPath(allocator, face, strike.size, strike.hinted, id, &outline)) return null;
+    if (outline.points.items.len == 0) return null;
+    if (!strike.remaining.isIdentity()) outline.transform(strike.remaining);
+    var stroked: skgeom.Builder = .{};
+    defer stroked.deinit(allocator);
+    try skstroke.strokePath(allocator, outline.path(), frame, &stroked);
+    const r = skgeom.Rect.bounds(stroked.path().points);
+    return if (r.isEmpty()) null else r;
+}
+
 /// Glyph `id`'s mask under `strike`, its outline moved by `sub`, stroked
 /// with `frame` (strokeText) or filled, then finished. Null for a glyph
 /// that covers nothing.
@@ -209,10 +237,10 @@ pub fn make(allocator: Allocator, strike: *const Strike, face: *const hint.Face,
     var stroked: skgeom.Builder = .{};
     defer stroked.deinit(allocator);
     var path = outline.path();
-    if (frame) |style| {
+    if (frame) |f| {
         const inverse = invert2x2(strike.post) orelse return null;
         if (!inverse.isIdentity()) outline.transform(inverse);
-        try skstroke.strokePath(allocator, outline.path(), style, &stroked);
+        try skstroke.strokePath(allocator, outline.path(), f, &stroked);
         if (!strike.post.isIdentity()) stroked.transform(strike.post);
         path = stroked.path();
         if (path.points.len == 0) return null;

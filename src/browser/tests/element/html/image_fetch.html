@@ -142,7 +142,7 @@
   state.resolve();
   await state.done(() => {
     testing.expectEqual("load", evt);
-    testing.expectEqual(0, img.naturalWidth); // SVG is not parsed as a bitmap header.
+    testing.expectEqual(300, img.naturalWidth); // An SVG without a size.
   });
 </script>
 
@@ -368,24 +368,31 @@
   });
 </script>
 
-<script id="data-url-loads-at-once">
-  // Chrome loads a data: URL at once (ImageLoader::ShouldLoadImmediately):
-  // the size is there before the load event, for the next script and layout.
-  {
-    const img = document.createElement("img");
-    img.style.width = "200px";
-    img.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='86px' height='40px' viewBox='0 0 86 40'%3E%3C/svg%3E";
-    testing.expectEqual(true, img.complete);
-    testing.expectEqual(86, img.naturalWidth);
-    testing.expectEqual(40, img.naturalHeight);
-    // Not rendered: the natural size.
-    testing.expectEqual(86, img.width);
-    document.body.appendChild(img);
-    // Rendered: the content box, and a height from the ratio in layout
-    // units (200 * 40 / 86, rounded down to 1/64).
-    testing.expectEqual(200, img.width);
-    testing.expectEqual(93, img.height);
-    testing.expectEqual(93.015625, img.getBoundingClientRect().height);
-    img.remove();
-  }
+<script id="data-url-loads-in-a-microtask" type=module>
+  // Chrome loads a data: URL from a microtask: the next line of script still
+  // sees an incomplete image, but its size is there before the load event.
+  const state = await testing.async();
+  const size = (i) => [i.complete, i.naturalWidth, i.naturalHeight, i.width];
+  const got = [];
+  const img = document.createElement("img");
+  img.style.width = "200px";
+  img.src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='86px' height='40px' viewBox='0 0 86 40'%3E%3C/svg%3E";
+  got.push(size(img));
+  await null;
+  // Not rendered: the natural size.
+  got.push(size(img));
+  document.body.appendChild(img);
+  // Rendered: the content box, and a height from the ratio in layout
+  // units (200 * 40 / 86, rounded down to 1/64).
+  got.push([img.width, img.height, img.getBoundingClientRect().height]);
+  img.remove();
+  // The page has shown it before: there at once.
+  const again = document.createElement("img");
+  again.src = img.src;
+  got.push(size(again));
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual([[false, 0, 0, 0], [true, 86, 40, 86], [200, 93, 93.015625], [true, 86, 40, 86]], got);
+  });
 </script>

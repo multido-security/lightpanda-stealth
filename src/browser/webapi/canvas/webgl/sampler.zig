@@ -78,15 +78,20 @@ pub const Lod = struct {
 pub const Bindings = struct {
     // Per unit, per glsl.SamplerDim: the bound texture if it's complete.
     textures: [State.max_texture_units][4]?*WebGLTexture = @splat(@splat(null)),
+    // Per unit: the bound sampler object's parameters, which replace the
+    // textures' own.
+    sampling: [State.max_texture_units]?*const objects.Sampling = @splat(null),
     lod: Lod = .{},
 
     pub fn init(s: *State) Bindings {
         var b: Bindings = .{};
         for (&s.units, 0..) |*u, i| {
-            b.textures[i][@backingInt(glsl.SamplerDim.tex2d)] = complete(s, u.tex_2d);
-            b.textures[i][@backingInt(glsl.SamplerDim.cube)] = complete(s, u.cube);
-            b.textures[i][@backingInt(glsl.SamplerDim.tex3d)] = complete(s, u.tex_3d);
-            b.textures[i][@backingInt(glsl.SamplerDim.tex2d_array)] = complete(s, u.tex_2d_array);
+            const sp: ?*const objects.Sampling = if (s.samplers[i]) |sm| &sm._sampling else null;
+            b.sampling[i] = sp;
+            b.textures[i][@backingInt(glsl.SamplerDim.tex2d)] = complete(s, u.tex_2d, sp);
+            b.textures[i][@backingInt(glsl.SamplerDim.cube)] = complete(s, u.cube, sp);
+            b.textures[i][@backingInt(glsl.SamplerDim.tex3d)] = complete(s, u.tex_3d, sp);
+            b.textures[i][@backingInt(glsl.SamplerDim.tex2d_array)] = complete(s, u.tex_2d_array, sp);
         }
         return b;
     }
@@ -98,9 +103,9 @@ pub const Bindings = struct {
     /// Whether implicit lookups depend on the level of detail: a texture
     /// the program samples minifies differently than it magnifies.
     pub fn needsLod(self: *const Bindings) bool {
-        for (self.textures) |dims| for (dims) |maybe| {
+        for (self.textures, self.sampling) |dims, own| for (dims) |maybe| {
             const t = maybe orelse continue;
-            const sp = &t._sampling;
+            const sp = own orelse &t._sampling;
             if (sp.min_filter != sp.mag_filter) return true;
         };
         return false;
@@ -117,7 +122,7 @@ fn isPow2(v: u32) bool {
 
 /// The texture if it can be sampled, null if it's incomplete (sampling an
 /// incomplete texture gives (0, 0, 0, 1)).
-fn complete(s: *State, maybe: ?*WebGLTexture) ?*WebGLTexture {
+fn complete(s: *State, maybe: ?*WebGLTexture, own: ?*const objects.Sampling) ?*WebGLTexture {
     const t = maybe orelse return null;
     const base_level = t._base_level;
     if (base_level >= objects.max_levels) return null;
@@ -125,7 +130,7 @@ fn complete(s: *State, maybe: ?*WebGLTexture) ?*WebGLTexture {
     const base = &t._images[0][base_level];
     if (base.isEmpty()) return null;
     const f = base.format;
-    const sp = &t._sampling;
+    const sp = own orelse &t._sampling;
     for (1..faces) |face| {
         const img = &t._images[face][base_level];
         if (img.width != base.width or img.height != base.height or img.format != f) return null;
@@ -165,9 +170,13 @@ fn lookup(ctx: *anyopaque, unit: u32, dim: glsl.SamplerDim) ?*WebGLTexture {
     return bindingsOf(ctx).textures[unit][@backingInt(dim)];
 }
 
-fn sample(ctx: *anyopaque, unit: u32, dim: glsl.SamplerDim, coord: [3]f32, lod: ?f32, bias: f32) [4]u32 {
+fn sample(ctx: *anyopaque, unit: u32, dim: glsl.SamplerDim, coord: [3]f32, lod: ?f32, bias: f32, ref: ?f32) [4]u32 {
     const t = lookup(ctx, unit, dim) orelse return black;
-    const sp = &t._sampling;
+    const sp = bindingsOf(ctx).sampling[unit] orelse &t._sampling;
+    const cmp: ?Compare = if (ref != null and sp.compare_mode == gl.COMPARE_REF_TO_TEXTURE)
+        .{ .func = sp.compare_func, .ref = if (t._images[0][t._base_level].format.depth_bits == 32) ref.? else std.math.clamp(ref.?, 0, 1) }
+    else
+        null;
     var c = coord;
     var face: usize = 0;
     if (dim == .cube) {
@@ -181,26 +190,26 @@ fn sample(ctx: *anyopaque, unit: u32, dim: glsl.SamplerDim, coord: [3]f32, lod: 
     const wrap: [3]u32 = if (dim == .cube) .{ gl.CLAMP_TO_EDGE, gl.CLAMP_TO_EDGE, gl.CLAMP_TO_EDGE } else .{ sp.wrap_s, sp.wrap_t, sp.wrap_r };
 
     if (lambda <= mag_c) {
-        return filterLevel(&t._images[face][base], dim, c, sp.mag_filter == gl.LINEAR, wrap);
+        return filterLevel(&t._images[face][base], cmp, dim, c, sp.mag_filter == gl.LINEAR, wrap);
     }
     const linear = sp.min_filter == gl.LINEAR or sp.min_filter == gl.LINEAR_MIPMAP_NEAREST or sp.min_filter == gl.LINEAR_MIPMAP_LINEAR;
     if (!usesMipmaps(sp.min_filter)) {
-        return filterLevel(&t._images[face][base], dim, c, linear, wrap);
+        return filterLevel(&t._images[face][base], cmp, dim, c, linear, wrap);
     }
     const top = topLevel(t, face);
     if (sp.min_filter == gl.NEAREST_MIPMAP_NEAREST or sp.min_filter == gl.LINEAR_MIPMAP_NEAREST) {
         var lvl = base;
         if (lambda > 0.5) lvl = base + @as(u32, @intFromFloat(@ceil(lambda + 0.5) - 1));
         lvl = @min(lvl, top);
-        return filterLevel(&t._images[face][lvl], dim, c, linear, wrap);
+        return filterLevel(&t._images[face][lvl], cmp, dim, c, linear, wrap);
     }
     // *_MIPMAP_LINEAR: blend the two nearest levels.
     const fl: u32 = @intFromFloat(@floor(lambda));
     const l0 = @min(base + fl, top);
     const l1 = @min(l0 + 1, top);
-    const a = filterLevel(&t._images[face][l0], dim, c, linear, wrap);
+    const a = filterLevel(&t._images[face][l0], cmp, dim, c, linear, wrap);
     if (l0 == l1) return a;
-    const b = filterLevel(&t._images[face][l1], dim, c, linear, wrap);
+    const b = filterLevel(&t._images[face][l1], cmp, dim, c, linear, wrap);
     const frac = lambda - @floor(lambda);
     var out: [4]u32 = undefined;
     for (0..4) |i| {
@@ -289,11 +298,33 @@ fn wrapIndex(i: i64, n: u32, mode: u32) ?u32 {
     };
 }
 
-fn texelBits(img: *const Image, x: u32, y: u32, z: u32) [4]u32 {
-    return img.fetch(img.index(x, y, z));
+/// A shadow sampler's comparison: each texel gives 1 or 0 instead of its
+/// depth, and those are what is filtered.
+const Compare = struct {
+    func: u32,
+    ref: f32,
+
+    fn passes(self: Compare, depth: f32) bool {
+        return switch (self.func) {
+            gl.NEVER => false,
+            gl.LESS => self.ref < depth,
+            gl.EQUAL => self.ref == depth,
+            gl.LEQUAL => self.ref <= depth,
+            gl.GREATER => self.ref > depth,
+            gl.NOTEQUAL => self.ref != depth,
+            gl.GEQUAL => self.ref >= depth,
+            else => true,
+        };
+    }
+};
+
+fn texelBits(img: *const Image, cmp: ?Compare, x: u32, y: u32, z: u32) [4]u32 {
+    const bits = img.fetch(img.index(x, y, z));
+    const c = cmp orelse return bits;
+    return @splat(@bitCast(@as(f32, if (c.passes(@bitCast(bits[0]))) 1 else 0)));
 }
 
-fn filterLevel(img: *const Image, dim: glsl.SamplerDim, c: [3]f32, linear: bool, wrap: [3]u32) [4]u32 {
+fn filterLevel(img: *const Image, cmp: ?Compare, dim: glsl.SamplerDim, c: [3]f32, linear: bool, wrap: [3]u32) [4]u32 {
     if (img.isEmpty()) return black;
     const w: f32 = @floatFromInt(img.width);
     const h: f32 = @floatFromInt(img.height);
@@ -305,7 +336,7 @@ fn filterLevel(img: *const Image, dim: glsl.SamplerDim, c: [3]f32, linear: bool,
         const x = wrapIndex(floorInt(c[0] * w), img.width, wrap[0]).?;
         const y = wrapIndex(floorInt(c[1] * h), img.height, wrap[1]).?;
         const z = if (is_3d) wrapIndex(floorInt(c[2] * d), img.depth, wrap[2]).? else z_layer;
-        return texelBits(img, x, y, z);
+        return texelBits(img, cmp, x, y, z);
     }
     const u = c[0] * w - 0.5;
     const v = c[1] * h - 0.5;
@@ -318,15 +349,15 @@ fn filterLevel(img: *const Image, dim: glsl.SamplerDim, c: [3]f32, linear: bool,
     const y0 = wrapIndex(iv, img.height, wrap[1]).?;
     const y1 = wrapIndex(iv + 1, img.height, wrap[1]).?;
     if (!is_3d) {
-        return lerp2(texelBits(img, x0, y0, z_layer), texelBits(img, x1, y0, z_layer), texelBits(img, x0, y1, z_layer), texelBits(img, x1, y1, z_layer), a, b);
+        return lerp2(texelBits(img, cmp, x0, y0, z_layer), texelBits(img, cmp, x1, y0, z_layer), texelBits(img, cmp, x0, y1, z_layer), texelBits(img, cmp, x1, y1, z_layer), a, b);
     }
     const r = c[2] * d - 0.5;
     const ir = floorInt(r);
     const g = r - @floor(r);
     const z0 = wrapIndex(ir, img.depth, wrap[2]).?;
     const z1 = wrapIndex(ir + 1, img.depth, wrap[2]).?;
-    const p0 = lerp2(texelBits(img, x0, y0, z0), texelBits(img, x1, y0, z0), texelBits(img, x0, y1, z0), texelBits(img, x1, y1, z0), a, b);
-    const p1 = lerp2(texelBits(img, x0, y0, z1), texelBits(img, x1, y0, z1), texelBits(img, x0, y1, z1), texelBits(img, x1, y1, z1), a, b);
+    const p0 = lerp2(texelBits(img, cmp, x0, y0, z0), texelBits(img, cmp, x1, y0, z0), texelBits(img, cmp, x0, y1, z0), texelBits(img, cmp, x1, y1, z0), a, b);
+    const p1 = lerp2(texelBits(img, cmp, x0, y0, z1), texelBits(img, cmp, x1, y0, z1), texelBits(img, cmp, x0, y1, z1), texelBits(img, cmp, x1, y1, z1), a, b);
     var out: [4]u32 = undefined;
     for (0..4) |i| {
         const f0: f32 = @bitCast(p0[i]);
@@ -366,7 +397,7 @@ fn fetch(ctx: *anyopaque, unit: u32, dim: glsl.SamplerDim, coord: [3]i32, lod: i
     const y: u32 = @intCast(coord[1]);
     const z: u32 = if (dim == .tex2d) 0 else @intCast(coord[2]);
     if (x >= img.width or y >= img.height or z >= img.depth) return .{ 0, 0, 0, 0 };
-    return texelBits(img, x, y, z);
+    return texelBits(img, null, x, y, z);
 }
 
 fn texSize(ctx: *anyopaque, unit: u32, dim: glsl.SamplerDim, lod: i32) [3]i32 {

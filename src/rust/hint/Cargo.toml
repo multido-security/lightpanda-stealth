@@ -12,3 +12,8 @@ path = "lib.rs"
 # over third_party/rust/skrifa/v0_46): its hinting is what sets canvas glyph
 # bounds, so the same version gives Chrome's numbers.
 skrifa = "=0.46.2"
+# What Blink shapes text with (HarfBuzz), for the scripts that need it. The
+# renderer's layout crate (parley) uses the same version.
+harfrust = "0.12.0"
+# The order mixed-direction text shows in (UAX #9), which Blink has from ICU.
+unicode-bidi = "0.3.18"

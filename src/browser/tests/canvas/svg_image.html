@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<head>
+  <script src="../testing.js"></script>
+</head>
+
+<script id=svgImage type=module>
+{
+  const state = await testing.async();
+  const NS = 'xmlns="http://www.w3.org/2000/svg"';
+  const load = async (svg) => {
+    const img = new Image();
+    img.src = 'data:image/svg+xml,' + encodeURIComponent(svg);
+    await img.decode();
+    return img;
+  };
+  // [document, points to read, their colors in Chrome 155, draw]
+  const cases = {
+    'shapes, a style sheet, a group and opacity': [
+      `<svg ${NS} width="20" height="20"><style>.a{fill:#0f0}</style><rect width="10" height="20" fill="red"/><g transform="translate(10)"><rect class="a" width="10" height="10"/></g><rect x="10" y="10" width="10" height="10" fill="blue" opacity=".5"/></svg>`,
+      [[2, 2], [15, 5], [15, 15]], '255,0,0,255 0,255,0,255 0,0,255,128'],
+    'viewBox': [
+      `<svg ${NS} width="20" height="20" viewBox="0 0 2 2"><path d="M0 0h1v1H0zM1 1h1v1H1z"/></svg>`,
+      [[5, 5], [15, 5], [15, 15]], '0,0,0,255 0,0,0,0 0,0,0,255'],
+    'scaled as vectors': [
+      `<svg ${NS} width="2" height="2"><rect width="1" height="2" fill="red"/></svg>`,
+      [[9, 9], [10, 9]], '255,0,0,255 0,0,0,0', (x, i) => x.drawImage(i, 0, 0, 20, 20)],
+    'gradient': [
+      `<svg ${NS} width="20" height="20"><linearGradient id="g"><stop stop-color="red"/><stop offset="1" stop-color="blue"/></linearGradient><rect width="20" height="20" fill="url(#g)"/></svg>`,
+      [[0, 5], [10, 5], [19, 5]], '249,0,6,255 121,0,134,255 6,0,249,255'],
+    'clip path': [
+      `<svg ${NS} width="20" height="20"><clipPath id="c"><rect x="5" y="5" width="10" height="10"/></clipPath><rect width="20" height="20" fill="lime" clip-path="url(#c)"/></svg>`,
+      [[4, 10], [5, 10], [14, 14], [15, 15]], '0,0,0,0 0,255,0,255 0,255,0,255 0,0,0,0'],
+    'use': [
+      `<svg ${NS} width="20" height="20"><defs><rect id="r" width="5" height="5" fill="red"/></defs><use href="#r" x="10" y="10"/></svg>`,
+      [[2, 2], [12, 12]], '0,0,0,0 255,0,0,255'],
+    'no size of its own': [
+      `<svg ${NS}><rect width="100%" height="100%" fill="red"/></svg>`,
+      [[19, 19]], '255,0,0,255'],
+  };
+  const results = {};
+  for (const [name, [svg, points, , draw]] of Object.entries(cases)) {
+    const x = new OffscreenCanvas(20, 20).getContext('2d', { willReadFrequently: true });
+    const img = await load(svg);
+    if (draw) draw(x, img); else x.drawImage(img, 0, 0);
+    results[name] = points.map(([a, b]) => [...x.getImageData(a, b, 1, 1).data].join()).join(' ');
+  }
+  const ratio = await load(`<svg ${NS} viewBox="0 0 30 10"/>`);
+  state.resolve();
+  await state.done(() => {
+    for (const [name, [, , want]] of Object.entries(cases)) testing.expectEqual([name, want], [name, results[name]]);
+    testing.expectEqual([300, 100], [ratio.width, ratio.height]);
+  });
+}
+</script>

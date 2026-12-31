@@ -29,6 +29,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+const limits = @import("limits.zig");
+const std140 = @import("glsl/std140.zig");
 const types = @import("glsl/types.zig");
 const Compiler = @import("glsl/Compiler.zig");
 const Diag = @import("glsl/Diag.zig");
@@ -125,6 +127,51 @@ pub const Uniform = struct {
     array_len: u32,
     // Element i's first word in the uniform storage: offset + i*components.
     offset: u32,
+    // A uniform block's member: where a buffer holds it.
+    member: ?Member = null,
+
+    pub const Member = struct {
+        // Index in Program.blocks (an array of blocks' first).
+        block: u32,
+        offset: u32,
+        array_stride: u32,
+        matrix_stride: u32,
+        row_major: bool,
+    };
+};
+
+pub const Block = struct {
+    // "B", or "B[1]" in an array of blocks.
+    name: []const u8,
+    // Bytes a buffer must have for it.
+    size: u32,
+    // Its members in Program.uniforms.
+    first_uniform: u32,
+    uniform_count: u32,
+    in_vertex: bool,
+    in_fragment: bool,
+    // Its words in the uniform storage.
+    offset: u32,
+    words: u32,
+    copies: []const std140.Copy,
+
+    /// Takes the block's values from a buffer, `bytes`, into the program's
+    /// uniform storage.
+    pub fn read(self: *const Block, bytes: []const u8, storage: []u32) void {
+        std140.read(self.copies, bytes, storage[self.offset..][0..self.words]);
+    }
+};
+
+/// What transform feedback captures for a vertex.
+pub const Captured = struct {
+    name: []const u8,
+    type: Type,
+    from: union(enum) {
+        position,
+        point_size,
+        // First word in VertexOut.varyings.
+        varying: u32,
+    },
 };
 
 pub const Output = struct {
@@ -143,9 +190,12 @@ pub const Program = struct {
     arena: std.heap.ArenaAllocator,
     // Active attributes, in getActiveAttrib order.
     attributes: []const Attribute,
-    // Active uniforms, in getActiveUniform order. Members of uniform blocks
-    // aren't listed (they read as zero).
+    // Active uniforms, in getActiveUniform order: members of uniform blocks
+    // are last.
     uniforms: []const Uniform,
+    blocks: []const Block = &.{},
+    // transformFeedbackVaryings', in order.
+    captured: []const Captured = &.{},
     // Fragment outputs: ESSL 3.00's, or gl_FragColor (array_len 0) /
     // gl_FragData (array_len: its length) when the shader uses them.
     outputs: []const Output,
@@ -190,12 +240,12 @@ pub const Program = struct {
     /// "u", "u[0]", "u[3]", "s.f", "s[1].f".
     pub fn uniformLocation(self: *const Program, name: []const u8) ?UniformRef {
         for (self.uniforms, 0..) |u, k| {
-            if (std.mem.eql(u8, u.name, name)) return .{ .index = @intCast(k), .element = 0 };
+            if (u.member == null and std.mem.eql(u8, u.name, name)) return .{ .index = @intCast(k), .element = 0 };
         }
         const base, const element = splitIndex(name);
         const e = element orelse return null;
         for (self.uniforms, 0..) |u, k| {
-            if (u.array_len == 0 or !std.mem.eql(u8, u.name, base)) continue;
+            if (u.member != null or u.array_len == 0 or !std.mem.eql(u8, u.name, base)) continue;
             if (e >= u.array_len) return null;
             return .{ .index = @intCast(k), .element = e };
         }
@@ -253,7 +303,92 @@ fn lowerable(ty: types.Ty, prec: types.Precision) bool {
     };
 }
 
-pub fn link(gpa: Allocator, vs: *const Shader, fs: *const Shader, bindings: []const AttribBinding, max_vertex_attribs: u32) Allocator.Error!LinkResult {
+pub const LinkOptions = struct {
+    // bindAttribLocation's.
+    bindings: []const AttribBinding = &.{},
+    max_vertex_attribs: u32,
+    // transformFeedbackVaryings'.
+    captured: []const []const u8 = &.{},
+    separate: bool = false,
+};
+
+const BlockVar = struct { v: *const Compiler.IVar, vertex: bool, fragment: bool };
+
+/// The active blocks, the vertex shader's first, checked against each other.
+fn matchBlocks(arena: Allocator, log: *std.ArrayList(u8), vs: []const Compiler.IVar, fs: []const Compiler.IVar) Allocator.Error![]BlockVar {
+    var out: std.ArrayList(BlockVar) = .empty;
+    for (vs) |*v| {
+        if (v.kind != .block) continue;
+        const twin = findIface(fs, .block, v.name);
+        try out.append(arena, .{ .v = v, .vertex = true, .fragment = twin != null });
+        const f = twin orelse continue;
+        const a = v.block.?;
+        const b = f.block.?;
+        const what = if (a.members.len != b.members.len) "Field numbers" else if (a.len != b.len) "Array sizes" else for (a.members, b.members, a.row_major, b.row_major) |x, y, rx, ry| {
+            if (!std.mem.eql(u8, x.name, y.name)) break "Field names";
+            if (!deepEql(x.ty, y.ty)) {
+                try log.print(arena, "Types of uniform block '{s}' member '{s}.{s}' differ between VERTEX and FRAGMENT shaders.\n", .{ v.name, v.name, x.name });
+                return out.items;
+            }
+            if (rx != ry and x.ty.kind == .basic and x.ty.basic.isMatrix()) break "Matrix packings";
+        } else continue;
+        try log.print(arena, "{s} of uniform block '{s}' differ between VERTEX and FRAGMENT shaders.\n", .{ what, v.name });
+        return out.items;
+    }
+    for (fs) |*f| {
+        if (f.kind != .block or findIface(vs, .block, f.name) != null) continue;
+        try out.append(arena, .{ .v = f, .vertex = false, .fragment = true });
+    }
+    // Members without an instance name are global names.
+    for (out.items, 0..) |x, i| {
+        if (x.v.block.?.instance.len > 0) continue;
+        for (x.v.block.?.members) |m| {
+            for (out.items[0..i]) |y| {
+                if (y.v.block.?.instance.len > 0) continue;
+                for (y.v.block.?.members) |n| {
+                    if (!std.mem.eql(u8, m.name, n.name)) continue;
+                    try log.print(arena, "Ambiguous field '{s}' in blocks '{s}' (VERTEX shader) and '{s}' (FRAGMENT shader) which don't have instance names.\n", .{ m.name, x.v.name, y.v.name });
+                    return out.items;
+                }
+            }
+            if (findIface(vs, .uniform, m.name) != null or findIface(fs, .uniform, m.name) != null) {
+                try log.print(arena, "Name conflicts between a uniform and a uniform block field: {s}\n", .{m.name});
+                return out.items;
+            }
+        }
+    }
+    return out.items;
+}
+
+/// Checks what transform feedback is to capture (ANGLE's messages).
+fn checkCaptured(arena: Allocator, log: *std.ArrayList(u8), vs: []const Compiler.IVar, opts: LinkOptions) Allocator.Error!void {
+    for (opts.captured) |name| {
+        if (std.mem.indexOfScalar(u8, name, '[') != null) return log.appendSlice(arena, "Capture of array elements is undefined and not supported.\n");
+    }
+    var total: u32 = 0;
+    for (opts.captured, 0..) |name, i| {
+        const comps: u32 = if (builtinCapture(name)) |t| t.components() else blk: {
+            const v = findIface(vs, .varying_out, name) orelse return log.print(arena, "Transform feedback varying {s} does not exist in the vertex shader.\n", .{name});
+            if (v.ty.len > 0 or v.ty.kind != .basic) return log.appendSlice(arena, "Capture of arrays is undefined and not supported.\n");
+            break :blk v.ty.basic.components();
+        };
+        for (opts.captured[0..i]) |other| {
+            if (std.mem.eql(u8, name, other)) return log.print(arena, "Two transform feedback varyings specify the same output variable ({s}).\n", .{name});
+        }
+        if (opts.separate and comps > 4) return log.print(arena, "Transform feedback varying {s} components ({d}) exceed the maximum separate components (4).\n", .{ name, comps });
+        total += comps;
+    }
+    const max: u32 = @intCast(limits.current.max_transform_feedback_interleaved_components);
+    if (!opts.separate and total > max) return log.print(arena, "Transform feedback varying total components ({d}) exceed the maximum interleaved components ({d}).\n", .{ total, max });
+}
+
+fn builtinCapture(name: []const u8) ?Type {
+    if (std.mem.eql(u8, name, "gl_Position")) return .vec4;
+    if (std.mem.eql(u8, name, "gl_PointSize")) return .float;
+    return null;
+}
+
+pub fn link(gpa: Allocator, vs: *const Shader, fs: *const Shader, link_opts: LinkOptions) Allocator.Error!LinkResult {
     var tmp_state: std.heap.ArenaAllocator = .init(gpa);
     defer tmp_state.deinit();
     const tmp = tmp_state.allocator();
@@ -301,6 +436,9 @@ pub fn link(gpa: Allocator, vs: *const Shader, fs: *const Shader, bindings: []co
         }
     }
     if (log.items.len > 0) return fail(gpa, log.items);
+    const blocks = try matchBlocks(tmp, &log, vr.iface, fr.iface);
+    if (log.items.len == 0) try checkCaptured(tmp, &log, vr.iface, link_opts);
+    if (log.items.len > 0) return fail(gpa, log.items);
 
     // Attribute locations, as ANGLE assigns them: fixed ones (layout or
     // bindAttribLocation) first, then the first free run of locations.
@@ -308,14 +446,14 @@ pub fn link(gpa: Allocator, vs: *const Shader, fs: *const Shader, bindings: []co
     for (vr.iface) |v| {
         if (v.kind == .attribute and v.active) try attribs.append(tmp, v);
     }
-    const max = @min(max_vertex_attribs, 64);
+    const max = @min(link_opts.max_vertex_attribs, 64);
     var used = try tmp.alloc(?usize, max);
     @memset(used, null);
     var free_mask: u64 = 0;
     for (attribs.items, 0..) |*a, k| {
         if (a.location < 0) {
             var bound: ?u32 = null;
-            for (bindings) |b| {
+            for (link_opts.bindings) |b| {
                 if (std.mem.eql(u8, b.name, a.name)) bound = b.location;
             }
             if (bound) |b| a.location = @intCast(b);
@@ -420,18 +558,76 @@ pub fn link(gpa: Allocator, vs: *const Shader, fs: *const Shader, bindings: []co
         slots += u.ty.words();
     }
 
-    // Varyings: a slot range per vertex output the fragment shader reads.
+    // Uniform blocks: their members' values follow the other uniforms'.
+    var block_layout: std.ArrayList(Compiler.Named) = .empty;
+    var linked_blocks: std.ArrayList(Block) = .empty;
+    for (blocks) |b| {
+        const block = b.v.block.?;
+        var layout: std140.Layout = .{ .arena = arena };
+        for (block.members, block.row_major) |m, row_major| {
+            const name = if (block.instance.len > 0)
+                try std.fmt.allocPrint(arena, "{s}.{s}", .{ b.v.name, m.name })
+            else
+                try arena.dupe(u8, m.name);
+            try layout.add(name, m.ty, row_major);
+        }
+        const name = try arena.dupe(u8, b.v.name);
+        try block_layout.append(arena, .{ .name = name, .value = slots });
+        const first: u32 = @intCast(uniforms.items.len);
+        for (layout.members.items) |m| {
+            try uniforms.append(arena, .{ .name = m.name, .type = m.type, .array_len = m.array_len, .offset = slots + m.word, .member = .{
+                .block = @intCast(linked_blocks.items.len),
+                .offset = m.offset,
+                .array_stride = m.array_stride,
+                .matrix_stride = m.matrix_stride,
+                .row_major = m.row_major,
+            } });
+        }
+        for (0..@max(block.len, 1)) |k| {
+            try linked_blocks.append(arena, .{
+                .name = if (block.len > 0) try std.fmt.allocPrint(arena, "{s}[{d}]", .{ name, k }) else name,
+                .size = std.mem.alignForward(u32, layout.size, limits.current.uniform_block_size_alignment),
+                .first_uniform = first,
+                .uniform_count = @intCast(layout.members.items.len),
+                .in_vertex = b.vertex,
+                .in_fragment = b.fragment,
+                .offset = slots,
+                .words = block.words,
+                .copies = layout.copies.items,
+            });
+            slots += block.words;
+        }
+    }
+
+    // Varyings: a slot range per vertex output the fragment shader reads, or
+    // transform feedback captures.
     var varying_layout: std.ArrayList(Compiler.Named) = .empty;
     var interp_list: std.ArrayList(Interp) = .empty;
     var vslots: u32 = 0;
     for (vr.iface) |v| {
         if (v.kind != .varying_out) continue;
-        const in = findIface(fr.iface, .varying_in, v.name) orelse continue;
-        if (!deepEql(in.ty, v.ty)) continue;
+        const in = if (findIface(fr.iface, .varying_in, v.name)) |in| (if (deepEql(in.ty, v.ty)) in else null) else null;
+        const is_captured = for (link_opts.captured) |name| {
+            if (std.mem.eql(u8, name, v.name)) break true;
+        } else false;
+        if (in == null and !is_captured) continue;
         try varying_layout.append(arena, .{ .name = try arena.dupe(u8, v.name), .value = vslots });
         const n = v.ty.words();
-        try interp_list.appendNTimes(arena, if (in.flat or v.flat) .flat else .smooth, n);
+        try interp_list.appendNTimes(arena, if (in == null or in.?.flat or v.flat) .flat else .smooth, n);
         vslots += n;
+    }
+    var captured: std.ArrayList(Captured) = .empty;
+    for (link_opts.captured) |name| {
+        try captured.append(arena, .{
+            .name = try arena.dupe(u8, name),
+            .type = builtinCapture(name) orelse findIface(vr.iface, .varying_out, name).?.ty.basic,
+            .from = if (std.mem.eql(u8, name, "gl_Position"))
+                .position
+            else if (std.mem.eql(u8, name, "gl_PointSize"))
+                .point_size
+            else
+                .{ .varying = Compiler.Layout.find(varying_layout.items, name).? },
+        });
     }
 
     var attrib_layout: std.ArrayList(Compiler.Named) = .empty;
@@ -457,8 +653,8 @@ pub fn link(gpa: Allocator, vs: *const Shader, fs: *const Shader, bindings: []co
 
     // The code that runs.
     var diag: Diag = .init(tmp);
-    const vlayout: Compiler.Layout = .{ .uniforms = uniform_layout.items, .attribs = attrib_layout.items, .varyings = varying_layout.items };
-    const flayout: Compiler.Layout = .{ .uniforms = uniform_layout.items, .varyings = varying_layout.items, .outputs = output_layout.items };
+    const vlayout: Compiler.Layout = .{ .uniforms = uniform_layout.items, .attribs = attrib_layout.items, .varyings = varying_layout.items, .blocks = block_layout.items };
+    const flayout: Compiler.Layout = .{ .uniforms = uniform_layout.items, .varyings = varying_layout.items, .outputs = output_layout.items, .blocks = block_layout.items };
     const vc = try Compiler.compile(arena, &diag, vs.source, compilerOptions(.vertex, vs.opts), &vlayout);
     const fc = try Compiler.compile(arena, &diag, fs.source, compilerOptions(.fragment, fs.opts), &flayout);
     if (vc.code == null or fc.code == null) {
@@ -475,6 +671,8 @@ pub fn link(gpa: Allocator, vs: *const Shader, fs: *const Shader, bindings: []co
     program.attributes = attributes.items;
     program.uniforms = uniforms.items;
     program.outputs = outputs.items;
+    program.blocks = linked_blocks.items;
+    program.captured = captured.items;
     program.uniform_slots = slots;
     program.varying_slots = vslots;
     program.varying_interp = interp_list.items;
@@ -669,6 +867,7 @@ test {
     _ = @import("glsl/fmath.zig");
     _ = @import("glsl/Lexer.zig");
     _ = @import("glsl/Preprocessor.zig");
+    _ = @import("glsl/std140.zig");
     _ = @import("glsl/types.zig");
     _ = @import("glsl/builtins.zig");
     _ = @import("glsl/Compiler.zig");
@@ -760,7 +959,7 @@ fn expectLinkLog(vsrc: []const u8, fsrc: []const u8, opts: Options, bindings: []
     defer v.deinit();
     const f = try compileOk(.fragment, fsrc, opts);
     defer f.deinit();
-    const r = try link(testing.allocator, v, f, bindings, 16);
+    const r = try link(testing.allocator, v, f, .{ .bindings = bindings, .max_vertex_attribs = 16 });
     defer testing.allocator.free(r.log);
     defer if (r.program) |p| p.deinit();
     try testing.expectEqualStrings(expected, r.log);
@@ -772,7 +971,7 @@ fn linkOk(vsrc: []const u8, fsrc: []const u8, opts: Options, bindings: []const A
     defer v.deinit();
     const f = try compileOk(.fragment, fsrc, opts);
     defer f.deinit();
-    const r = try link(testing.allocator, v, f, bindings, 16);
+    const r = try link(testing.allocator, v, f, .{ .bindings = bindings, .max_vertex_attribs = 16 });
     defer testing.allocator.free(r.log);
     if (r.program == null) {
         std.debug.print("unexpected link failure:\n{s}\n", .{r.log});
@@ -946,7 +1145,7 @@ fn fv(v: [4]f32) [4]u32 {
 const fake_sampler: Sampler = .{
     .ctx = @ptrFromInt(0x1000),
     .sample = struct {
-        fn f(_: *anyopaque, unit: u32, _: SamplerDim, coord: [3]f32, _: ?f32, _: f32) [4]u32 {
+        fn f(_: *anyopaque, unit: u32, _: SamplerDim, coord: [3]f32, _: ?f32, _: f32, _: ?f32) [4]u32 {
             const x = @floor(std.math.clamp(coord[0], 0, 0.999) * 4);
             const y = @floor(std.math.clamp(coord[1], 0, 0.999) * 2);
             return fv(.{ x / 4, y / 2, @floatFromInt(unit), 1 });

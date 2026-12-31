@@ -1292,9 +1292,6 @@ fn movedNote(arena: std.mem.Allocator, arguments: ?std.json.Value, frame: *const
 fn weaknessNote(arena: std.mem.Allocator, frame: *const lp.Frame) !?[]const u8 {
     const status = &frame.page.status;
     var notes: std.ArrayList([]const u8) = .empty;
-    if (status.unsupported.get(.webgl) > 0) {
-        try notes.append(arena, "The page uses WebGL, which Lightpanda does not render: anything it draws that way is missing.");
-    }
     const iframes = status.skipped.get(.iframe);
     if (iframes > 0) {
         try notes.append(arena, try arena.print("{d} iframe(s) were not loaded: subframe loading is off.", .{iframes}));
@@ -3305,7 +3302,7 @@ test "tools: goto says what a full browser would have shown" {
         \\{"url":"http://localhost:9582/src/browser/tests/cdp/page_status.html"}
     , .{});
     const r = try call(aa, session, &registry, "goto", args, .{ .nav_note = true, .source = .user });
-    try std.testing.expectEqualStrings("The page uses WebGL, which Lightpanda does not render: anything it draws that way is missing. 1 iframe(s) were not loaded: subframe loading is off.\n\nNavigated. HTTP 200 OK.", r.text);
+    try std.testing.expectEqualStrings("1 iframe(s) were not loaded: subframe loading is off.\n\nNavigated. HTTP 200 OK.", r.text);
 }
 
 test "tools: a read tool navigating by url flags an error status" {

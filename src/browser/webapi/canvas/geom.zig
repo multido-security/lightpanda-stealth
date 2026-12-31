@@ -56,6 +56,11 @@ pub const Point = struct {
         return .{ .x = a.x + (b.x - a.x) * t, .y = a.y + (b.y - a.y) * t };
     }
 
+    /// Rounded to single precision.
+    pub fn round32(a: Point) Point {
+        return .{ .x = @as(f32, @floatCast(a.x)), .y = @as(f32, @floatCast(a.y)) };
+    }
+
     pub fn isFinite(a: Point) bool {
         return std.math.isFinite(a.x) and std.math.isFinite(a.y);
     }
@@ -72,6 +77,11 @@ pub const Transform = struct {
     f: f64 = 0,
 
     pub const identity: Transform = .{};
+
+    /// Whether it only moves, by whole units.
+    pub fn isWholeMove(t: Transform) bool {
+        return t.a == 1 and t.d == 1 and t.b == 0 and t.c == 0 and t.e == @floor(t.e) and t.f == @floor(t.f);
+    }
 
     pub fn apply(t: Transform, p: Point) Point {
         return .{ .x = t.a * p.x + t.c * p.y + t.e, .y = t.b * p.x + t.d * p.y + t.f };

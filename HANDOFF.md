@@ -1,6 +1,6 @@
 # Handoff: Chrome parity for Cloudflare's challenge
 
-Branch: `experimental-chrome-parity`. State as of 2026-12-30. Current work: "Canvas and WebGL output (in progress)" below.
+Branch: `experimental-chrome-parity`. State as of 2026-12-30. Latest work: "Canvas and WebGL output" below.
 
 ## Goal and status
 
@@ -38,6 +38,7 @@ Ruled out (they match Chrome exactly, so they are not the deciding signal):
   ```
 - **Run heavy jobs one at a time** through `tools/chrome-parity/safe_run.sh LOG cmd...`. It kills the job's process group if available memory drops under 1.5 GB. Check `free -h` first.
 - **Disk:** each debug link leaves a ~600 MB executable in `.zig-cache/o/*/`. When the disk fills, builds fail with `NoSpaceLeft` or a bare "attempt to use null value" panic. Fix: delete old `o/` directories that hold only a `lightpanda` or `test` file.
+- **Test from a short path.** A server test makes a unix socket under the working directory, and in a worktree with a long path it aborts its test process ("unix socket path too long"). The tests that process had left are dropped, and the summary only shows a lower total. Run the built test binary from a short directory of symlinks to the tree instead.
 - **Don't rebuild V8.** Run `make download-v8` once. Then run `make relink-v8`, which relinks the cached archive in about a second and needs clang++ and lld 19 or newer. That exports the two C++ symbols eval needs for Trusted Types (`ObjectTemplate::SetCodeLike` and `Isolate::SetModifyCodeGenerationFromStringsCallback`). Without them, `window.trustedTypes` stays hidden.
 - **Keep topps loads minimal:** one at a time, each with a purpose. Cloudflare sees every one.
 - **Only fix what a trace shows the challenge reading.** An earlier sweep that added APIs at random turned out to be low value.
@@ -247,19 +248,38 @@ topps62 to topps67. All were still challenged after the click.
   - Not measured: WebSockets over HTTP/2, redirects to another origin, cross-origin subresources.
 - **Imperva's "Pardon Our Interruption":** `fetch` dumps at `load` by default, before that page's script has set its cookie and reloaded. `--wait-until done` waits for both (checked on a local copy with a stand-in script, not on a real site).
 
-## Canvas and WebGL output (in progress, 2026-12-30)
+## Canvas and WebGL output (2026-12-30)
 
-The aim is that every read of a WebGL or 2D canvas returns what headed Chrome 155 returns. **Only the groundwork is in the tree; no Web API uses it yet**, so the probes still give the numbers below.
+The aim is that every read of a WebGL or 2D canvas returns what headed Chrome 155 returns. Canvases drawn on the CPU (`willReadFrequently: true`) and WebGL are there almost everywhere. **Default 2D canvases, which headed Chrome draws on the GPU, are not.**
 
-Probe results before any fix: `webgl` 550 answers the same and 557 different, `canvas2d` 99 and 496.
+### Where the probes stand
 
-### Groundwork in the tree
+Against the saved reference (headed Chrome on an Intel laptop's GPU):
 
-- `src/rust/image` (PNG encode, PNG and GIF decode), `src/sys/image_codecs.c` with libjpeg-turbo 3.1.3 and libwebp 1.6.0 (`linkImageCodecs` in `build.zig`), Chrome's two ICC profiles in `webapi/canvas/icc`, and `webapi/canvas/image_codec.zig` over all of them.
-- The same encoder settings gave Chrome's bytes in a harness outside Lightpanda: 13 of 13 JPEG and WebP cases, 3 of 3 PNG. Not checked inside Lightpanda, nor is the PNG `iCCP` chunk for display-p3.
-- **Fix before first use:**
-  1. `lp_webp_encode` in `image_codecs.c` still has an `int opaque` parameter that the Zig extern lacks. Remove it from the C side.
-  2. `image_codec.zig` calls `image_dimensions.orientation(file)`, which doesn't exist. Split it out of `jpeg()` in `src/browser/image_dimensions.zig`, and add BMP and ICO sizes to `parse`.
+| probe | same | different | before this work |
+|---|---|---|---|
+| `webgl` | 1095 | 12 | 550 / 557 |
+| `canvas2d` | 296 | 299 | 99 / 496 |
+
+- **`webgl`:** all 12 are the unmasked renderer string, left as it is on purpose.
+- **`canvas2d`:** 231 of the 299 are GPU canvases. Of the other 68, most are text in fonts the reference machine has and the other doesn't, so judge those with a Chrome on the same machine. The rest: `foreignObject` in an SVG, scaled SVG shapes, high-quality smoothing, display-p3, two `createImageBitmap` resizes, `captureStream`'s random id.
+
+Against a headless Chrome 155 on the same machine (CPU canvases, same fonts): shapes, strokes, clips, images, filters, shadows and text match byte for byte, except what "Known differences" lists.
+
+### Left to do
+
+1. **GPU canvases.** Antialiased edges there come from Skia's GPU backend and vary by machine. The saved reference holds only hashes and sums, so this needs pixel dumps from a headed Chrome on the machine to be matched.
+2. SVG images: filters, masks, patterns, markers, `foreignObject`, `textPath`.
+3. `color-mix()`, relative colors and `none` in canvas colors.
+
+### Known differences
+
+- SVG images, 8 of 115 probe cases: a union of two clip circles (45 px), a gradient under a shadow (off by 1) or a blur, and some opacity groups (1 to 32 px).
+- Emoji under a rotated, skewed or uneven transform: a few units.
+- `direction: rtl` over all left-to-right text with marks that don't compose (x̄, Hindi): Chrome reverses the words.
+- `display-p3` and `float16`: last-digit rounding in half floats, a few gradient pixels off by 1 or 2; `float16` display-p3 drawn onto an 8-bit canvas differs more where alpha is tiny.
+- Font-relative units (`ex`, `ch`, `lh`...) in `ctx.font` are constants measured with DejaVu Sans and Times New Roman (`default_font_units` in `canvas/text.zig`).
+- SwiftShader (headless) rounds multisample resolves up and hardware down; Lightpanda follows the hardware.
 
 ### Chrome's encoders
 
@@ -270,19 +290,39 @@ Probe results before any fix: `webgl` 550 answers the same and 557 different, `c
 - WebGL `alpha:false`: RGBA PNG from `toDataURL`, RGB from `toBlob` and `convertToBlob`. A 2D `alpha:false` canvas gives RGBA.
 - WebGL `premultipliedAlpha:false`: `toDataURL` and `toBlob` encode the raw values, `convertToBlob` goes through a premultiply round trip (51 becomes 52).
 
-### What differs, and the order to do it in
+### How Chrome's CPU canvas draws
 
-1. **Encoders:** use `image_codec` for `toDataURL`, `toBlob` and `convertToBlob` (type, quality, the blob's MIME type), in place of `png.encode`.
-2. **WebGL pixels:** every way out of a WebGL canvas is blank (`toDataURL`, `toBlob`, `convertToBlob`, `drawImage`, `createImageBitmap`, `transferToImageBitmap`), and so are textures made from a 2D canvas, an OffscreenCanvas, an image or an ImageBitmap. Use one premultiplied snapshot: raw when `premultipliedAlpha`, alpha 255 when `alpha:false`.
-3. **Images:** keep each image's file bytes, refcounted, decode on first draw, budget about 64 MB a page. Read the whole body (`ImageLoad` tears larger images off the wire at 16 KB). `data:` and `blob:` images always load. An undecodable file fires `error`. `img.decode()` rejects with EncodingError "The source image cannot be decoded.". Cross-origin images taint the canvas (SecurityError "Tainted canvases may not be exported.").
-4. **ImageBitmap** options, the `bitmaprenderer` context, `transferControlToOffscreen` painting.
-5. **2D:** filters other than grayscale (`drop-shadow(... rgba())` is rejected for its nested parentheses), medium and high smoothing, `destination-in`/`destination-out`, gradients, paths, transforms, display-p3, float16, `ImageData`'s member order (data, width, height, colorSpace, pixelFormat).
-6. **WebGL:** contexts in workers (there are none), WebGL2 queries, syncs, samplers, transform feedback, uniform and pixel buffers, and 4x MSAA with resolved edges. `clear` rounds half to even (0.1 is 26, 0.3 is 76, 0.5 is 128); `toUnorm8` in `webgl/Image.zig` gives 25, which is right for shader output only. Extension parameters return an error; Chrome's values: CLIP_ORIGIN 36001, CLIP_DEPTH_MODE 37726, DEPTH_CLAMP false, TIMESTAMP 0, GPU_DISJOINT false, POLYGON_OFFSET_CLAMP 0, MAX_DUAL_SOURCE_DRAW_BUFFERS 1, MIN and MAX_FRAGMENT_INTERPOLATION_OFFSET -0.5 and 0.5 with 4 OFFSET_BITS, MAX_CLIP, CULL and COMBINED distances 8, CLIP_DISTANCE0 to 7 false.
-7. **SVG images** drawn through the canvas core. `createImageBitmap` of an SVG blob rejects with InvalidStateError "The source image could not be decoded.".
-8. **Text:** Arabic is much too wide, CJK, emoji, the Georgia fallback, `fontStretch` (Chrome reads back `normal`).
-9. **Last:** headed Chrome draws default 2D canvases on the GPU, so antialiased edges there vary by machine. With `willReadFrequently: true` it uses the CPU, and Lightpanda already matches many of those byte for byte.
+- **Shapes:** rectangles stay rectangles. `clearRect` isn't antialiased. A clip within 1/8 px of whole pixels is hard, any other is antialiased; OffscreenCanvas clips never are. Operators that reach outside the shape go through a layer. `copy` clears under the clip first.
+- **Blitters:** each Skia blitter call rounds in its own way, so coverage alone isn't enough (`paint.Legacy`). When a shape's bounds (control points included) pass the clip's left or right side, a clipping blitter splits two-pixel blits into runs, which changes opaque colors other than black by one (`RealBlitter.cut_x` in `canvas/aaa.zig`).
+- **Stroke and fill:** a convex shape made of lines keeps only its stroke's outer edge.
+- **Images:** low quality is the legacy sampler, medium is bilinear with mipmaps, high is Mitchell and only when scaling up both ways. Patterns are never bicubic. `globalAlpha` on an image is 8-bit.
+- **Gradients:** any CSS Color 4 stop switches to Oklab, unpremultiplied. A focal gradient is scaled by |1 - focalX|.
+- **Colors:** hex, named and `rgb()` round to bytes; `hsl()`, `hwb()`, `color()` and lab keep floats.
+- **Filters:** matrices for grayscale, sepia, saturate and hue-rotate; byte tables for invert, opacity, brightness and contrast; blur is three boxes.
+- **Members of `ImageData`:** data, width, height, colorSpace, pixelFormat, in that order.
 
-Then drop the `webgl` "unsupported feature" notice (`Canvas.zig`, `PageStatus.zig`, `tools.zig`, `cdp/domains/lp.zig`, `lightpanda.zig`) and add tests.
+### Text
+
+- **Fallback order** is fontconfig's: the `<prefer>` families of sans-serif in `/etc/fonts/conf.d`, in file order. A fallback face is the regular one, with bold (600 and up) and italic synthesized. Before that, bold or italic text tries the first listed family's regular face.
+- `serif`, `sans-serif` and `monospace` go to fontconfig. `cursive`, `fantasy`, `math`, `fangsong` and `ui-*` are the standard font.
+- fontconfig turns hinting off for DejaVu below 7.5 px and for WenQuanYi Zen Hei, when named and not when fallen back to.
+- Letter-spacing leaves the letters of cursive scripts alone (Arabic, Syriac, N'Ko, Mongolian...). Soft hyphens, controls and direction marks take no room.
+- Spaces don't kern unless `fontKerning` is `normal` or `textRendering` asks for it. Small caps are synthesized at round(size x 0.7). `lang` resets `fontStretch`.
+- Emoji: bilinear from the nearest mipmap; quarter-pixel positions as a fallback, whole ones when the family is named; `strokeText` fills them.
+- `font = 'caption'` and the other system fonts give `16px Arial`. `em` is 10px.
+
+### Images and SVG
+
+- A cut-off file still loads if Chrome's decoder reaches the image: PNG up to the IDAT header with correct CRCs, GIF its first image descriptor, JPEG its first SOS, WebP the whole RIFF. `createImageBitmap(blob)` rejects such files, `<img>` draws the rows it has.
+- `img.decode()` on nothing decodable rejects with EncodingError "The source image cannot be decoded.". `createImageBitmap` of an SVG blob rejects with InvalidStateError "The source image could not be decoded.".
+- An SVG is drawn as vectors (`canvas/SvgImage.zig`): a hard clip to the destination rounded out, then an antialiased one at the viewport. Alpha, an operator or a filter takes a layer. One without a size takes the canvas'.
+- WebGL `texImage2D` from an `<img>` takes the file's own unpremultiplied colors unless premultiplying is asked for. ImageBitmaps upload as stored.
+
+### WebGL
+
+- 4x multisampling, samples at (6,2), (14,6), (2,10), (10,14) of 16, shaded at the center, resolve averages bytes with ties down.
+- `clear` rounds half to even (0.1 is 26, 0.3 is 76, 0.5 is 128).
+- Queries and syncs report results in a later task only. Extension parameters read only once the extension is enabled. A draw with an unbound or small uniform buffer is INVALID_OPERATION, and so is a blit to the antialiased default framebuffer.
 
 Not tested yet: whether Chrome clears an in-document WebGL canvas after compositing without `preserveDrawingBuffer`. A detached one keeps its pixels.
 

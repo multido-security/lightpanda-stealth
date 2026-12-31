@@ -22,6 +22,9 @@
 
 const std = @import("std");
 
+const Format = @import("paint.zig").Format;
+const ColorSpace = @import("colorspace.zig").ColorSpace;
+
 const Allocator = std.mem.Allocator;
 
 const Surface = @This();
@@ -30,6 +33,11 @@ width: u32 = 0,
 height: u32 = 0,
 /// Empty until something is drawn: a blank bitmap reads as transparent.
 pixels: []u8 = &.{},
+/// How the pixels are stored.
+format: Format = .rgba8,
+/// Where the first pixel is on the canvas; a filter's layer starts outside.
+x0: i32 = 0,
+y0: i32 = 0,
 /// getContext('2d', {alpha: false}): the bitmap is always opaque.
 opaque_: bool = false,
 
@@ -72,10 +80,8 @@ pub fn clear(self: *Surface) void {
 }
 
 fn fillOpaqueBlack(self: *Surface) void {
-    var i: usize = 0;
-    while (i < self.pixels.len) : (i += 4) {
-        self.pixels[i..][0..4].* = .{ 0, 0, 0, 255 };
-    }
+    @memset(self.pixels, 0);
+    self.format.makeOpaque(self.pixels);
 }
 
 /// The pixels, allocating them if needed; null for a canvas with no
@@ -84,53 +90,95 @@ pub fn ensure(self: *Surface, allocator: Allocator) ?[]u8 {
     if (self.pixels.len > 0) return self.pixels;
     if (!hasBitmap(self.width, self.height)) return null;
     if (@as(u64, self.width) * self.height > max_allocated_area) return null;
-    const len = @as(usize, self.width) * self.height * 4;
+    const len = @as(usize, self.width) * self.height * self.format.bytes();
     self.pixels = allocator.alloc(u8, len) catch return null;
     if (self.opaque_) self.fillOpaqueBlack() else @memset(self.pixels, 0);
     return self.pixels;
 }
 
 pub fn row(self: *const Surface, y: usize) []u8 {
-    const stride = @as(usize, self.width) * 4;
+    const stride = @as(usize, self.width) * self.format.bytes();
     return self.pixels[y * stride ..][0..stride];
 }
 
-/// Copies the rectangle out unpremultiplied into `out` (w * h * 4 bytes);
-/// pixels outside the bitmap are transparent black.
-pub fn read(self: *const Surface, sx: i64, sy: i64, w: u32, h: u32, out: []u8) void {
+/// An opaque float canvas keeps the colors and even the alpha that image
+/// data gave it, never premultiplied.
+fn isRaw(self: *const Surface) bool {
+    return self.opaque_ and self.format == .rgba16f;
+}
+
+/// Copies the rectangle out unpremultiplied into `out` (w * h pixels), as
+/// bytes or half floats, in the space `to`; pixels outside the bitmap are
+/// transparent black.
+pub fn read(self: *const Surface, comptime T: type, sx: i64, sy: i64, w: u32, h: u32, from: ColorSpace, to: ColorSpace, out: []T) void {
     @memset(out, 0);
     // Chrome reads a bitmap nothing was drawn on as transparent, even an
     // opaque one.
     if (self.pixels.len == 0) return;
+    const step = self.format.bytes();
     for (0..h) |j| {
         const y = sy + @as(i64, @intCast(j));
         if (y < 0 or y >= self.height) continue;
+        const line = self.row(@intCast(y));
         for (0..w) |i| {
             const x = sx + @as(i64, @intCast(i));
             if (x < 0 or x >= self.width) continue;
             const o = out[(j * w + i) * 4 ..][0..4];
-            const p = self.pixels[(@as(usize, @intCast(y)) * self.width + @as(usize, @intCast(x))) * 4 ..][0..4];
-            o.* = unpremul(p.*);
+            const px = line[@as(usize, @intCast(x)) * step ..][0..step];
+            if (T == u8 and self.format == .rgba8 and from == to) {
+                o.* = unpremul(px[0..4].*);
+                continue;
+            }
+            var c = self.format.load(px);
+            const s: f32 = if (self.isRaw()) 1 else if (c[3] == 0) 0 else 1 / c[3];
+            c[0..3].* = from.convert(to, .{ c[0] * s, c[1] * s, c[2] * s });
+            for (o, c) |*v, f| v.* = if (T == u8) store(f) else @floatCast(f);
         }
     }
 }
 
-/// Writes unpremultiplied pixels from `src` (src_w wide) at (dx, dy),
-/// only the part inside the bitmap. Compositing doesn't apply.
-pub fn write(self: *Surface, allocator: Allocator, src: []const u8, src_w: u32, sx: u32, sy: u32, w: u32, h: u32, dx: i64, dy: i64) void {
-    const pixels = self.ensure(allocator) orelse return;
+/// Writes unpremultiplied pixels (bytes or half floats, in the space
+/// `from`) from `src` (src_w wide) at (dx, dy), only the part inside the
+/// bitmap. Compositing doesn't apply.
+pub fn write(self: *Surface, allocator: Allocator, comptime T: type, src: []const T, src_w: u32, from: ColorSpace, to: ColorSpace, sx: u32, sy: u32, w: u32, h: u32, dx: i64, dy: i64) void {
+    if (self.ensure(allocator) == null) return;
+    const step = self.format.bytes();
     for (0..h) |j| {
         const y = dy + @as(i64, @intCast(j));
         if (y < 0 or y >= self.height) continue;
+        const line = self.row(@intCast(y));
         for (0..w) |i| {
             const x = dx + @as(i64, @intCast(i));
             if (x < 0 or x >= self.width) continue;
             const s = src[((sy + j) * src_w + sx + i) * 4 ..][0..4];
-            const d = pixels[(@as(usize, @intCast(y)) * self.width + @as(usize, @intCast(x))) * 4 ..][0..4];
-            d.* = premul(s.*);
-            if (self.opaque_) d[3] = 255;
+            const px = line[@as(usize, @intCast(x)) * step ..][0..step];
+            if (T == u8 and self.format == .rgba8 and from == to) {
+                px[0..4].* = premul(s.*);
+            } else {
+                var c: [4]f32 = undefined;
+                for (&c, s) |*v, f| v.* = if (T == u8) @as(f32, @floatFromInt(f)) * inv255 else @floatCast(f);
+                const rgb = from.convert(to, c[0..3].*);
+                if (T == f16 and self.format == .rgba8) {
+                    // Two steps: to bytes, then premultiplied.
+                    px[0..4].* = premul(.{ store(rgb[0]), store(rgb[1]), store(rgb[2]), store(c[3]) });
+                    if (self.opaque_) self.format.makeOpaque(px);
+                    continue;
+                }
+                const k: f32 = if (self.isRaw()) 1 else c[3];
+                self.format.store(px, .{ rgb[0] * k, rgb[1] * k, rgb[2] * k, c[3] });
+            }
+            if (self.opaque_ and !self.isRaw()) self.format.makeOpaque(px);
         }
     }
+}
+
+/// A premultiplied pixel in another color space.
+pub fn convertPixel(p: [4]u8, from: ColorSpace, to: ColorSpace) [4]u8 {
+    if (p[3] == 0) return @splat(0);
+    const c = Format.rgba8.load(&p);
+    const s = 1 / c[3];
+    const rgb = from.convert(to, .{ c[0] * s, c[1] * s, c[2] * s });
+    return .{ store(rgb[0] * c[3]), store(rgb[1] * c[3]), store(rgb[2] * c[3]), p[3] };
 }
 
 fn rint(x: f32) f32 {
@@ -141,6 +189,7 @@ fn rint(x: f32) f32 {
 const inv255: f32 = 1.0 / 255.0;
 
 fn store(v: f32) u8 {
+    if (std.math.isNan(v)) return 0;
     return @intFromFloat(rint(std.math.clamp(v, 0, 1) * 255));
 }
 

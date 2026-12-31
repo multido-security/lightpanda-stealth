@@ -136,3 +136,39 @@ function make() {
   testing.expectEqual(0, Array.from(ctx.getImageData(0, 0, 60, 20).data).reduce((a, b) => a + b, 0));
 }
 </script>
+
+<script id=scripts>
+{
+  // True whatever fonts there are.
+  const width = (text, props = {}) => {
+    const ctx = make();
+    ctx.font = '20px sans-serif';
+    Object.assign(ctx, props);
+    return ctx.measureText(text).width;
+  };
+  const close = (a, b) => Math.abs(a - b) < 0.01;
+  // Letter-spacing spreads Latin letters and leaves joined scripts alone.
+  testing.expectEqual(true, close(width('abcd') + 20, width('abcd', { letterSpacing: '5px' })));
+  testing.expectEqual(width('سلام'), width('سلام', { letterSpacing: '5px' }));
+  // Characters that take no room.
+  for (const c of ['\u00ad', '\u200e', '\u200f', '\ufeff', '\u202a']) {
+    testing.expectEqual(width('ab'), width('a' + c + 'b'));
+  }
+  // The direction reorders words, not their widths.
+  testing.expectEqual(width('abc אבג'), width('abc אבג', { direction: 'rtl' }));
+}
+</script>
+
+<script id=fontValues>
+{
+  const ctx = make();
+  const set = (font) => { ctx.font = '20px serif'; ctx.font = font; return ctx.font; };
+  testing.expectEqual('16px Arial', set('caption'));
+  testing.expectEqual('20px serif', set('bold caption'));
+  testing.expectEqual('20px Arial', set('calc(10px + 1em) Arial'));
+  testing.expectEqual('500 13px Arial', set('calc(400 + 100) round(12.6px, 1px) Arial'));
+  testing.expectEqual('5px Arial', set('clamp(1px, 5px, 9px)/2 Arial'));
+  testing.expectEqual('20px serif', set('calc(1px+2px) Arial'));
+  testing.expectEqual(innerWidth / 100 + 'px Arial', set('1vw Arial'));
+}
+</script>

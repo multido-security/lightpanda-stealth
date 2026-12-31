@@ -876,10 +876,10 @@ pub fn handle(req: *std.http.Server.Request) !void {
     // behave identically as far as the DOM is concerned.
     if (std.mem.eql(u8, path, "/images/ok.png")) {
         // > HttpClient.Request.PARTIAL_DRAIN_MAX. The synthetic PNG
-        // header advertises 1000 x 750 pixels; no bitmap is decoded.
+        // header advertises 1000 x 750 pixels; its data doesn't decode.
         const body = try req_allocator.alloc(u8, 16 * 1024 + 1);
         @memset(body, 'x');
-        @memcpy(body[0..24], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\xe8\x00\x00\x02\xee");
+        @memcpy(body[0..41], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x03\xe8\x00\x00\x02\xee\x08\x06\x00\x00\x00\x3d\x8d\x3c\x4d\x00\x00\x00\x01IDAT");
         return req.respond(body, .{
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "image/png" },
@@ -892,7 +892,7 @@ pub fn handle(req: *std.http.Server.Request) !void {
     if (std.mem.startsWith(u8, path, "/images/small.png")) {
         const body = try req_allocator.alloc(u8, 1024);
         @memset(body, 'x');
-        @memcpy(body[0..24], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x40\x00\x00\x00\xf0");
+        @memcpy(body[0..41], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x40\x00\x00\x00\xf0\x08\x06\x00\x00\x00\x71\x2d\xbd\x6b\x00\x00\x00\x01IDAT");
         return req.respond(body, .{
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "image/png" },
@@ -901,7 +901,7 @@ pub fn handle(req: *std.http.Server.Request) !void {
     }
 
     if (std.mem.eql(u8, path, "/images/photo.jpg")) {
-        const body = "\xff\xd8\xff\xe1\x00\x04\x00\x00\xff\xc0\x00\x0b\x08\x02\xee\x03\xe8\x01\x01\x11\x00";
+        const body = "\xff\xd8\xff\xe1\x00\x04\x00\x00\xff\xc0\x00\x0b\x08\x02\xee\x03\xe8\x01\x01\x11\x00\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00";
         return req.respond(body, .{
             .extra_headers = &.{
                 .{ .name = "Content-Type", .value = "image/jpeg" },

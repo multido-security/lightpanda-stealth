@@ -19,8 +19,9 @@
 //! The WebGL contexts' methods: JS argument handling over the software GL in
 //! webgl/ (State.zig, program.zig, texture.zig, raster.zig, glsl.zig).
 //! What isn't implemented here is generated as a no-op (see
-//! build_tools/gen_webgl.py): queries, samplers, syncs, transform feedback and
-//! uniform buffers exist but do nothing.
+//! build_tools/gen_webgl.py). Not there: compressed textures, multiview, a
+//! blend state per draw buffer, and the shader side of
+//! WEBGL_blend_func_extended, WEBGL_clip_cull_distance and gl_DrawID.
 //!
 //! The GPU limits getParameter reports are a typical desktop GPU's, as
 //! Chrome reports them.
@@ -28,10 +29,15 @@
 const std = @import("std");
 
 const js = @import("../../js/js.zig");
-const Frame = @import("../../Frame.zig");
 const Fingerprint = @import("../../Fingerprint.zig");
 const Canvas = @import("../element/html/Canvas.zig");
+const Image = @import("../element/html/Image.zig");
+const Video = @import("../element/html/Video.zig");
+const ImageData = @import("../ImageData.zig");
+const ImageBitmap = @import("ImageBitmap.zig");
 const OffscreenCanvas = @import("OffscreenCanvas.zig");
+const context2d = @import("context2d.zig");
+const image_codec = @import("image_codec.zig");
 const gen = @import("webgl_generated.zig");
 const gl = @import("webgl/gl.zig");
 const State = @import("webgl/State.zig");
@@ -41,8 +47,11 @@ const texture = @import("webgl/texture.zig");
 const raster = @import("webgl/raster.zig");
 const limits = @import("webgl/limits.zig");
 const extensions = @import("webgl/extensions.zig");
+const waits = @import("webgl/waits.zig");
+const feedback = @import("webgl/feedback.zig");
 
 const Allocator = std.mem.Allocator;
+const Execution = js.Execution;
 
 const WebGLBuffer = objects.WebGLBuffer;
 const WebGLFramebuffer = objects.WebGLFramebuffer;
@@ -54,6 +63,10 @@ const WebGLUniformLocation = objects.WebGLUniformLocation;
 const WebGLVertexArrayObject = objects.WebGLVertexArrayObject;
 const WebGLVertexArrayObjectOES = objects.WebGLVertexArrayObjectOES;
 const WebGLActiveInfo = objects.WebGLActiveInfo;
+const WebGLQuery = objects.WebGLQuery;
+const WebGLSampler = objects.WebGLSampler;
+const WebGLSync = objects.WebGLSync;
+const WebGLTransformFeedback = objects.WebGLTransformFeedback;
 
 pub const Attributes = State.Attributes;
 
@@ -74,6 +87,8 @@ pub const Parameter = union(enum) {
     texture: *WebGLTexture,
     vao: *WebGLVertexArrayObject,
     vao_oes: *WebGLVertexArrayObjectOES,
+    sampler: *WebGLSampler,
+    transform_feedback: *WebGLTransformFeedback,
 };
 
 /// getShaderParameter / getProgramParameter.
@@ -109,18 +124,14 @@ pub const WebGLShaderPrecisionFormat = struct {
     };
 };
 
-/// The drawing buffer, for whoever composites or encodes the canvas:
-/// top-down rows, unpremultiplied RGBA8.
-pub const DrawingBuffer = struct {
-    width: u32,
-    height: u32,
-    pixels: []const u8,
-};
-
-/// texImage2D's DOM sources.
+/// texImage2D's DOM sources (TexImageSource).
 pub const TexSource = union(enum) {
     canvas: *Canvas,
-    other: js.Value,
+    offscreen_canvas: *OffscreenCanvas,
+    image: *Image,
+    image_bitmap: *ImageBitmap,
+    image_data: *ImageData,
+    video: *Video,
 };
 
 /// What a WebGL context draws for: a <canvas> or an OffscreenCanvas.
@@ -315,19 +326,20 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
         pub const lostGuard = guardLost;
 
         /// The context's state, set up on first use with the canvas' size.
-        fn st(self: *Ctx, frame: *Frame) !*State {
+        fn st(self: *Ctx, exec: *Execution) !*State {
             const s = &self._gl;
             if (!s.initialized) {
                 s.canvas = @ptrCast(&self._canvas);
                 s.canvas_size = canvasSize;
-                try s.init(version, frame._factory.storageAllocator(), frame._factory, self._canvas.getWidth(), self._canvas.getHeight());
+                try s.init(version, exec._factory.storageAllocator(), exec._factory, self._canvas.getWidth(), self._canvas.getHeight());
             }
+            s.task = exec._scheduler.generation;
             return s;
         }
 
         /// The drawing buffer follows the canvas' size.
-        fn synced(self: *Ctx, frame: *Frame) !*State {
-            const s = try st(self, frame);
+        fn synced(self: *Ctx, exec: *Execution) !*State {
+            const s = try st(self, exec);
             try s.sync();
             return s;
         }
@@ -338,21 +350,17 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             self._gl.attrs = attrs;
         }
 
-        /// The drawing buffer as top-down, unpremultiplied RGBA8 (allocated
-        /// with `allocator`), for toDataURL / drawImage.
-        pub fn drawingBuffer(self: *Ctx, allocator: Allocator) !DrawingBuffer {
+        /// What the canvas shows, as top-down rows allocated with `allocator`.
+        pub fn bitmap(self: *Ctx, allocator: Allocator) !image_codec.Bitmap {
             const s = &self._gl;
+            const premultiplied = !s.attrs.alpha or s.attrs.premultipliedAlpha;
             if (!s.initialized) {
-                const w = self._canvas.getWidth();
-                const h = self._canvas.getHeight();
-                const pixels = try allocator.alloc(u8, @as(usize, w) * h * 4);
-                @memset(pixels, 0);
-                return .{ .width = w, .height = h, .pixels = pixels };
+                return .{ .width = self._canvas.getWidth(), .height = self._canvas.getHeight(), .pixels = &.{}, .premultiplied = premultiplied, .is_opaque = !s.attrs.alpha };
             }
             try s.sync();
             const pixels = try allocator.alloc(u8, @as(usize, s.width) * s.height * 4);
             s.readDrawingBuffer(pixels);
-            return .{ .width = s.width, .height = s.height, .pixels = pixels };
+            return .{ .width = s.width, .height = s.height, .pixels = pixels, .premultiplied = premultiplied, .is_opaque = !s.attrs.alpha };
         }
 
         // == Attributes ==
@@ -362,14 +370,14 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
         }
 
         // 0 once lost, as in Blink.
-        pub fn get_drawingBufferWidth(self: *Ctx, frame: *Frame) !u32 {
+        pub fn get_drawingBufferWidth(self: *Ctx, exec: *Execution) !u32 {
             if (self._gl.lost) return 0;
-            return (try synced(self, frame)).width;
+            return (try synced(self, exec)).width;
         }
 
-        pub fn get_drawingBufferHeight(self: *Ctx, frame: *Frame) !u32 {
+        pub fn get_drawingBufferHeight(self: *Ctx, exec: *Execution) !u32 {
             if (self._gl.lost) return 0;
-            return (try synced(self, frame)).height;
+            return (try synced(self, exec)).height;
         }
 
         pub fn get_drawingBufferFormat(_: *const Ctx) u32 {
@@ -401,14 +409,14 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
         }
 
         /// Case-insensitive, as in Chrome; the same object every time.
-        pub fn getExtension(self: *Ctx, name: []const u8, frame: *Frame) !?Extension {
-            const s = try st(self, frame);
+        pub fn getExtension(self: *Ctx, name: []const u8, exec: *Execution) !?Extension {
+            const s = try st(self, exec);
             const info = @typeInfo(Extension).@"union";
             inline for (info.field_names, info.field_types, 0..) |field_name, field_type, i| {
                 if ((comptime !limits.isHidden(field_name)) and std.ascii.eqlIgnoreCase(field_name, name)) {
                     const T = @typeInfo(field_type).pointer.child;
                     const ptr: *T = if (self._extensions[i]) |cached| @ptrCast(@alignCast(cached)) else blk: {
-                        const created = try frame._factory.create(T{ ._ctx = s });
+                        const created = try exec._factory.create(T{ ._ctx = s });
                         self._extensions[i] = created;
                         break :blk created;
                     };
@@ -419,164 +427,169 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             return null;
         }
 
-        pub fn getError(self: *Ctx, frame: *Frame) !u32 {
-            return (try st(self, frame)).getError();
+        pub fn getError(self: *Ctx, exec: *Execution) !u32 {
+            return (try st(self, exec)).getError();
         }
 
-        pub fn finish(_: *Ctx) void {}
-        pub fn flush(_: *Ctx) void {}
+        pub fn finish(self: *Ctx) void {
+            self._gl.flushes +%= 1;
+        }
+
+        pub fn flush(self: *Ctx) void {
+            self._gl.flushes +%= 1;
+        }
 
         // == Fixed-function state ==
 
-        pub fn enable(self: *Ctx, cap: u32, frame: *Frame) !void {
-            (try st(self, frame)).enable(cap, true);
+        pub fn enable(self: *Ctx, cap: u32, exec: *Execution) !void {
+            (try st(self, exec)).enable(cap, true);
         }
 
-        pub fn disable(self: *Ctx, cap: u32, frame: *Frame) !void {
-            (try st(self, frame)).enable(cap, false);
+        pub fn disable(self: *Ctx, cap: u32, exec: *Execution) !void {
+            (try st(self, exec)).enable(cap, false);
         }
 
-        pub fn isEnabled(self: *Ctx, cap: u32, frame: *Frame) !bool {
-            return (try st(self, frame)).isEnabled(cap);
+        pub fn isEnabled(self: *Ctx, cap: u32, exec: *Execution) !bool {
+            return (try st(self, exec)).isEnabled(cap);
         }
 
-        pub fn viewport(self: *Ctx, x: i32, y: i32, w: i32, h: i32, frame: *Frame) !void {
-            (try st(self, frame)).setViewport(x, y, w, h);
+        pub fn viewport(self: *Ctx, x: i32, y: i32, w: i32, h: i32, exec: *Execution) !void {
+            (try st(self, exec)).setViewport(x, y, w, h);
         }
 
-        pub fn scissor(self: *Ctx, x: i32, y: i32, w: i32, h: i32, frame: *Frame) !void {
-            (try st(self, frame)).setScissor(x, y, w, h);
+        pub fn scissor(self: *Ctx, x: i32, y: i32, w: i32, h: i32, exec: *Execution) !void {
+            (try st(self, exec)).setScissor(x, y, w, h);
         }
 
-        pub fn clearColor(self: *Ctx, r: f32, g: f32, b: f32, a: f32, frame: *Frame) !void {
-            (try st(self, frame)).setClearColor(r, g, b, a);
+        pub fn clearColor(self: *Ctx, r: f32, g: f32, b: f32, a: f32, exec: *Execution) !void {
+            (try st(self, exec)).setClearColor(r, g, b, a);
         }
 
-        pub fn clearDepth(self: *Ctx, d: f32, frame: *Frame) !void {
-            (try st(self, frame)).setClearDepth(d);
+        pub fn clearDepth(self: *Ctx, d: f32, exec: *Execution) !void {
+            (try st(self, exec)).setClearDepth(d);
         }
 
-        pub fn clearStencil(self: *Ctx, v: i32, frame: *Frame) !void {
-            (try st(self, frame)).clear_stencil = v;
+        pub fn clearStencil(self: *Ctx, v: i32, exec: *Execution) !void {
+            (try st(self, exec)).clear_stencil = v;
         }
 
-        pub fn colorMask(self: *Ctx, r: bool, g: bool, b: bool, a: bool, frame: *Frame) !void {
-            (try st(self, frame)).color_mask = .{ r, g, b, a };
+        pub fn colorMask(self: *Ctx, r: bool, g: bool, b: bool, a: bool, exec: *Execution) !void {
+            (try st(self, exec)).color_mask = .{ r, g, b, a };
         }
 
-        pub fn depthMask(self: *Ctx, flag: bool, frame: *Frame) !void {
-            (try st(self, frame)).depth_mask = flag;
+        pub fn depthMask(self: *Ctx, flag: bool, exec: *Execution) !void {
+            (try st(self, exec)).depth_mask = flag;
         }
 
-        pub fn depthFunc(self: *Ctx, func: u32, frame: *Frame) !void {
-            (try st(self, frame)).setDepthFunc(func);
+        pub fn depthFunc(self: *Ctx, func: u32, exec: *Execution) !void {
+            (try st(self, exec)).setDepthFunc(func);
         }
 
-        pub fn depthRange(self: *Ctx, n: f32, f: f32, frame: *Frame) !void {
-            (try st(self, frame)).setDepthRange(n, f);
+        pub fn depthRange(self: *Ctx, n: f32, f: f32, exec: *Execution) !void {
+            (try st(self, exec)).setDepthRange(n, f);
         }
 
-        pub fn blendColor(self: *Ctx, r: f32, g: f32, b: f32, a: f32, frame: *Frame) !void {
-            (try st(self, frame)).setBlendColor(r, g, b, a);
+        pub fn blendColor(self: *Ctx, r: f32, g: f32, b: f32, a: f32, exec: *Execution) !void {
+            (try st(self, exec)).setBlendColor(r, g, b, a);
         }
 
-        pub fn blendEquation(self: *Ctx, mode: u32, frame: *Frame) !void {
-            (try st(self, frame)).blendEquation(mode, mode);
+        pub fn blendEquation(self: *Ctx, mode: u32, exec: *Execution) !void {
+            (try st(self, exec)).blendEquation(mode, mode);
         }
 
-        pub fn blendEquationSeparate(self: *Ctx, rgb: u32, alpha: u32, frame: *Frame) !void {
-            (try st(self, frame)).blendEquation(rgb, alpha);
+        pub fn blendEquationSeparate(self: *Ctx, rgb: u32, alpha: u32, exec: *Execution) !void {
+            (try st(self, exec)).blendEquation(rgb, alpha);
         }
 
-        pub fn blendFunc(self: *Ctx, sfactor: u32, dfactor: u32, frame: *Frame) !void {
-            (try st(self, frame)).blendFunc(sfactor, dfactor, sfactor, dfactor);
+        pub fn blendFunc(self: *Ctx, sfactor: u32, dfactor: u32, exec: *Execution) !void {
+            (try st(self, exec)).blendFunc(sfactor, dfactor, sfactor, dfactor);
         }
 
-        pub fn blendFuncSeparate(self: *Ctx, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32, frame: *Frame) !void {
-            (try st(self, frame)).blendFunc(src_rgb, dst_rgb, src_alpha, dst_alpha);
+        pub fn blendFuncSeparate(self: *Ctx, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32, exec: *Execution) !void {
+            (try st(self, exec)).blendFunc(src_rgb, dst_rgb, src_alpha, dst_alpha);
         }
 
-        pub fn cullFace(self: *Ctx, mode: u32, frame: *Frame) !void {
-            (try st(self, frame)).setCullFace(mode);
+        pub fn cullFace(self: *Ctx, mode: u32, exec: *Execution) !void {
+            (try st(self, exec)).setCullFace(mode);
         }
 
-        pub fn frontFace(self: *Ctx, mode: u32, frame: *Frame) !void {
-            (try st(self, frame)).setFrontFace(mode);
+        pub fn frontFace(self: *Ctx, mode: u32, exec: *Execution) !void {
+            (try st(self, exec)).setFrontFace(mode);
         }
 
-        pub fn lineWidth(self: *Ctx, w: f32, frame: *Frame) !void {
-            (try st(self, frame)).setLineWidth(w);
+        pub fn lineWidth(self: *Ctx, w: f32, exec: *Execution) !void {
+            (try st(self, exec)).setLineWidth(w);
         }
 
-        pub fn polygonOffset(self: *Ctx, factor: f32, units: f32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn polygonOffset(self: *Ctx, factor: f32, units: f32, exec: *Execution) !void {
+            const s = try st(self, exec);
             s.polygon_offset_factor = factor;
             s.polygon_offset_units = units;
         }
 
-        pub fn sampleCoverage(self: *Ctx, value: f32, invert: bool, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn sampleCoverage(self: *Ctx, value: f32, invert: bool, exec: *Execution) !void {
+            const s = try st(self, exec);
             s.sample_coverage_value = std.math.clamp(value, 0, 1);
             s.sample_coverage_invert = invert;
         }
 
-        pub fn hint(self: *Ctx, target: u32, mode: u32, frame: *Frame) !void {
-            (try st(self, frame)).setHint(target, mode);
+        pub fn hint(self: *Ctx, target: u32, mode: u32, exec: *Execution) !void {
+            (try st(self, exec)).setHint(target, mode);
         }
 
-        pub fn stencilFunc(self: *Ctx, func: u32, ref: i32, mask: u32, frame: *Frame) !void {
-            (try st(self, frame)).stencilFunc(gl.FRONT_AND_BACK, func, ref, mask);
+        pub fn stencilFunc(self: *Ctx, func: u32, ref: i32, mask: u32, exec: *Execution) !void {
+            (try st(self, exec)).stencilFunc(gl.FRONT_AND_BACK, func, ref, mask);
         }
 
-        pub fn stencilFuncSeparate(self: *Ctx, face: u32, func: u32, ref: i32, mask: u32, frame: *Frame) !void {
-            (try st(self, frame)).stencilFunc(face, func, ref, mask);
+        pub fn stencilFuncSeparate(self: *Ctx, face: u32, func: u32, ref: i32, mask: u32, exec: *Execution) !void {
+            (try st(self, exec)).stencilFunc(face, func, ref, mask);
         }
 
-        pub fn stencilOp(self: *Ctx, fail: u32, zfail: u32, zpass: u32, frame: *Frame) !void {
-            (try st(self, frame)).stencilOp(gl.FRONT_AND_BACK, fail, zfail, zpass);
+        pub fn stencilOp(self: *Ctx, fail: u32, zfail: u32, zpass: u32, exec: *Execution) !void {
+            (try st(self, exec)).stencilOp(gl.FRONT_AND_BACK, fail, zfail, zpass);
         }
 
-        pub fn stencilOpSeparate(self: *Ctx, face: u32, fail: u32, zfail: u32, zpass: u32, frame: *Frame) !void {
-            (try st(self, frame)).stencilOp(face, fail, zfail, zpass);
+        pub fn stencilOpSeparate(self: *Ctx, face: u32, fail: u32, zfail: u32, zpass: u32, exec: *Execution) !void {
+            (try st(self, exec)).stencilOp(face, fail, zfail, zpass);
         }
 
-        pub fn stencilMask(self: *Ctx, mask: u32, frame: *Frame) !void {
-            (try st(self, frame)).stencilMask(gl.FRONT_AND_BACK, mask);
+        pub fn stencilMask(self: *Ctx, mask: u32, exec: *Execution) !void {
+            (try st(self, exec)).stencilMask(gl.FRONT_AND_BACK, mask);
         }
 
-        pub fn stencilMaskSeparate(self: *Ctx, face: u32, mask: u32, frame: *Frame) !void {
-            (try st(self, frame)).stencilMask(face, mask);
+        pub fn stencilMaskSeparate(self: *Ctx, face: u32, mask: u32, exec: *Execution) !void {
+            (try st(self, exec)).stencilMask(face, mask);
         }
 
-        pub fn pixelStorei(self: *Ctx, pname: u32, param: i32, frame: *Frame) !void {
-            (try st(self, frame)).pixelStorei(pname, param);
+        pub fn pixelStorei(self: *Ctx, pname: u32, param: i32, exec: *Execution) !void {
+            (try st(self, exec)).pixelStorei(pname, param);
         }
 
-        pub fn clear(self: *Ctx, mask: u32, frame: *Frame) !void {
-            (try synced(self, frame)).clear(mask);
+        pub fn clear(self: *Ctx, mask: u32, exec: *Execution) !void {
+            (try synced(self, exec)).clear(mask);
         }
 
         // == Buffers ==
 
-        pub fn createBuffer(self: *Ctx, frame: *Frame) !*WebGLBuffer {
-            return (try st(self, frame)).createBuffer();
+        pub fn createBuffer(self: *Ctx, exec: *Execution) !*WebGLBuffer {
+            return (try st(self, exec)).createBuffer();
         }
 
-        pub fn deleteBuffer(self: *Ctx, buffer: ?*WebGLBuffer, frame: *Frame) !void {
-            (try st(self, frame)).deleteBuffer(buffer);
+        pub fn deleteBuffer(self: *Ctx, buffer: ?*WebGLBuffer, exec: *Execution) !void {
+            (try st(self, exec)).deleteBuffer(buffer);
         }
 
-        pub fn isBuffer(self: *Ctx, buffer: ?*WebGLBuffer, frame: *Frame) !bool {
-            return (try st(self, frame)).isBuffer(buffer);
+        pub fn isBuffer(self: *Ctx, buffer: ?*WebGLBuffer, exec: *Execution) !bool {
+            return (try st(self, exec)).isBuffer(buffer);
         }
 
-        pub fn bindBuffer(self: *Ctx, target: u32, buffer: ?*WebGLBuffer, frame: *Frame) !void {
-            (try st(self, frame)).bindBuffer(target, buffer);
+        pub fn bindBuffer(self: *Ctx, target: u32, buffer: ?*WebGLBuffer, exec: *Execution) !void {
+            (try st(self, exec)).bindBuffer(target, buffer);
         }
 
         /// bufferData(target, size | data, usage[, srcOffset[, length]]).
-        pub fn bufferData(self: *Ctx, target: u32, data: js.Value, usage: u32, src_offset: ?u32, length: ?u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn bufferData(self: *Ctx, target: u32, data: js.Value, usage: u32, src_offset: ?u32, length: ?u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (data.isNumber()) {
                 const size = try data.toZig(i64);
                 return s.bufferData(target, .{ .size = size }, usage);
@@ -609,109 +622,126 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             return bytes;
         }
 
-        pub fn bufferSubData(self: *Ctx, target: u32, offset: i64, data: js.Value, src_offset: ?u32, length: ?u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn bufferSubData(self: *Ctx, target: u32, offset: i64, data: js.Value, src_offset: ?u32, length: ?u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             const bytes = (try sourceBytes(s, data, src_offset, length)) orelse return;
             s.bufferSubData(target, offset, bytes);
         }
 
-        pub fn copyBufferSubData(self: *Ctx, read_target: u32, write_target: u32, read_offset: i64, write_offset: i64, size: i64, frame: *Frame) !void {
-            (try st(self, frame)).copyBufferSubData(read_target, write_target, read_offset, write_offset, size);
+        pub fn copyBufferSubData(self: *Ctx, read_target: u32, write_target: u32, read_offset: i64, write_offset: i64, size: i64, exec: *Execution) !void {
+            (try st(self, exec)).copyBufferSubData(read_target, write_target, read_offset, write_offset, size);
         }
 
-        pub fn getBufferSubData(self: *Ctx, target: u32, src_offset: i64, dst: js.Value, dst_offset: ?u32, length: ?u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn getBufferSubData(self: *Ctx, target: u32, src_offset: i64, dst: js.Value, dst_offset: ?u32, length: ?u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             const bytes = (try sourceBytes(s, dst, dst_offset, length)) orelse return;
             s.getBufferSubData(target, src_offset, @constCast(bytes));
         }
 
-        pub fn getBufferParameter(self: *Ctx, target: u32, pname: u32, frame: *Frame) !?i64 {
-            return (try st(self, frame)).getBufferParameter(target, pname);
+        pub fn getBufferParameter(self: *Ctx, target: u32, pname: u32, exec: *Execution) !?i64 {
+            return (try st(self, exec)).getBufferParameter(target, pname);
+        }
+
+        pub fn bindBufferBase(self: *Ctx, target: u32, index: u32, buffer: ?*WebGLBuffer, exec: *Execution) !void {
+            (try st(self, exec)).bindBufferIndexed(target, index, buffer, null);
+        }
+
+        pub fn bindBufferRange(self: *Ctx, target: u32, index: u32, buffer: ?*WebGLBuffer, offset: i64, size: i64, exec: *Execution) !void {
+            (try st(self, exec)).bindBufferIndexed(target, index, buffer, .{ .offset = offset, .size = size });
+        }
+
+        pub const IndexedResult = union(enum) { buffer: *WebGLBuffer, int: i64 };
+
+        pub fn getIndexedParameter(self: *Ctx, pname: u32, index: u32, exec: *Execution) !?IndexedResult {
+            return switch ((try st(self, exec)).getIndexedParameter(pname, index) orelse return null) {
+                .int => |i| .{ .int = i },
+                .buffer => |b| if (b) |buf| .{ .buffer = buf } else null,
+            };
         }
 
         // == Vertex attributes ==
 
-        pub fn enableVertexAttribArray(self: *Ctx, index: u32, frame: *Frame) !void {
-            (try st(self, frame)).enableVertexAttribArray(index, true);
+        pub fn enableVertexAttribArray(self: *Ctx, index: u32, exec: *Execution) !void {
+            (try st(self, exec)).enableVertexAttribArray(index, true);
         }
 
-        pub fn disableVertexAttribArray(self: *Ctx, index: u32, frame: *Frame) !void {
-            (try st(self, frame)).enableVertexAttribArray(index, false);
+        pub fn disableVertexAttribArray(self: *Ctx, index: u32, exec: *Execution) !void {
+            (try st(self, exec)).enableVertexAttribArray(index, false);
         }
 
-        pub fn vertexAttribPointer(self: *Ctx, index: u32, size: i32, type_: u32, normalized: bool, stride: i32, offset: i64, frame: *Frame) !void {
-            (try st(self, frame)).vertexAttribPointer(index, size, type_, normalized, stride, offset, false);
+        pub fn vertexAttribPointer(self: *Ctx, index: u32, size: i32, type_: u32, normalized: bool, stride: i32, offset: i64, exec: *Execution) !void {
+            (try st(self, exec)).vertexAttribPointer(index, size, type_, normalized, stride, offset, false);
         }
 
-        pub fn vertexAttribIPointer(self: *Ctx, index: u32, size: i32, type_: u32, stride: i32, offset: i64, frame: *Frame) !void {
-            (try st(self, frame)).vertexAttribPointer(index, size, type_, false, stride, offset, true);
+        pub fn vertexAttribIPointer(self: *Ctx, index: u32, size: i32, type_: u32, stride: i32, offset: i64, exec: *Execution) !void {
+            (try st(self, exec)).vertexAttribPointer(index, size, type_, false, stride, offset, true);
         }
 
-        pub fn vertexAttribDivisor(self: *Ctx, index: u32, divisor: u32, frame: *Frame) !void {
-            (try st(self, frame)).vertexAttribDivisor(index, divisor);
+        pub fn vertexAttribDivisor(self: *Ctx, index: u32, divisor: u32, exec: *Execution) !void {
+            (try st(self, exec)).vertexAttribDivisor(index, divisor);
         }
 
-        fn attribf(self: *Ctx, index: u32, values: []const f32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        fn attribf(self: *Ctx, index: u32, values: []const f32, exec: *Execution) !void {
+            const s = try st(self, exec);
             var v: [4]u32 = .{ 0, 0, 0, @bitCast(@as(f32, 1)) };
             for (values, 0..) |f, i| v[i] = @bitCast(f);
             s.setCurrentAttrib(index, .float, v);
         }
 
-        pub fn vertexAttrib1f(self: *Ctx, index: u32, x: f32, frame: *Frame) !void {
-            try attribf(self, index, &.{x}, frame);
+        pub fn vertexAttrib1f(self: *Ctx, index: u32, x: f32, exec: *Execution) !void {
+            try attribf(self, index, &.{x}, exec);
         }
 
-        pub fn vertexAttrib2f(self: *Ctx, index: u32, x: f32, y: f32, frame: *Frame) !void {
-            try attribf(self, index, &.{ x, y }, frame);
+        pub fn vertexAttrib2f(self: *Ctx, index: u32, x: f32, y: f32, exec: *Execution) !void {
+            try attribf(self, index, &.{ x, y }, exec);
         }
 
-        pub fn vertexAttrib3f(self: *Ctx, index: u32, x: f32, y: f32, z: f32, frame: *Frame) !void {
-            try attribf(self, index, &.{ x, y, z }, frame);
+        pub fn vertexAttrib3f(self: *Ctx, index: u32, x: f32, y: f32, z: f32, exec: *Execution) !void {
+            try attribf(self, index, &.{ x, y, z }, exec);
         }
 
-        pub fn vertexAttrib4f(self: *Ctx, index: u32, x: f32, y: f32, z: f32, w: f32, frame: *Frame) !void {
-            try attribf(self, index, &.{ x, y, z, w }, frame);
+        pub fn vertexAttrib4f(self: *Ctx, index: u32, x: f32, y: f32, z: f32, w: f32, exec: *Execution) !void {
+            try attribf(self, index, &.{ x, y, z, w }, exec);
         }
 
-        fn attribfv(self: *Ctx, index: u32, values: []const f32, comptime n: usize, frame: *Frame) !void {
-            const s = try st(self, frame);
+        fn attribfv(self: *Ctx, index: u32, values: []const f32, comptime n: usize, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (values.len < n) return s.setError(gl.INVALID_VALUE);
-            try attribf(self, index, values[0..n], frame);
+            try attribf(self, index, values[0..n], exec);
         }
 
-        pub fn vertexAttrib1fv(self: *Ctx, index: u32, values: []const f32, frame: *Frame) !void {
-            try attribfv(self, index, values, 1, frame);
+        pub fn vertexAttrib1fv(self: *Ctx, index: u32, values: []const f32, exec: *Execution) !void {
+            try attribfv(self, index, values, 1, exec);
         }
 
-        pub fn vertexAttrib2fv(self: *Ctx, index: u32, values: []const f32, frame: *Frame) !void {
-            try attribfv(self, index, values, 2, frame);
+        pub fn vertexAttrib2fv(self: *Ctx, index: u32, values: []const f32, exec: *Execution) !void {
+            try attribfv(self, index, values, 2, exec);
         }
 
-        pub fn vertexAttrib3fv(self: *Ctx, index: u32, values: []const f32, frame: *Frame) !void {
-            try attribfv(self, index, values, 3, frame);
+        pub fn vertexAttrib3fv(self: *Ctx, index: u32, values: []const f32, exec: *Execution) !void {
+            try attribfv(self, index, values, 3, exec);
         }
 
-        pub fn vertexAttrib4fv(self: *Ctx, index: u32, values: []const f32, frame: *Frame) !void {
-            try attribfv(self, index, values, 4, frame);
+        pub fn vertexAttrib4fv(self: *Ctx, index: u32, values: []const f32, exec: *Execution) !void {
+            try attribfv(self, index, values, 4, exec);
         }
 
-        pub fn vertexAttribI4i(self: *Ctx, index: u32, x: i32, y: i32, z: i32, w: i32, frame: *Frame) !void {
-            (try st(self, frame)).setCurrentAttrib(index, .int, .{ @bitCast(x), @bitCast(y), @bitCast(z), @bitCast(w) });
+        pub fn vertexAttribI4i(self: *Ctx, index: u32, x: i32, y: i32, z: i32, w: i32, exec: *Execution) !void {
+            (try st(self, exec)).setCurrentAttrib(index, .int, .{ @bitCast(x), @bitCast(y), @bitCast(z), @bitCast(w) });
         }
 
-        pub fn vertexAttribI4ui(self: *Ctx, index: u32, x: u32, y: u32, z: u32, w: u32, frame: *Frame) !void {
-            (try st(self, frame)).setCurrentAttrib(index, .uint, .{ x, y, z, w });
+        pub fn vertexAttribI4ui(self: *Ctx, index: u32, x: u32, y: u32, z: u32, w: u32, exec: *Execution) !void {
+            (try st(self, exec)).setCurrentAttrib(index, .uint, .{ x, y, z, w });
         }
 
-        pub fn vertexAttribI4iv(self: *Ctx, index: u32, v: []const i32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn vertexAttribI4iv(self: *Ctx, index: u32, v: []const i32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (v.len < 4) return s.setError(gl.INVALID_VALUE);
             s.setCurrentAttrib(index, .int, .{ @bitCast(v[0]), @bitCast(v[1]), @bitCast(v[2]), @bitCast(v[3]) });
         }
 
-        pub fn vertexAttribI4uiv(self: *Ctx, index: u32, v: []const u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn vertexAttribI4uiv(self: *Ctx, index: u32, v: []const u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (v.len < 4) return s.setError(gl.INVALID_VALUE);
             s.setCurrentAttrib(index, .uint, v[0..4].*);
         }
@@ -725,8 +755,8 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             u32s: js.TypedArray(u32),
         };
 
-        pub fn getVertexAttrib(self: *Ctx, index: u32, pname: u32, frame: *Frame) !?VertexAttribValue {
-            const s = try st(self, frame);
+        pub fn getVertexAttrib(self: *Ctx, index: u32, pname: u32, exec: *Execution) !?VertexAttribValue {
+            const s = try st(self, exec);
             const v = s.getVertexAttrib(index, pname) orelse return null;
             return switch (v) {
                 .bool => |b| .{ .bool = b },
@@ -734,124 +764,243 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
                 .buffer => |b| if (b) |buf| .{ .buffer = buf } else null,
                 .current => |c| switch (c.kind) {
                     .float => blk: {
-                        const out = try frame.call_arena.alloc(f32, 4);
+                        const out = try exec.call_arena.alloc(f32, 4);
                         for (out, c.values) |*o, bits| o.* = @bitCast(bits);
                         break :blk .{ .f32s = .{ .values = out } };
                     },
                     .int => blk: {
-                        const out = try frame.call_arena.alloc(i32, 4);
+                        const out = try exec.call_arena.alloc(i32, 4);
                         for (out, c.values) |*o, bits| o.* = @bitCast(bits);
                         break :blk .{ .i32s = .{ .values = out } };
                     },
-                    .uint => .{ .u32s = .{ .values = try frame.call_arena.dupe(u32, &c.values) } },
+                    .uint => .{ .u32s = .{ .values = try exec.call_arena.dupe(u32, &c.values) } },
                 },
             };
         }
 
-        pub fn getVertexAttribOffset(self: *Ctx, index: u32, pname: u32, frame: *Frame) !i64 {
-            return (try st(self, frame)).getVertexAttribOffset(index, pname);
+        pub fn getVertexAttribOffset(self: *Ctx, index: u32, pname: u32, exec: *Execution) !i64 {
+            return (try st(self, exec)).getVertexAttribOffset(index, pname);
         }
 
         // == Vertex arrays (WebGL 2) ==
 
-        pub fn createVertexArray(self: *Ctx, frame: *Frame) !*WebGLVertexArrayObject {
-            return extensions.createVertexArray(try st(self, frame), WebGLVertexArrayObject);
+        pub fn createVertexArray(self: *Ctx, exec: *Execution) !*WebGLVertexArrayObject {
+            return extensions.createVertexArray(try st(self, exec), WebGLVertexArrayObject);
         }
 
-        pub fn deleteVertexArray(self: *Ctx, vao: ?*WebGLVertexArrayObject, frame: *Frame) !void {
-            extensions.deleteVertexArray(try st(self, frame), vao);
+        pub fn deleteVertexArray(self: *Ctx, vao: ?*WebGLVertexArrayObject, exec: *Execution) !void {
+            extensions.deleteVertexArray(try st(self, exec), vao);
         }
 
-        pub fn isVertexArray(self: *Ctx, vao: ?*WebGLVertexArrayObject, frame: *Frame) !bool {
-            return extensions.isVertexArray(try st(self, frame), vao);
+        pub fn isVertexArray(self: *Ctx, vao: ?*WebGLVertexArrayObject, exec: *Execution) !bool {
+            return extensions.isVertexArray(try st(self, exec), vao);
         }
 
-        pub fn bindVertexArray(self: *Ctx, vao: ?*WebGLVertexArrayObject, frame: *Frame) !void {
-            extensions.bindVertexArray(try st(self, frame), vao);
+        pub fn bindVertexArray(self: *Ctx, vao: ?*WebGLVertexArrayObject, exec: *Execution) !void {
+            extensions.bindVertexArray(try st(self, exec), vao);
         }
 
         // == Drawing ==
 
-        pub fn drawArrays(self: *Ctx, mode: u32, first: i32, count: i32, frame: *Frame) !void {
-            try raster.drawArrays(try st(self, frame), mode, first, count, 1);
+        pub fn drawArrays(self: *Ctx, mode: u32, first: i32, count: i32, exec: *Execution) !void {
+            try raster.drawArrays(try st(self, exec), mode, first, count, 1);
         }
 
-        pub fn drawElements(self: *Ctx, mode: u32, count: i32, type_: u32, offset: i64, frame: *Frame) !void {
-            try raster.drawElements(try st(self, frame), mode, count, type_, offset, 1);
+        pub fn drawElements(self: *Ctx, mode: u32, count: i32, type_: u32, offset: i64, exec: *Execution) !void {
+            try raster.drawElements(try st(self, exec), mode, count, type_, offset, 1);
         }
 
-        pub fn drawArraysInstanced(self: *Ctx, mode: u32, first: i32, count: i32, instances: i32, frame: *Frame) !void {
-            try raster.drawArrays(try st(self, frame), mode, first, count, instances);
+        pub fn drawArraysInstanced(self: *Ctx, mode: u32, first: i32, count: i32, instances: i32, exec: *Execution) !void {
+            try raster.drawArrays(try st(self, exec), mode, first, count, instances);
         }
 
-        pub fn drawElementsInstanced(self: *Ctx, mode: u32, count: i32, type_: u32, offset: i64, instances: i32, frame: *Frame) !void {
-            try raster.drawElements(try st(self, frame), mode, count, type_, offset, instances);
+        pub fn drawElementsInstanced(self: *Ctx, mode: u32, count: i32, type_: u32, offset: i64, instances: i32, exec: *Execution) !void {
+            try raster.drawElements(try st(self, exec), mode, count, type_, offset, instances);
         }
 
-        pub fn drawRangeElements(self: *Ctx, mode: u32, start: u32, end: u32, count: i32, type_: u32, offset: i64, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn drawRangeElements(self: *Ctx, mode: u32, start: u32, end: u32, count: i32, type_: u32, offset: i64, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (end < start) return s.setError(gl.INVALID_VALUE);
             try raster.drawElements(s, mode, count, type_, offset, 1);
         }
 
         // == Reading ==
 
-        /// readPixels(x, y, width, height, format, type, dstData[, dstOffset])
-        /// (WebGL 2's pixel pack buffer form isn't supported).
-        pub fn readPixels(self: *Ctx, x: i32, y: i32, w: i32, h: i32, format: u32, type_: u32, pixels: js.Value, dst_offset: ?u32, frame: *Frame) !void {
-            const s = try synced(self, frame);
-            if (pixels.isNullOrUndefined()) return s.setError(gl.INVALID_VALUE);
-            if (!pixels.isArrayBufferView()) {
-                if (version == 2 and pixels.isNumber()) return s.setError(gl.INVALID_OPERATION);
-                return error.InvalidArgument;
+        /// readPixels(x, y, width, height, format, type, dstData[, dstOffset]),
+        /// or an offset in the pixel pack buffer (WebGL 2).
+        pub fn readPixels(self: *Ctx, x: i32, y: i32, w: i32, h: i32, format: u32, type_: u32, pixels: js.Value, dst_offset: ?u32, exec: *Execution) !void {
+            const s = try synced(self, exec);
+            if (version == 2) {
+                const is_offset = pixels.isNumber();
+                if (is_offset != (s.pixel_pack_buffer != null)) return s.setError(gl.INVALID_OPERATION);
+                if (is_offset) {
+                    const offset = try pixels.toZig(i64);
+                    if (offset < 0) return s.setError(gl.INVALID_VALUE);
+                    const data = s.pixel_pack_buffer.?._data;
+                    if (offset > data.len or !aligned(offset, type_)) return s.setError(gl.INVALID_OPERATION);
+                    return s.readPixels(x, y, w, h, format, type_, .{ .bytes = data[@intCast(offset)..], .view_type = State.viewTypeFor(type_) });
+                }
             }
+            if (pixels.isNullOrUndefined()) return s.setError(gl.INVALID_VALUE);
+            if (!pixels.isArrayBufferView()) return error.InvalidArgument;
             const vt = viewType(pixels);
             const bytes = (try viewBytes(pixels, dst_offset orelse 0)) orelse return s.setError(gl.INVALID_VALUE);
             s.readPixels(x, y, w, h, format, type_, .{ .bytes = bytes, .view_type = vt });
         }
 
+        /// Whether an offset in a pixel buffer suits elements of `type_`.
+        fn aligned(offset: i64, type_: u32) bool {
+            const view = State.viewTypeFor(type_);
+            return view == 0 or @mod(offset, @as(i64, @intCast(viewElementSize(view)))) == 0;
+        }
+
+        // == Queries and syncs ==
+
+        pub fn createQuery(self: *Ctx, exec: *Execution) !*WebGLQuery {
+            return exec._factory.create(WebGLQuery{ ._owner = try st(self, exec) });
+        }
+
+        pub fn deleteQuery(self: *Ctx, q: ?*WebGLQuery, exec: *Execution) !void {
+            waits.deleteQuery(try st(self, exec), q);
+        }
+
+        pub fn isQuery(self: *Ctx, q: ?*WebGLQuery, exec: *Execution) !bool {
+            return waits.isQuery(try st(self, exec), q);
+        }
+
+        pub fn beginQuery(self: *Ctx, target: u32, q: *WebGLQuery, exec: *Execution) !void {
+            waits.beginQuery(try st(self, exec), target, q);
+        }
+
+        pub fn endQuery(self: *Ctx, target: u32, exec: *Execution) !void {
+            waits.endQuery(try st(self, exec), target);
+        }
+
+        pub const QueryResult = union(enum) { query: *WebGLQuery, int: i64 };
+
+        pub fn getQuery(self: *Ctx, target: u32, pname: u32, exec: *Execution) !?QueryResult {
+            const s = try st(self, exec);
+            if (s.ext.disjoint_timer_query and pname == gl.QUERY_COUNTER_BITS_EXT) {
+                return .{ .int = waits.counterBits(s, target) orelse return null };
+            }
+            return .{ .query = waits.getQuery(s, target, pname) orelse return null };
+        }
+
+        pub fn getQueryParameter(self: *Ctx, q: *WebGLQuery, pname: u32, exec: *Execution) !?ObjectParameter {
+            return switch (waits.getQueryParameter(try st(self, exec), q, pname) orelse return null) {
+                .int => |i| .{ .int = i },
+                .bool => |b| .{ .bool = b },
+            };
+        }
+
+        pub fn fenceSync(self: *Ctx, condition: u32, flags: u32, exec: *Execution) !?*WebGLSync {
+            return waits.fenceSync(try st(self, exec), condition, flags);
+        }
+
+        pub fn isSync(self: *Ctx, sync: ?*WebGLSync, exec: *Execution) !bool {
+            return waits.isSync(try st(self, exec), sync);
+        }
+
+        pub fn deleteSync(self: *Ctx, sync: ?*WebGLSync, exec: *Execution) !void {
+            waits.deleteSync(try st(self, exec), sync);
+        }
+
+        pub fn getSyncParameter(self: *Ctx, sync: *WebGLSync, pname: u32, exec: *Execution) !?i64 {
+            return waits.getSyncParameter(try st(self, exec), sync, pname);
+        }
+
+        pub fn clientWaitSync(self: *Ctx, sync: *WebGLSync, flags: u32, timeout: f64, exec: *Execution) !u32 {
+            return waits.clientWaitSync(try st(self, exec), sync, flags, timeout);
+        }
+
+        pub fn waitSync(self: *Ctx, sync: *WebGLSync, flags: u32, timeout: f64, exec: *Execution) !void {
+            waits.waitSync(try st(self, exec), sync, flags, timeout);
+        }
+
+        // == Transform feedback ==
+
+        pub fn createTransformFeedback(self: *Ctx, exec: *Execution) !*WebGLTransformFeedback {
+            return exec._factory.create(WebGLTransformFeedback{ ._owner = try st(self, exec) });
+        }
+
+        pub fn deleteTransformFeedback(self: *Ctx, f: ?*WebGLTransformFeedback, exec: *Execution) !void {
+            feedback.delete(try st(self, exec), f);
+        }
+
+        pub fn isTransformFeedback(self: *Ctx, f: ?*WebGLTransformFeedback, exec: *Execution) !bool {
+            return feedback.is(try st(self, exec), f);
+        }
+
+        pub fn bindTransformFeedback(self: *Ctx, target: u32, f: ?*WebGLTransformFeedback, exec: *Execution) !void {
+            feedback.bind(try st(self, exec), target, f);
+        }
+
+        pub fn beginTransformFeedback(self: *Ctx, mode: u32, exec: *Execution) !void {
+            feedback.begin(try st(self, exec), mode);
+        }
+
+        pub fn endTransformFeedback(self: *Ctx, exec: *Execution) !void {
+            feedback.end(try st(self, exec));
+        }
+
+        pub fn pauseTransformFeedback(self: *Ctx, exec: *Execution) !void {
+            feedback.pause(try st(self, exec));
+        }
+
+        pub fn resumeTransformFeedback(self: *Ctx, exec: *Execution) !void {
+            feedback.unpause(try st(self, exec));
+        }
+
+        pub fn transformFeedbackVaryings(self: *Ctx, p: *WebGLProgram, names: []const []const u8, mode: u32, exec: *Execution) !void {
+            try program.transformFeedbackVaryings(try st(self, exec), p, names, mode);
+        }
+
+        pub fn getTransformFeedbackVarying(self: *Ctx, p: *WebGLProgram, index: u32, exec: *Execution) !?*WebGLActiveInfo {
+            return program.getTransformFeedbackVarying(try st(self, exec), p, index);
+        }
+
         // == Shaders and programs ==
 
-        pub fn createShader(self: *Ctx, type_: u32, frame: *Frame) !?*WebGLShader {
-            return program.createShader(try st(self, frame), type_);
+        pub fn createShader(self: *Ctx, type_: u32, exec: *Execution) !?*WebGLShader {
+            return program.createShader(try st(self, exec), type_);
         }
 
-        pub fn shaderSource(self: *Ctx, shader: *WebGLShader, source: []const u8, frame: *Frame) !void {
-            try program.shaderSource(try st(self, frame), shader, source);
+        pub fn shaderSource(self: *Ctx, shader: *WebGLShader, source: []const u8, exec: *Execution) !void {
+            try program.shaderSource(try st(self, exec), shader, source);
         }
 
-        pub fn compileShader(self: *Ctx, shader: *WebGLShader, frame: *Frame) !void {
-            try program.compileShader(try st(self, frame), shader);
+        pub fn compileShader(self: *Ctx, shader: *WebGLShader, exec: *Execution) !void {
+            try program.compileShader(try st(self, exec), shader);
         }
 
-        pub fn getShaderParameter(self: *Ctx, shader: *WebGLShader, pname: u32, frame: *Frame) !?ObjectParameter {
-            const v = program.getShaderParameter(try st(self, frame), shader, pname) orelse return null;
+        pub fn getShaderParameter(self: *Ctx, shader: *WebGLShader, pname: u32, exec: *Execution) !?ObjectParameter {
+            const v = program.getShaderParameter(try st(self, exec), shader, pname) orelse return null;
             return switch (v) {
                 .int => |i| .{ .int = i },
                 .bool => |b| .{ .bool = b },
             };
         }
 
-        pub fn getShaderInfoLog(self: *Ctx, shader: *WebGLShader, frame: *Frame) !?[]const u8 {
-            return program.getShaderInfoLog(try st(self, frame), shader);
+        pub fn getShaderInfoLog(self: *Ctx, shader: *WebGLShader, exec: *Execution) !?[]const u8 {
+            return program.getShaderInfoLog(try st(self, exec), shader);
         }
 
-        pub fn getShaderSource(self: *Ctx, shader: *WebGLShader, frame: *Frame) !?[]const u8 {
-            return program.getShaderSource(try st(self, frame), shader);
+        pub fn getShaderSource(self: *Ctx, shader: *WebGLShader, exec: *Execution) !?[]const u8 {
+            return program.getShaderSource(try st(self, exec), shader);
         }
 
-        pub fn deleteShader(self: *Ctx, shader: ?*WebGLShader, frame: *Frame) !void {
-            program.deleteShader(try st(self, frame), shader);
+        pub fn deleteShader(self: *Ctx, shader: ?*WebGLShader, exec: *Execution) !void {
+            program.deleteShader(try st(self, exec), shader);
         }
 
-        pub fn isShader(self: *Ctx, shader: ?*WebGLShader, frame: *Frame) !bool {
-            return program.isShader(try st(self, frame), shader);
+        pub fn isShader(self: *Ctx, shader: ?*WebGLShader, exec: *Execution) !bool {
+            return program.isShader(try st(self, exec), shader);
         }
 
         /// Desktop GPUs: IEEE single precision for every float precision,
         /// 32-bit ints for every int one.
-        pub fn getShaderPrecisionFormat(self: *Ctx, shader_type: u32, precision_type: u32, frame: *Frame) !?*WebGLShaderPrecisionFormat {
-            const s = try st(self, frame);
+        pub fn getShaderPrecisionFormat(self: *Ctx, shader_type: u32, precision_type: u32, exec: *Execution) !?*WebGLShaderPrecisionFormat {
+            const s = try st(self, exec);
             if (shader_type != gl.VERTEX_SHADER and shader_type != gl.FRAGMENT_SHADER) {
                 s.setError(gl.INVALID_ENUM);
                 return null;
@@ -864,86 +1013,86 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
                     return null;
                 },
             };
-            return try frame._factory.create(format);
+            return try exec._factory.create(format);
         }
 
-        pub fn createProgram(self: *Ctx, frame: *Frame) !*WebGLProgram {
-            return program.createProgram(try st(self, frame));
+        pub fn createProgram(self: *Ctx, exec: *Execution) !*WebGLProgram {
+            return program.createProgram(try st(self, exec));
         }
 
-        pub fn deleteProgram(self: *Ctx, p: ?*WebGLProgram, frame: *Frame) !void {
-            program.deleteProgram(try st(self, frame), p);
+        pub fn deleteProgram(self: *Ctx, p: ?*WebGLProgram, exec: *Execution) !void {
+            program.deleteProgram(try st(self, exec), p);
         }
 
-        pub fn isProgram(self: *Ctx, p: ?*WebGLProgram, frame: *Frame) !bool {
-            return program.isProgram(try st(self, frame), p);
+        pub fn isProgram(self: *Ctx, p: ?*WebGLProgram, exec: *Execution) !bool {
+            return program.isProgram(try st(self, exec), p);
         }
 
-        pub fn attachShader(self: *Ctx, p: *WebGLProgram, shader: *WebGLShader, frame: *Frame) !void {
-            program.attachShader(try st(self, frame), p, shader);
+        pub fn attachShader(self: *Ctx, p: *WebGLProgram, shader: *WebGLShader, exec: *Execution) !void {
+            program.attachShader(try st(self, exec), p, shader);
         }
 
-        pub fn detachShader(self: *Ctx, p: *WebGLProgram, shader: *WebGLShader, frame: *Frame) !void {
-            program.detachShader(try st(self, frame), p, shader);
+        pub fn detachShader(self: *Ctx, p: *WebGLProgram, shader: *WebGLShader, exec: *Execution) !void {
+            program.detachShader(try st(self, exec), p, shader);
         }
 
-        pub fn getAttachedShaders(self: *Ctx, p: *WebGLProgram, frame: *Frame) !?[]const *WebGLShader {
-            const shaders = program.getAttachedShaders(try st(self, frame), p) orelse return null;
+        pub fn getAttachedShaders(self: *Ctx, p: *WebGLProgram, exec: *Execution) !?[]const *WebGLShader {
+            const shaders = program.getAttachedShaders(try st(self, exec), p) orelse return null;
             var out: std.ArrayList(*WebGLShader) = .empty;
-            for (shaders) |maybe| if (maybe) |sh| try out.append(frame.call_arena, sh);
+            for (shaders) |maybe| if (maybe) |sh| try out.append(exec.call_arena, sh);
             return out.items;
         }
 
-        pub fn bindAttribLocation(self: *Ctx, p: *WebGLProgram, index: u32, name: []const u8, frame: *Frame) !void {
-            try program.bindAttribLocation(try st(self, frame), p, index, name);
+        pub fn bindAttribLocation(self: *Ctx, p: *WebGLProgram, index: u32, name: []const u8, exec: *Execution) !void {
+            try program.bindAttribLocation(try st(self, exec), p, index, name);
         }
 
-        pub fn linkProgram(self: *Ctx, p: *WebGLProgram, frame: *Frame) !void {
-            try program.linkProgram(try st(self, frame), p);
+        pub fn linkProgram(self: *Ctx, p: *WebGLProgram, exec: *Execution) !void {
+            try program.linkProgram(try st(self, exec), p);
         }
 
-        pub fn useProgram(self: *Ctx, p: ?*WebGLProgram, frame: *Frame) !void {
-            program.useProgram(try st(self, frame), p);
+        pub fn useProgram(self: *Ctx, p: ?*WebGLProgram, exec: *Execution) !void {
+            program.useProgram(try st(self, exec), p);
         }
 
-        pub fn validateProgram(self: *Ctx, p: *WebGLProgram, frame: *Frame) !void {
-            program.validateProgram(try st(self, frame), p);
+        pub fn validateProgram(self: *Ctx, p: *WebGLProgram, exec: *Execution) !void {
+            program.validateProgram(try st(self, exec), p);
         }
 
-        pub fn getProgramParameter(self: *Ctx, p: *WebGLProgram, pname: u32, frame: *Frame) !?ObjectParameter {
-            const v = program.getProgramParameter(try st(self, frame), p, pname) orelse return null;
+        pub fn getProgramParameter(self: *Ctx, p: *WebGLProgram, pname: u32, exec: *Execution) !?ObjectParameter {
+            const v = program.getProgramParameter(try st(self, exec), p, pname) orelse return null;
             return switch (v) {
                 .int => |i| .{ .int = i },
                 .bool => |b| .{ .bool = b },
             };
         }
 
-        pub fn getProgramInfoLog(self: *Ctx, p: *WebGLProgram, frame: *Frame) !?[]const u8 {
-            return program.getProgramInfoLog(try st(self, frame), p);
+        pub fn getProgramInfoLog(self: *Ctx, p: *WebGLProgram, exec: *Execution) !?[]const u8 {
+            return program.getProgramInfoLog(try st(self, exec), p);
         }
 
-        pub fn getAttribLocation(self: *Ctx, p: *WebGLProgram, name: []const u8, frame: *Frame) !i32 {
-            return program.getAttribLocation(try st(self, frame), p, name);
+        pub fn getAttribLocation(self: *Ctx, p: *WebGLProgram, name: []const u8, exec: *Execution) !i32 {
+            return program.getAttribLocation(try st(self, exec), p, name);
         }
 
-        pub fn getFragDataLocation(self: *Ctx, p: *WebGLProgram, name: []const u8, frame: *Frame) !i32 {
-            return program.getFragDataLocation(try st(self, frame), p, name);
+        pub fn getFragDataLocation(self: *Ctx, p: *WebGLProgram, name: []const u8, exec: *Execution) !i32 {
+            return program.getFragDataLocation(try st(self, exec), p, name);
         }
 
-        pub fn getUniformLocation(self: *Ctx, p: *WebGLProgram, name: []const u8, frame: *Frame) !?*WebGLUniformLocation {
-            return program.getUniformLocation(try st(self, frame), p, name);
+        pub fn getUniformLocation(self: *Ctx, p: *WebGLProgram, name: []const u8, exec: *Execution) !?*WebGLUniformLocation {
+            return program.getUniformLocation(try st(self, exec), p, name);
         }
 
-        pub fn getActiveAttrib(self: *Ctx, p: *WebGLProgram, index: u32, frame: *Frame) !?*WebGLActiveInfo {
-            return program.getActiveAttrib(try st(self, frame), p, index);
+        pub fn getActiveAttrib(self: *Ctx, p: *WebGLProgram, index: u32, exec: *Execution) !?*WebGLActiveInfo {
+            return program.getActiveAttrib(try st(self, exec), p, index);
         }
 
-        pub fn getActiveUniform(self: *Ctx, p: *WebGLProgram, index: u32, frame: *Frame) !?*WebGLActiveInfo {
-            return program.getActiveUniform(try st(self, frame), p, index);
+        pub fn getActiveUniform(self: *Ctx, p: *WebGLProgram, index: u32, exec: *Execution) !?*WebGLActiveInfo {
+            return program.getActiveUniform(try st(self, exec), p, index);
         }
 
-        pub fn getUniform(self: *Ctx, p: *WebGLProgram, location: *WebGLUniformLocation, frame: *Frame) !?UniformResult {
-            const v = (try program.getUniform(try st(self, frame), frame.call_arena, p, location)) orelse return null;
+        pub fn getUniform(self: *Ctx, p: *WebGLProgram, location: *WebGLUniformLocation, exec: *Execution) !?UniformResult {
+            const v = (try program.getUniform(try st(self, exec), exec.call_arena, p, location)) orelse return null;
             return switch (v) {
                 .float => |f| .{ .float = f },
                 .int => |i| .{ .int = i },
@@ -967,22 +1116,48 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             bools: []const bool,
         };
 
-        pub fn getUniformBlockIndex(_: *const Ctx, _: *WebGLProgram, _: []const u8) u32 {
-            return gl.INVALID_INDEX;
+        pub fn getUniformBlockIndex(self: *Ctx, p: *WebGLProgram, name: []const u8, exec: *Execution) !u32 {
+            return program.getUniformBlockIndex(try st(self, exec), p, name);
+        }
+
+        pub fn getActiveUniformBlockName(self: *Ctx, p: *WebGLProgram, index: u32, exec: *Execution) !?[]const u8 {
+            return program.getActiveUniformBlockName(try st(self, exec), p, index);
+        }
+
+        pub fn uniformBlockBinding(self: *Ctx, p: *WebGLProgram, index: u32, binding: u32, exec: *Execution) !void {
+            program.uniformBlockBinding(try st(self, exec), p, index, binding);
+        }
+
+        pub const BlockResult = union(enum) { int: i64, bool: bool, u32s: js.TypedArray(u32) };
+
+        pub fn getActiveUniformBlockParameter(self: *Ctx, p: *WebGLProgram, index: u32, pname: u32, exec: *Execution) !?BlockResult {
+            return switch ((try program.getActiveUniformBlockParameter(try st(self, exec), exec.call_arena, p, index, pname)) orelse return null) {
+                .int => |i| .{ .int = i },
+                .bool => |b| .{ .bool = b },
+                .indices => |a| .{ .u32s = .{ .values = a } },
+            };
+        }
+
+        pub fn getUniformIndices(self: *Ctx, p: *WebGLProgram, names: []const []const u8, exec: *Execution) !?[]const u32 {
+            return program.getUniformIndices(try st(self, exec), exec.call_arena, p, names);
+        }
+
+        pub fn getActiveUniforms(self: *Ctx, p: *WebGLProgram, indices: []const u32, pname: u32, exec: *Execution) !?program.UniformProperties {
+            return program.getActiveUniforms(try st(self, exec), exec.call_arena, p, indices, pname);
         }
 
         // == Uniforms ==
 
-        fn uniformf(self: *Ctx, loc: ?*WebGLUniformLocation, values: []const f32, frame: *Frame) !void {
-            program.setUniform(try st(self, frame), loc, .float, @intCast(values.len), .{ .f32s = values }, false);
+        fn uniformf(self: *Ctx, loc: ?*WebGLUniformLocation, values: []const f32, exec: *Execution) !void {
+            program.setUniform(try st(self, exec), loc, .float, @intCast(values.len), .{ .f32s = values }, false);
         }
 
-        fn uniformi(self: *Ctx, loc: ?*WebGLUniformLocation, values: []const i32, frame: *Frame) !void {
-            program.setUniform(try st(self, frame), loc, .int, @intCast(values.len), .{ .i32s = values }, false);
+        fn uniformi(self: *Ctx, loc: ?*WebGLUniformLocation, values: []const i32, exec: *Execution) !void {
+            program.setUniform(try st(self, exec), loc, .int, @intCast(values.len), .{ .i32s = values }, false);
         }
 
-        fn uniformui(self: *Ctx, loc: ?*WebGLUniformLocation, values: []const u32, frame: *Frame) !void {
-            program.setUniform(try st(self, frame), loc, .uint, @intCast(values.len), .{ .u32s = values }, false);
+        fn uniformui(self: *Ctx, loc: ?*WebGLUniformLocation, values: []const u32, exec: *Execution) !void {
+            program.setUniform(try st(self, exec), loc, .uint, @intCast(values.len), .{ .u32s = values }, false);
         }
 
         /// The [srcOffset, srcOffset + srcLength) part of a uniform*v array.
@@ -1002,8 +1177,8 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             return rest[0..len];
         }
 
-        fn uniformv(self: *Ctx, comptime T: type, kind: program.Kind, comps: u32, loc: ?*WebGLUniformLocation, values: []const T, src_offset: ?u32, src_length: ?u32, transpose: bool, frame: *Frame) !void {
-            const s = try st(self, frame);
+        fn uniformv(self: *Ctx, comptime T: type, kind: program.Kind, comps: u32, loc: ?*WebGLUniformLocation, values: []const T, src_offset: ?u32, src_length: ?u32, transpose: bool, exec: *Execution) !void {
+            const s = try st(self, exec);
             const data = part(T, s, values, src_offset, src_length) orelse return;
             const v: program.Values = switch (T) {
                 f32 => .{ .f32s = data },
@@ -1014,142 +1189,142 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             program.setUniform(s, loc, kind, comps, v, transpose);
         }
 
-        pub fn uniform1f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, frame: *Frame) !void {
-            try uniformf(self, loc, &.{x}, frame);
+        pub fn uniform1f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, exec: *Execution) !void {
+            try uniformf(self, loc, &.{x}, exec);
         }
-        pub fn uniform2f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, y: f32, frame: *Frame) !void {
-            try uniformf(self, loc, &.{ x, y }, frame);
+        pub fn uniform2f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, y: f32, exec: *Execution) !void {
+            try uniformf(self, loc, &.{ x, y }, exec);
         }
-        pub fn uniform3f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, y: f32, z: f32, frame: *Frame) !void {
-            try uniformf(self, loc, &.{ x, y, z }, frame);
+        pub fn uniform3f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, y: f32, z: f32, exec: *Execution) !void {
+            try uniformf(self, loc, &.{ x, y, z }, exec);
         }
-        pub fn uniform4f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, y: f32, z: f32, w: f32, frame: *Frame) !void {
-            try uniformf(self, loc, &.{ x, y, z, w }, frame);
+        pub fn uniform4f(self: *Ctx, loc: ?*WebGLUniformLocation, x: f32, y: f32, z: f32, w: f32, exec: *Execution) !void {
+            try uniformf(self, loc, &.{ x, y, z, w }, exec);
         }
-        pub fn uniform1i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, frame: *Frame) !void {
-            try uniformi(self, loc, &.{x}, frame);
+        pub fn uniform1i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, exec: *Execution) !void {
+            try uniformi(self, loc, &.{x}, exec);
         }
-        pub fn uniform2i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, y: i32, frame: *Frame) !void {
-            try uniformi(self, loc, &.{ x, y }, frame);
+        pub fn uniform2i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, y: i32, exec: *Execution) !void {
+            try uniformi(self, loc, &.{ x, y }, exec);
         }
-        pub fn uniform3i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, y: i32, z: i32, frame: *Frame) !void {
-            try uniformi(self, loc, &.{ x, y, z }, frame);
+        pub fn uniform3i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, y: i32, z: i32, exec: *Execution) !void {
+            try uniformi(self, loc, &.{ x, y, z }, exec);
         }
-        pub fn uniform4i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, y: i32, z: i32, w: i32, frame: *Frame) !void {
-            try uniformi(self, loc, &.{ x, y, z, w }, frame);
+        pub fn uniform4i(self: *Ctx, loc: ?*WebGLUniformLocation, x: i32, y: i32, z: i32, w: i32, exec: *Execution) !void {
+            try uniformi(self, loc, &.{ x, y, z, w }, exec);
         }
-        pub fn uniform1ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, frame: *Frame) !void {
-            try uniformui(self, loc, &.{x}, frame);
+        pub fn uniform1ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, exec: *Execution) !void {
+            try uniformui(self, loc, &.{x}, exec);
         }
-        pub fn uniform2ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, y: u32, frame: *Frame) !void {
-            try uniformui(self, loc, &.{ x, y }, frame);
+        pub fn uniform2ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, y: u32, exec: *Execution) !void {
+            try uniformui(self, loc, &.{ x, y }, exec);
         }
-        pub fn uniform3ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, y: u32, z: u32, frame: *Frame) !void {
-            try uniformui(self, loc, &.{ x, y, z }, frame);
+        pub fn uniform3ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, y: u32, z: u32, exec: *Execution) !void {
+            try uniformui(self, loc, &.{ x, y, z }, exec);
         }
-        pub fn uniform4ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, y: u32, z: u32, w: u32, frame: *Frame) !void {
-            try uniformui(self, loc, &.{ x, y, z, w }, frame);
-        }
-
-        pub fn uniform1fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .float, 1, loc, v, o, l, false, frame);
-        }
-        pub fn uniform2fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .float, 2, loc, v, o, l, false, frame);
-        }
-        pub fn uniform3fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .float, 3, loc, v, o, l, false, frame);
-        }
-        pub fn uniform4fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .float, 4, loc, v, o, l, false, frame);
-        }
-        pub fn uniform1iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, i32, .int, 1, loc, v, o, l, false, frame);
-        }
-        pub fn uniform2iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, i32, .int, 2, loc, v, o, l, false, frame);
-        }
-        pub fn uniform3iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, i32, .int, 3, loc, v, o, l, false, frame);
-        }
-        pub fn uniform4iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, i32, .int, 4, loc, v, o, l, false, frame);
-        }
-        pub fn uniform1uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, u32, .uint, 1, loc, v, o, l, false, frame);
-        }
-        pub fn uniform2uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, u32, .uint, 2, loc, v, o, l, false, frame);
-        }
-        pub fn uniform3uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, u32, .uint, 3, loc, v, o, l, false, frame);
-        }
-        pub fn uniform4uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, u32, .uint, 4, loc, v, o, l, false, frame);
+        pub fn uniform4ui(self: *Ctx, loc: ?*WebGLUniformLocation, x: u32, y: u32, z: u32, w: u32, exec: *Execution) !void {
+            try uniformui(self, loc, &.{ x, y, z, w }, exec);
         }
 
-        pub fn uniformMatrix2fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 4, loc, v, o, l, t, frame);
+        pub fn uniform1fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .float, 1, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix3fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 9, loc, v, o, l, t, frame);
+        pub fn uniform2fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .float, 2, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix4fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 16, loc, v, o, l, t, frame);
+        pub fn uniform3fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .float, 3, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix2x3fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 6, loc, v, o, l, t, frame);
+        pub fn uniform4fv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .float, 4, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix2x4fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 8, loc, v, o, l, t, frame);
+        pub fn uniform1iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, i32, .int, 1, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix3x2fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 6, loc, v, o, l, t, frame);
+        pub fn uniform2iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, i32, .int, 2, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix3x4fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 12, loc, v, o, l, t, frame);
+        pub fn uniform3iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, i32, .int, 3, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix4x2fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 8, loc, v, o, l, t, frame);
+        pub fn uniform4iv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const i32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, i32, .int, 4, loc, v, o, l, false, exec);
         }
-        pub fn uniformMatrix4x3fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, frame: *Frame) !void {
-            try uniformv(self, f32, .matrix, 12, loc, v, o, l, t, frame);
+        pub fn uniform1uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, u32, .uint, 1, loc, v, o, l, false, exec);
+        }
+        pub fn uniform2uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, u32, .uint, 2, loc, v, o, l, false, exec);
+        }
+        pub fn uniform3uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, u32, .uint, 3, loc, v, o, l, false, exec);
+        }
+        pub fn uniform4uiv(self: *Ctx, loc: ?*WebGLUniformLocation, v: []const u32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, u32, .uint, 4, loc, v, o, l, false, exec);
+        }
+
+        pub fn uniformMatrix2fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 4, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix3fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 9, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix4fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 16, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix2x3fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 6, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix2x4fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 8, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix3x2fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 6, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix3x4fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 12, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix4x2fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 8, loc, v, o, l, t, exec);
+        }
+        pub fn uniformMatrix4x3fv(self: *Ctx, loc: ?*WebGLUniformLocation, t: bool, v: []const f32, o: ?u32, l: ?u32, exec: *Execution) !void {
+            try uniformv(self, f32, .matrix, 12, loc, v, o, l, t, exec);
         }
 
         // == Textures ==
 
-        pub fn createTexture(self: *Ctx, frame: *Frame) !*WebGLTexture {
-            return texture.createTexture(try st(self, frame));
+        pub fn createTexture(self: *Ctx, exec: *Execution) !*WebGLTexture {
+            return texture.createTexture(try st(self, exec));
         }
 
-        pub fn deleteTexture(self: *Ctx, t: ?*WebGLTexture, frame: *Frame) !void {
-            texture.deleteTexture(try st(self, frame), t);
+        pub fn deleteTexture(self: *Ctx, t: ?*WebGLTexture, exec: *Execution) !void {
+            texture.deleteTexture(try st(self, exec), t);
         }
 
-        pub fn isTexture(self: *Ctx, t: ?*WebGLTexture, frame: *Frame) !bool {
-            return texture.isTexture(try st(self, frame), t);
+        pub fn isTexture(self: *Ctx, t: ?*WebGLTexture, exec: *Execution) !bool {
+            return texture.isTexture(try st(self, exec), t);
         }
 
-        pub fn bindTexture(self: *Ctx, target: u32, t: ?*WebGLTexture, frame: *Frame) !void {
-            texture.bindTexture(try st(self, frame), target, t);
+        pub fn bindTexture(self: *Ctx, target: u32, t: ?*WebGLTexture, exec: *Execution) !void {
+            texture.bindTexture(try st(self, exec), target, t);
         }
 
-        pub fn activeTexture(self: *Ctx, unit: u32, frame: *Frame) !void {
-            texture.activeTexture(try st(self, frame), unit);
+        pub fn activeTexture(self: *Ctx, unit: u32, exec: *Execution) !void {
+            texture.activeTexture(try st(self, exec), unit);
         }
 
-        pub fn texParameteri(self: *Ctx, target: u32, pname: u32, param: i32, frame: *Frame) !void {
-            texture.texParameter(try st(self, frame), target, pname, .{ .int = param });
+        pub fn texParameteri(self: *Ctx, target: u32, pname: u32, param: i32, exec: *Execution) !void {
+            texture.texParameter(try st(self, exec), target, pname, .{ .int = param });
         }
 
-        pub fn texParameterf(self: *Ctx, target: u32, pname: u32, param: f32, frame: *Frame) !void {
-            texture.texParameter(try st(self, frame), target, pname, .{ .float = param });
+        pub fn texParameterf(self: *Ctx, target: u32, pname: u32, param: f32, exec: *Execution) !void {
+            texture.texParameter(try st(self, exec), target, pname, .{ .float = param });
         }
 
         pub const TexParameterResult = union(enum) { int: i64, float: f32, bool: bool };
 
-        pub fn getTexParameter(self: *Ctx, target: u32, pname: u32, frame: *Frame) !?TexParameterResult {
-            const v = texture.getTexParameter(try st(self, frame), target, pname) orelse return null;
+        pub fn getTexParameter(self: *Ctx, target: u32, pname: u32, exec: *Execution) !?TexParameterResult {
+            const v = texture.getTexParameter(try st(self, exec), target, pname) orelse return null;
             return switch (v) {
                 .int => |i| .{ .int = i },
                 .float => |f| .{ .float = f },
@@ -1157,8 +1332,42 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             };
         }
 
-        pub fn generateMipmap(self: *Ctx, target: u32, frame: *Frame) !void {
-            try texture.generateMipmap(try st(self, frame), target);
+        // == Samplers ==
+
+        pub fn createSampler(self: *Ctx, exec: *Execution) !*WebGLSampler {
+            return exec._factory.create(WebGLSampler{ ._owner = try st(self, exec) });
+        }
+
+        pub fn deleteSampler(self: *Ctx, sampler: ?*WebGLSampler, exec: *Execution) !void {
+            texture.deleteSampler(try st(self, exec), sampler);
+        }
+
+        pub fn isSampler(self: *Ctx, sampler: ?*WebGLSampler, exec: *Execution) !bool {
+            return texture.isSampler(try st(self, exec), sampler);
+        }
+
+        pub fn bindSampler(self: *Ctx, unit: u32, sampler: ?*WebGLSampler, exec: *Execution) !void {
+            texture.bindSampler(try st(self, exec), unit, sampler);
+        }
+
+        pub fn samplerParameteri(self: *Ctx, sampler: *WebGLSampler, pname: u32, param: i32, exec: *Execution) !void {
+            texture.samplerParameter(try st(self, exec), sampler, pname, .{ .int = param });
+        }
+
+        pub fn samplerParameterf(self: *Ctx, sampler: *WebGLSampler, pname: u32, param: f32, exec: *Execution) !void {
+            texture.samplerParameter(try st(self, exec), sampler, pname, .{ .float = param });
+        }
+
+        pub fn getSamplerParameter(self: *Ctx, sampler: *WebGLSampler, pname: u32, exec: *Execution) !?TexParameterResult {
+            return switch (texture.getSamplerParameter(try st(self, exec), sampler, pname) orelse return null) {
+                .int => |i| .{ .int = i },
+                .float => |f| .{ .float = f },
+                .bool => |b| .{ .bool = b },
+            };
+        }
+
+        pub fn generateMipmap(self: *Ctx, target: u32, exec: *Execution) !void {
+            try texture.generateMipmap(try st(self, exec), target);
         }
 
         /// ArrayBufferView pixels (or null) from element `src_offset`.
@@ -1176,215 +1385,240 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
         const DomPixels = struct { w: u32, h: u32, pixels: texture.Pixels };
 
         /// A DOM source's pixels, as tight top-down RGBA8.
-        fn domPixels(s: *const State, value: js.Value, frame: *Frame) !DomPixels {
+        fn domPixels(s: *const State, value: js.Value, exec: *Execution) !?DomPixels {
             if (!value.isObject()) return error.InvalidArgument;
-            switch (try value.toZig(TexSource)) {
-                .canvas => |canvas| {
-                    // A premultiplying upload from a premultiplied canvas
-                    // takes its colors as they are (Chrome: no round trip).
-                    const want = s.pixel.unpack.premultiply;
-                    if (canvas._cached) |cached| switch (cached) {
-                        .webgl => |ctx| return canvasPixels(&ctx._gl, try ctx.drawingBuffer(frame.call_arena), want),
-                        .webgl2 => |ctx| return canvasPixels(&ctx._gl, try ctx.drawingBuffer(frame.call_arena), want),
-                        else => {},
-                    };
-                    // A 2D canvas: its pixels aren't available here (yet).
-                    return blank(canvas.getWidth(), canvas.getHeight(), frame);
+            const source = value.toZig(TexSource) catch return error.InvalidArgument;
+            const arena = exec.local_arena;
+            const b: image_codec.Bitmap = switch (source) {
+                .canvas => |c| blk: {
+                    if (c.isTainted()) return taintedSource("canvas", exec);
+                    break :blk try c.contents(arena);
                 },
-                .other => |v| {
-                    const obj = v.toObject();
-                    const data = try obj.get("data");
-                    const w = try sizeProp(obj, "naturalWidth", "width");
-                    const h = try sizeProp(obj, "naturalHeight", "height");
-                    if (data.isUint8ClampedArray()) {
-                        const bytes = (try data.toZig(js.AllowSharedBufferSource)).bytes;
-                        if (bytes.len >= @as(usize, w) * h * 4) {
-                            return .{ .w = w, .h = h, .pixels = .{ .bytes = bytes, .view_type = gl.UNSIGNED_BYTE, .tight = true } };
-                        }
-                    }
-                    // Images, videos, bitmaps: not decoded, transparent.
-                    return blank(w, h, frame);
+                .offscreen_canvas => |c| blk: {
+                    if (c.isTainted()) return taintedSource("canvas", exec);
+                    break :blk try c.contents(arena);
                 },
-            }
+                .image_bitmap => |i| blk: {
+                    if (i._closed) return null;
+                    if (i._tainted) return taintedSource("ImageBitmap", exec);
+                    break :blk i.contents();
+                },
+                .image_data => |d| .{ .width = d._width, .height = d._height, .pixels = try d.bytes(exec.js.local.?, arena), .premultiplied = false },
+                .image => |img| blk: {
+                    if (img.isTainted()) return taintedSource("image element", exec);
+                    // Its own colors, unless premultiplied ones are asked for.
+                    if (!s.pixel.unpack.premultiply) if (img._resource) |r| if (try r.straight(arena)) |b| break :blk b;
+                    break :blk (try img.contents(exec)) orelse .{ .width = img.getNaturalWidth(), .height = img.getNaturalHeight(), .pixels = &.{} };
+                },
+                .video => .{ .width = 0, .height = 0, .pixels = &.{} },
+            };
+            if (b.pixels.len == 0) return try blank(b.width, b.height, exec);
+            // An ImageBitmap was given its premultiplication when made.
+            const as_is = source == .image_bitmap;
+            const want = if (as_is) b.premultiplied else s.pixel.unpack.premultiply;
+            // A premultiplying upload from a premultiplied source takes its
+            // colors as they are (Chrome: no round trip).
+            const raw = want and b.premultiplied;
+            return .{ .w = b.width, .h = b.height, .pixels = .{
+                .bytes = try b.as(arena, raw),
+                .view_type = gl.UNSIGNED_BYTE,
+                .tight = true,
+                .premultiplied = raw,
+                .as_is = as_is,
+            } };
         }
 
-        fn sizeProp(obj: js.Object, first: []const u8, second: []const u8) !u32 {
-            const a = try obj.get(first);
-            if (a.isNumber()) return a.toZig(u32) catch 0;
-            const b = try obj.get(second);
-            if (b.isNumber()) return b.toZig(u32) catch 0;
-            return 0;
+        fn taintedSource(comptime what: []const u8, exec: *Execution) anyerror {
+            return exec.js.fail(error.SecurityError, "Failed to execute 'texImage2D' on '" ++ (if (version == 1) "WebGLRenderingContext" else "WebGL2RenderingContext") ++ "': " ++
+                (if (comptime std.mem.eql(u8, what, "canvas")) "Tainted canvases may not be loaded." else "The " ++ what ++ " contains cross-origin data, and may not be loaded."), .{});
         }
 
-        fn canvasPixels(src: *const State, b: DrawingBuffer, premultiply: bool) DomPixels {
-            const raw = premultiply and src.initialized and src.attrs.alpha and src.attrs.premultipliedAlpha;
-            // drawingBuffer allocated the pixels in the call arena.
-            if (raw) src.readDrawingBufferAs(@constCast(b.pixels), true);
-            return .{ .w = b.width, .h = b.height, .pixels = .{ .bytes = b.pixels, .view_type = gl.UNSIGNED_BYTE, .tight = true, .premultiplied = raw } };
-        }
-
-        fn blank(w: u32, h: u32, frame: *Frame) !DomPixels {
-            const bytes = try frame.call_arena.alloc(u8, @as(usize, w) * h * 4);
+        fn blank(w: u32, h: u32, exec: *Execution) !DomPixels {
+            const bytes = try exec.local_arena.alloc(u8, @as(usize, w) * h * 4);
             @memset(bytes, 0);
             return .{ .w = w, .h = h, .pixels = .{ .bytes = bytes, .view_type = gl.UNSIGNED_BYTE, .tight = true } };
         }
 
-        /// pixels: an ArrayBufferView, null, or (WebGL 2) a DOM source.
-        fn uploadPixels(s: *State, pixels: ?js.Value, src_offset: ?u32, frame: *Frame) !?texture.Pixels {
-            if (pixels) |p| {
-                if (p.isNumber()) {
-                    // From a pixel unpack buffer: not supported.
+        /// pixels: an ArrayBufferView, null, or (WebGL 2) a DOM source or an
+        /// offset in the pixel unpack buffer.
+        fn uploadPixels(s: *State, pixels: ?js.Value, src_offset: ?u32, type_: u32, exec: *Execution) !?texture.Pixels {
+            if (version == 2) {
+                const is_offset = if (pixels) |p| p.isNumber() else false;
+                if (is_offset != (s.pixel_unpack_buffer != null)) {
                     s.setError(gl.INVALID_OPERATION);
                     return null;
                 }
-                if (version == 2 and p.isObject() and !p.isArrayBufferView()) return (try domPixels(s, p, frame)).pixels;
+                if (is_offset) {
+                    const offset = try pixels.?.toZig(i64);
+                    if (offset < 0) {
+                        s.setError(gl.INVALID_VALUE);
+                        return null;
+                    }
+                    const data = s.pixel_unpack_buffer.?._data;
+                    if (offset > data.len or !aligned(offset, type_)) {
+                        s.setError(gl.INVALID_OPERATION);
+                        return null;
+                    }
+                    return .{ .bytes = data[@intCast(offset)..], .view_type = 0, .from_buffer = true };
+                }
+            }
+            if (pixels) |p| {
+                if (version == 2 and p.isObject() and !p.isArrayBufferView()) return if (try domPixels(s, p, exec)) |dom| dom.pixels else null;
             }
             return viewPixels(s, pixels, src_offset);
         }
 
         /// texImage2D(target, level, internalformat, format, type, source)
         /// texImage2D(target, level, internalformat, width, height, border, format, type, pixels[, srcOffset])
-        pub fn texImage2D(self: *Ctx, target: u32, level: i32, internalformat: i32, a: js.Value, b: js.Value, c: js.Value, format_: ?u32, type__: ?u32, pixels: ?js.Value, src_offset: ?u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn texImage2D(self: *Ctx, target: u32, level: i32, internalformat: i32, a: js.Value, b: js.Value, c: js.Value, format_: ?u32, type__: ?u32, pixels: ?js.Value, src_offset: ?u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             const ifmt: u32 = @bitCast(internalformat);
             if (!c.isNumber()) {
                 // The 6-argument form.
-                const dom = try domPixels(s, c, frame);
+                if (s.pixel_unpack_buffer != null) return s.setError(gl.INVALID_OPERATION);
+                const dom = (try domPixels(s, c, exec)) orelse return;
                 try texture.texImage(s, target, level, ifmt, @intCast(dom.w), @intCast(dom.h), 1, 0, try a.toZig(u32), try b.toZig(u32), dom.pixels);
                 return;
             }
             const format = format_ orelse return error.InvalidArgument;
             const type_ = type__ orelse return error.InvalidArgument;
-            const px = (try uploadPixels(s, pixels, src_offset, frame)) orelse return;
+            const px = (try uploadPixels(s, pixels, src_offset, type_, exec)) orelse return;
             try texture.texImage(s, target, level, ifmt, try a.toZig(i32), try b.toZig(i32), 1, try c.toZig(i32), format, type_, px);
         }
 
         /// texSubImage2D(target, level, x, y, format, type, source)
         /// texSubImage2D(target, level, x, y, width, height, format, type, pixels[, srcOffset])
-        pub fn texSubImage2D(self: *Ctx, target: u32, level: i32, x: i32, y: i32, a: js.Value, b: js.Value, c: js.Value, type__: ?u32, pixels: ?js.Value, src_offset: ?u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn texSubImage2D(self: *Ctx, target: u32, level: i32, x: i32, y: i32, a: js.Value, b: js.Value, c: js.Value, type__: ?u32, pixels: ?js.Value, src_offset: ?u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (!c.isNumber()) {
-                const dom = try domPixels(s, c, frame);
+                if (s.pixel_unpack_buffer != null) return s.setError(gl.INVALID_OPERATION);
+                const dom = (try domPixels(s, c, exec)) orelse return;
                 texture.texSubImage(s, target, level, x, y, 0, @intCast(dom.w), @intCast(dom.h), 1, try a.toZig(u32), try b.toZig(u32), dom.pixels);
                 return;
             }
             const type_ = type__ orelse return error.InvalidArgument;
-            const px = (try uploadPixels(s, pixels, src_offset, frame)) orelse return;
+            const px = (try uploadPixels(s, pixels, src_offset, type_, exec)) orelse return;
             texture.texSubImage(s, target, level, x, y, 0, try a.toZig(i32), try b.toZig(i32), 1, try c.toZig(u32), type_, px);
         }
 
-        pub fn texImage3D(self: *Ctx, target: u32, level: i32, internalformat: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, type_: u32, pixels: ?js.Value, src_offset: ?u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn texImage3D(self: *Ctx, target: u32, level: i32, internalformat: i32, width: i32, height: i32, depth: i32, border: i32, format: u32, type_: u32, pixels: ?js.Value, src_offset: ?u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (target != gl.TEXTURE_3D and target != gl.TEXTURE_2D_ARRAY) return s.setError(gl.INVALID_ENUM);
-            const px = (try uploadPixels(s, pixels, src_offset, frame)) orelse return;
+            const px = (try uploadPixels(s, pixels, src_offset, type_, exec)) orelse return;
             try texture.texImage(s, target, level, @bitCast(internalformat), width, height, depth, border, format, type_, px);
         }
 
-        pub fn texSubImage3D(self: *Ctx, target: u32, level: i32, x: i32, y: i32, z: i32, width: i32, height: i32, depth: i32, format: u32, type_: u32, pixels: ?js.Value, src_offset: ?u32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn texSubImage3D(self: *Ctx, target: u32, level: i32, x: i32, y: i32, z: i32, width: i32, height: i32, depth: i32, format: u32, type_: u32, pixels: ?js.Value, src_offset: ?u32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (target != gl.TEXTURE_3D and target != gl.TEXTURE_2D_ARRAY) return s.setError(gl.INVALID_ENUM);
-            const px = (try uploadPixels(s, pixels, src_offset, frame)) orelse return;
+            const px = (try uploadPixels(s, pixels, src_offset, type_, exec)) orelse return;
             texture.texSubImage(s, target, level, x, y, z, width, height, depth, format, type_, px);
         }
 
-        pub fn texStorage2D(self: *Ctx, target: u32, levels: i32, internalformat: u32, width: i32, height: i32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn texStorage2D(self: *Ctx, target: u32, levels: i32, internalformat: u32, width: i32, height: i32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (target != gl.TEXTURE_2D and target != gl.TEXTURE_CUBE_MAP) return s.setError(gl.INVALID_ENUM);
             try texture.texStorage(s, target, levels, internalformat, width, height, 1);
         }
 
-        pub fn texStorage3D(self: *Ctx, target: u32, levels: i32, internalformat: u32, width: i32, height: i32, depth: i32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn texStorage3D(self: *Ctx, target: u32, levels: i32, internalformat: u32, width: i32, height: i32, depth: i32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (target != gl.TEXTURE_3D and target != gl.TEXTURE_2D_ARRAY) return s.setError(gl.INVALID_ENUM);
             try texture.texStorage(s, target, levels, internalformat, width, height, depth);
         }
 
-        pub fn copyTexImage2D(self: *Ctx, target: u32, level: i32, internalformat: u32, x: i32, y: i32, width: i32, height: i32, border: i32, frame: *Frame) !void {
-            const s = try synced(self, frame);
+        pub fn copyTexImage2D(self: *Ctx, target: u32, level: i32, internalformat: u32, x: i32, y: i32, width: i32, height: i32, border: i32, exec: *Execution) !void {
+            const s = try synced(self, exec);
             if (border != 0) return s.setError(gl.INVALID_VALUE);
-            try texture.copyTexImage(s, target, level, internalformat, 0, 0, x, y, width, height);
+            try texture.copyTexImage(s, target, level, internalformat, 0, 0, 0, x, y, width, height);
         }
 
-        pub fn copyTexSubImage2D(self: *Ctx, target: u32, level: i32, xoffset: i32, yoffset: i32, x: i32, y: i32, width: i32, height: i32, frame: *Frame) !void {
-            try texture.copyTexImage(try synced(self, frame), target, level, null, xoffset, yoffset, x, y, width, height);
+        pub fn copyTexSubImage3D(self: *Ctx, target: u32, level: i32, xoffset: i32, yoffset: i32, zoffset: i32, x: i32, y: i32, width: i32, height: i32, exec: *Execution) !void {
+            const s = try synced(self, exec);
+            if (target != gl.TEXTURE_3D and target != gl.TEXTURE_2D_ARRAY) return s.setError(gl.INVALID_ENUM);
+            try texture.copyTexImage(s, target, level, null, xoffset, yoffset, zoffset, x, y, width, height);
+        }
+
+        pub fn copyTexSubImage2D(self: *Ctx, target: u32, level: i32, xoffset: i32, yoffset: i32, x: i32, y: i32, width: i32, height: i32, exec: *Execution) !void {
+            try texture.copyTexImage(try synced(self, exec), target, level, null, xoffset, yoffset, 0, x, y, width, height);
         }
 
         /// No compressed formats are supported.
-        pub fn compressedTexImage2D(self: *Ctx, frame: *Frame) !void {
-            (try st(self, frame)).setError(gl.INVALID_ENUM);
+        pub fn compressedTexImage2D(self: *Ctx, exec: *Execution) !void {
+            (try st(self, exec)).setError(gl.INVALID_ENUM);
         }
 
-        pub fn compressedTexSubImage2D(self: *Ctx, frame: *Frame) !void {
-            (try st(self, frame)).setError(gl.INVALID_ENUM);
+        pub fn compressedTexSubImage2D(self: *Ctx, exec: *Execution) !void {
+            (try st(self, exec)).setError(gl.INVALID_ENUM);
         }
 
         // == Renderbuffers and framebuffers ==
 
-        pub fn createRenderbuffer(self: *Ctx, frame: *Frame) !*WebGLRenderbuffer {
-            return texture.createRenderbuffer(try st(self, frame));
+        pub fn createRenderbuffer(self: *Ctx, exec: *Execution) !*WebGLRenderbuffer {
+            return texture.createRenderbuffer(try st(self, exec));
         }
 
-        pub fn deleteRenderbuffer(self: *Ctx, r: ?*WebGLRenderbuffer, frame: *Frame) !void {
-            texture.deleteRenderbuffer(try st(self, frame), r);
+        pub fn deleteRenderbuffer(self: *Ctx, r: ?*WebGLRenderbuffer, exec: *Execution) !void {
+            texture.deleteRenderbuffer(try st(self, exec), r);
         }
 
-        pub fn isRenderbuffer(self: *Ctx, r: ?*WebGLRenderbuffer, frame: *Frame) !bool {
-            return texture.isRenderbuffer(try st(self, frame), r);
+        pub fn isRenderbuffer(self: *Ctx, r: ?*WebGLRenderbuffer, exec: *Execution) !bool {
+            return texture.isRenderbuffer(try st(self, exec), r);
         }
 
-        pub fn bindRenderbuffer(self: *Ctx, target: u32, r: ?*WebGLRenderbuffer, frame: *Frame) !void {
-            texture.bindRenderbuffer(try st(self, frame), target, r);
+        pub fn bindRenderbuffer(self: *Ctx, target: u32, r: ?*WebGLRenderbuffer, exec: *Execution) !void {
+            texture.bindRenderbuffer(try st(self, exec), target, r);
         }
 
-        pub fn renderbufferStorage(self: *Ctx, target: u32, internalformat: u32, width: i32, height: i32, frame: *Frame) !void {
-            try texture.renderbufferStorage(try st(self, frame), target, 0, internalformat, width, height);
+        pub fn renderbufferStorage(self: *Ctx, target: u32, internalformat: u32, width: i32, height: i32, exec: *Execution) !void {
+            try texture.renderbufferStorage(try st(self, exec), target, 0, internalformat, width, height);
         }
 
-        pub fn renderbufferStorageMultisample(self: *Ctx, target: u32, samples: i32, internalformat: u32, width: i32, height: i32, frame: *Frame) !void {
-            try texture.renderbufferStorage(try st(self, frame), target, samples, internalformat, width, height);
+        pub fn renderbufferStorageMultisample(self: *Ctx, target: u32, samples: i32, internalformat: u32, width: i32, height: i32, exec: *Execution) !void {
+            try texture.renderbufferStorage(try st(self, exec), target, samples, internalformat, width, height);
         }
 
-        pub fn getRenderbufferParameter(self: *Ctx, target: u32, pname: u32, frame: *Frame) !?i64 {
-            return texture.getRenderbufferParameter(try st(self, frame), target, pname);
+        pub fn getRenderbufferParameter(self: *Ctx, target: u32, pname: u32, exec: *Execution) !?i64 {
+            return texture.getRenderbufferParameter(try st(self, exec), target, pname);
         }
 
-        pub fn getInternalformatParameter(self: *Ctx, target: u32, internalformat: u32, pname: u32, frame: *Frame) !?js.TypedArray(i32) {
-            const samples = texture.internalformatSamples(try st(self, frame), target, internalformat, pname) orelse return null;
+        pub fn getInternalformatParameter(self: *Ctx, target: u32, internalformat: u32, pname: u32, exec: *Execution) !?js.TypedArray(i32) {
+            const samples = texture.internalformatSamples(try st(self, exec), target, internalformat, pname) orelse return null;
             return .{ .values = samples };
         }
 
-        pub fn createFramebuffer(self: *Ctx, frame: *Frame) !*WebGLFramebuffer {
-            return texture.createFramebuffer(try st(self, frame));
+        pub fn createFramebuffer(self: *Ctx, exec: *Execution) !*WebGLFramebuffer {
+            return texture.createFramebuffer(try st(self, exec));
         }
 
-        pub fn deleteFramebuffer(self: *Ctx, fb: ?*WebGLFramebuffer, frame: *Frame) !void {
-            texture.deleteFramebuffer(try st(self, frame), fb);
+        pub fn deleteFramebuffer(self: *Ctx, fb: ?*WebGLFramebuffer, exec: *Execution) !void {
+            texture.deleteFramebuffer(try st(self, exec), fb);
         }
 
-        pub fn isFramebuffer(self: *Ctx, fb: ?*WebGLFramebuffer, frame: *Frame) !bool {
-            return texture.isFramebuffer(try st(self, frame), fb);
+        pub fn isFramebuffer(self: *Ctx, fb: ?*WebGLFramebuffer, exec: *Execution) !bool {
+            return texture.isFramebuffer(try st(self, exec), fb);
         }
 
-        pub fn bindFramebuffer(self: *Ctx, target: u32, fb: ?*WebGLFramebuffer, frame: *Frame) !void {
-            texture.bindFramebuffer(try st(self, frame), target, fb);
+        pub fn bindFramebuffer(self: *Ctx, target: u32, fb: ?*WebGLFramebuffer, exec: *Execution) !void {
+            texture.bindFramebuffer(try st(self, exec), target, fb);
         }
 
-        pub fn checkFramebufferStatus(self: *Ctx, target: u32, frame: *Frame) !u32 {
-            return texture.checkFramebufferStatus(try st(self, frame), target);
+        pub fn checkFramebufferStatus(self: *Ctx, target: u32, exec: *Execution) !u32 {
+            return texture.checkFramebufferStatus(try st(self, exec), target);
         }
 
-        pub fn framebufferRenderbuffer(self: *Ctx, target: u32, attachment: u32, rb_target: u32, r: ?*WebGLRenderbuffer, frame: *Frame) !void {
-            texture.framebufferRenderbuffer(try st(self, frame), target, attachment, rb_target, r);
+        pub fn framebufferRenderbuffer(self: *Ctx, target: u32, attachment: u32, rb_target: u32, r: ?*WebGLRenderbuffer, exec: *Execution) !void {
+            texture.framebufferRenderbuffer(try st(self, exec), target, attachment, rb_target, r);
         }
 
-        pub fn framebufferTexture2D(self: *Ctx, target: u32, attachment: u32, tex_target: u32, t: ?*WebGLTexture, level: i32, frame: *Frame) !void {
-            const s = try st(self, frame);
+        pub fn framebufferTexture2D(self: *Ctx, target: u32, attachment: u32, tex_target: u32, t: ?*WebGLTexture, level: i32, exec: *Execution) !void {
+            const s = try st(self, exec);
             if (tex_target != gl.TEXTURE_2D and !(tex_target >= gl.TEXTURE_CUBE_MAP_POSITIVE_X and tex_target <= gl.TEXTURE_CUBE_MAP_NEGATIVE_Z)) return s.setError(gl.INVALID_ENUM);
             texture.framebufferTexture(s, target, attachment, tex_target, t, level, 0);
         }
 
-        pub fn framebufferTextureLayer(self: *Ctx, target: u32, attachment: u32, t: ?*WebGLTexture, level: i32, layer: i32, frame: *Frame) !void {
-            texture.framebufferTexture(try st(self, frame), target, attachment, 0, t, level, layer);
+        pub fn framebufferTextureLayer(self: *Ctx, target: u32, attachment: u32, t: ?*WebGLTexture, level: i32, layer: i32, exec: *Execution) !void {
+            texture.framebufferTexture(try st(self, exec), target, attachment, 0, t, level, layer);
         }
 
         pub const AttachmentResult = union(enum) {
@@ -1393,8 +1627,8 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             renderbuffer: *WebGLRenderbuffer,
         };
 
-        pub fn getFramebufferAttachmentParameter(self: *Ctx, target: u32, attachment: u32, pname: u32, frame: *Frame) !?AttachmentResult {
-            const v = texture.getFramebufferAttachmentParameter(try st(self, frame), target, attachment, pname) orelse return null;
+        pub fn getFramebufferAttachmentParameter(self: *Ctx, target: u32, attachment: u32, pname: u32, exec: *Execution) !?AttachmentResult {
+            const v = texture.getFramebufferAttachmentParameter(try st(self, exec), target, attachment, pname) orelse return null;
             return switch (v) {
                 .int => |i| .{ .int = i },
                 .texture => |t| .{ .texture = t },
@@ -1402,21 +1636,26 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             };
         }
 
-        pub fn drawBuffers(self: *Ctx, buffers: []const u32, frame: *Frame) !void {
-            texture.drawBuffers(try st(self, frame), buffers);
+        pub fn drawBuffers(self: *Ctx, buffers: []const u32, exec: *Execution) !void {
+            texture.drawBuffers(try st(self, exec), buffers);
         }
 
-        pub fn readBuffer(self: *Ctx, src: u32, frame: *Frame) !void {
-            texture.readBuffer(try st(self, frame), src);
+        pub fn readBuffer(self: *Ctx, src: u32, exec: *Execution) !void {
+            texture.readBuffer(try st(self, exec), src);
         }
 
-        pub fn blitFramebuffer(self: *Ctx, sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask: u32, filter: u32, frame: *Frame) !void {
-            texture.blitFramebuffer(try synced(self, frame), sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+        pub fn blitFramebuffer(self: *Ctx, sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask: u32, filter: u32, exec: *Execution) !void {
+            texture.blitFramebuffer(try synced(self, exec), sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
         }
 
         fn clearBuffer(s: *State, buffer: u32, drawbuffer: i32, value: [4]u32, kind: enum { float, int, uint }) void {
-            const target = s.drawTarget() orelse return;
-            const rect = s.clearRect(target);
+            const target, const rect = s.clearTarget(switch (buffer) {
+                gl.COLOR => gl.COLOR_BUFFER_BIT,
+                gl.DEPTH => gl.DEPTH_BUFFER_BIT,
+                gl.STENCIL => gl.STENCIL_BUFFER_BIT,
+                else => 0,
+            }) orelse return;
+            if (s.rasterizer_discard) return;
             switch (buffer) {
                 gl.COLOR => {
                     if (drawbuffer < 0 or drawbuffer >= objects.max_color_attachments) return s.setError(gl.INVALID_VALUE);
@@ -1431,6 +1670,7 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
                         },
                         .int, .uint => {
                             if (!img.format.isInteger() or (img.format.kind == .sint) != (kind == .int)) return s.setError(gl.INVALID_OPERATION);
+                            // Never multisampled.
                             var y = rect.y0;
                             while (y < rect.y1) : (y += 1) {
                                 var x = rect.x0;
@@ -1464,49 +1704,47 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             return out;
         }
 
-        pub fn clearBufferfv(self: *Ctx, buffer: u32, drawbuffer: i32, values: []const f32, src_offset: ?u32, frame: *Frame) !void {
-            const s = try synced(self, frame);
+        pub fn clearBufferfv(self: *Ctx, buffer: u32, drawbuffer: i32, values: []const f32, src_offset: ?u32, exec: *Execution) !void {
+            const s = try synced(self, exec);
             const v = clearValues(f32, s, values, src_offset, if (buffer == gl.COLOR) 4 else 1) orelse return;
             clearBuffer(s, buffer, drawbuffer, v, .float);
         }
 
-        pub fn clearBufferiv(self: *Ctx, buffer: u32, drawbuffer: i32, values: []const i32, src_offset: ?u32, frame: *Frame) !void {
-            const s = try synced(self, frame);
+        pub fn clearBufferiv(self: *Ctx, buffer: u32, drawbuffer: i32, values: []const i32, src_offset: ?u32, exec: *Execution) !void {
+            const s = try synced(self, exec);
             const v = clearValues(i32, s, values, src_offset, if (buffer == gl.COLOR) 4 else 1) orelse return;
             clearBuffer(s, buffer, drawbuffer, v, .int);
         }
 
-        pub fn clearBufferuiv(self: *Ctx, buffer: u32, drawbuffer: i32, values: []const u32, src_offset: ?u32, frame: *Frame) !void {
-            const s = try synced(self, frame);
+        pub fn clearBufferuiv(self: *Ctx, buffer: u32, drawbuffer: i32, values: []const u32, src_offset: ?u32, exec: *Execution) !void {
+            const s = try synced(self, exec);
             const v = clearValues(u32, s, values, src_offset, 4) orelse return;
             if (buffer != gl.COLOR) return s.setError(gl.INVALID_ENUM);
             clearBuffer(s, buffer, drawbuffer, v, .uint);
         }
 
-        pub fn clearBufferfi(self: *Ctx, buffer: u32, drawbuffer: i32, depth: f32, stencil: i32, frame: *Frame) !void {
-            const s = try synced(self, frame);
+        pub fn clearBufferfi(self: *Ctx, buffer: u32, drawbuffer: i32, depth: f32, stencil: i32, exec: *Execution) !void {
+            const s = try synced(self, exec);
             if (buffer != gl.DEPTH_STENCIL) return s.setError(gl.INVALID_ENUM);
             if (drawbuffer != 0) return s.setError(gl.INVALID_VALUE);
-            const target = s.drawTarget() orelse return;
-            s.clearDepthStencil(target, s.clearRect(target), true, true, depth, stencil);
-        }
-
-        pub fn clientWaitSync(_: *const Ctx, _: *gen.WebGLSync, _: u32, _: f64) u32 {
-            return gl.ALREADY_SIGNALED;
+            const target, const rect = s.clearTarget(gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT) orelse return;
+            if (s.rasterizer_discard) return;
+            s.clearDepthStencil(target, rect, true, true, depth, stencil);
         }
 
         // == getParameter ==
 
-        pub fn getParameter(self: *Ctx, pname: u32, frame: *Frame) !?Parameter {
-            const s = try st(self, frame);
-            if (try stateParameter(s, pname, frame)) |p| return p;
+        pub fn getParameter(self: *Ctx, pname: u32, exec: *Execution) !?Parameter {
+            const s = try st(self, exec);
+            if (try stateParameter(s, pname, exec)) |p| return p;
             if (version == 2) {
                 if (webgl2Parameter(pname)) |p| return p;
             }
-            if (constantParameter(pname)) |p| return p;
+            if (constantParameter(s, pname)) |p| return p;
+            if (extensionParameter(s, pname)) |p| return p;
             switch (pname) {
                 // A new array each time, as in Chrome.
-                gl.COMPRESSED_TEXTURE_FORMATS => return .{ .u32s = .{ .values = try frame.call_arena.dupe(u32, s.compressed_formats[0..s.compressed_format_count]) } },
+                gl.COMPRESSED_TEXTURE_FORMATS => return .{ .u32s = .{ .values = try exec.call_arena.dupe(u32, s.compressed_formats[0..s.compressed_format_count]) } },
                 // Objects that may be unbound.
                 gl.ARRAY_BUFFER_BINDING, gl.ELEMENT_ARRAY_BUFFER_BINDING, gl.CURRENT_PROGRAM, gl.FRAMEBUFFER_BINDING, gl.RENDERBUFFER_BINDING, gl.TEXTURE_BINDING_2D, gl.TEXTURE_BINDING_CUBE_MAP => return null,
                 gl.VERTEX_ARRAY_BINDING_OES => if (version == 2 or self._extensions[extensionIndex("OES_vertex_array_object")] != null) return null,
@@ -1527,12 +1765,12 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             return 0;
         }
 
-        fn f32s(frame: *Frame, values: []const f32) !Parameter {
-            return .{ .f32s = .{ .values = try frame.call_arena.dupe(f32, values) } };
+        fn f32s(exec: *Execution, values: []const f32) !Parameter {
+            return .{ .f32s = .{ .values = try exec.call_arena.dupe(f32, values) } };
         }
 
-        fn i32s(frame: *Frame, values: []const i32) !Parameter {
-            return .{ .i32s = .{ .values = try frame.call_arena.dupe(i32, values) } };
+        fn i32s(exec: *Execution, values: []const i32) !Parameter {
+            return .{ .i32s = .{ .values = try exec.call_arena.dupe(i32, values) } };
         }
 
         /// Bits of the bound draw framebuffer's attachments.
@@ -1553,7 +1791,7 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
             };
         }
 
-        fn stateParameter(s: *State, pname: u32, frame: *Frame) !?Parameter {
+        fn stateParameter(s: *State, pname: u32, exec: *Execution) !?Parameter {
             const unit = &s.units[s.active_texture];
             return switch (pname) {
                 gl.ACTIVE_TEXTURE => .{ .int = gl.TEXTURE0 + s.active_texture },
@@ -1578,12 +1816,12 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
                 gl.SAMPLE_COVERAGE => .{ .bool = s.sample_coverage },
                 gl.SCISSOR_TEST => .{ .bool = s.scissor_test },
                 gl.STENCIL_TEST => .{ .bool = s.stencil_test },
-                gl.BLEND_COLOR => try f32s(frame, &s.blend_color),
-                gl.COLOR_CLEAR_VALUE => try f32s(frame, &s.clear_color),
-                gl.COLOR_WRITEMASK => .{ .bools = try frame.call_arena.dupe(bool, &s.color_mask) },
-                gl.DEPTH_RANGE => try f32s(frame, &s.depth_range),
-                gl.VIEWPORT => try i32s(frame, &s.viewport),
-                gl.SCISSOR_BOX => try i32s(frame, &s.scissor_box),
+                gl.BLEND_COLOR => try f32s(exec, &s.blend_color),
+                gl.COLOR_CLEAR_VALUE => try f32s(exec, &s.clear_color),
+                gl.COLOR_WRITEMASK => .{ .bools = try exec.call_arena.dupe(bool, &s.color_mask) },
+                gl.DEPTH_RANGE => try f32s(exec, &s.depth_range),
+                gl.VIEWPORT => try i32s(exec, &s.viewport),
+                gl.SCISSOR_BOX => try i32s(exec, &s.scissor_box),
                 gl.BLEND_SRC_RGB => .{ .int = s.blend_src_rgb },
                 gl.BLEND_DST_RGB => .{ .int = s.blend_dst_rgb },
                 gl.BLEND_SRC_ALPHA => .{ .int = s.blend_src_alpha },
@@ -1622,8 +1860,11 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
                 gl.STENCIL_BACK_PASS_DEPTH_FAIL => .{ .int = s.stencil_back.zfail },
                 gl.STENCIL_BACK_PASS_DEPTH_PASS => .{ .int = s.stencil_back.zpass },
                 gl.RED_BITS, gl.GREEN_BITS, gl.BLUE_BITS, gl.ALPHA_BITS, gl.DEPTH_BITS, gl.STENCIL_BITS => .{ .int = bufferBits(s, pname) },
-                gl.SAMPLES => .{ .int = if (s.draw_framebuffer == null and s.attrs.antialias) 4 else 0 },
-                gl.SAMPLE_BUFFERS => .{ .int = if (s.draw_framebuffer == null and s.attrs.antialias) 1 else 0 },
+                gl.SAMPLES, gl.SAMPLE_BUFFERS => blk: {
+                    const n = if (s.draw_framebuffer) |fb| texture.framebufferTarget(s, fb, .draw).samples else s.defaultSamples();
+                    if (n <= 1) break :blk .{ .int = 0 };
+                    break :blk .{ .int = if (pname == gl.SAMPLES) n else 1 };
+                },
                 gl.IMPLEMENTATION_COLOR_READ_FORMAT => .{ .int = if (s.implementationReadFormat()) |f| f[0] else gl.RGBA },
                 gl.IMPLEMENTATION_COLOR_READ_TYPE => .{ .int = if (s.implementationReadFormat()) |f| f[1] else gl.UNSIGNED_BYTE },
                 gl.FRAGMENT_SHADER_DERIVATIVE_HINT => if (version == 2 or s.ext.standard_derivatives) .{ .int = s.derivative_hint } else null,
@@ -1661,21 +1902,46 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
                 gl.UNPACK_SKIP_PIXELS => .{ .int = s.pixel.unpack.skip_pixels },
                 gl.UNPACK_IMAGE_HEIGHT => .{ .int = s.pixel.unpack.image_height },
                 gl.UNPACK_SKIP_IMAGES => .{ .int = s.pixel.unpack.skip_images },
-                gl.TRANSFORM_FEEDBACK_ACTIVE, gl.TRANSFORM_FEEDBACK_PAUSED => .{ .bool = false },
+                gl.TRANSFORM_FEEDBACK_ACTIVE => .{ .bool = s.feedback()._active },
+                gl.TRANSFORM_FEEDBACK_PAUSED => .{ .bool = s.feedback()._paused },
+                gl.TRANSFORM_FEEDBACK_BINDING => if (s.feedback_object) |f| .{ .transform_feedback = f } else null,
+                gl.SAMPLER_BINDING => if (s.samplers[s.active_texture]) |sm| .{ .sampler = sm } else null,
+                else => null,
+            };
+        }
+
+        /// What a page can only ask for with the extension enabled.
+        fn extensionParameter(s: *State, pname: u32) ?Parameter {
+            const e = &s.ext;
+            return switch (pname) {
+                gl.CLIP_ORIGIN_EXT => if (e.clip_control) .{ .int = s.clip_origin } else null,
+                gl.CLIP_DEPTH_MODE_EXT => if (e.clip_control) .{ .int = s.clip_depth_mode } else null,
+                gl.DEPTH_CLAMP_EXT => if (e.depth_clamp) .{ .bool = s.depth_clamp } else null,
+                gl.POLYGON_OFFSET_CLAMP_EXT => if (e.polygon_offset_clamp) .{ .float = s.polygon_offset_clamp } else null,
+                gl.MAX_CLIP_DISTANCES_WEBGL, gl.MAX_CULL_DISTANCES_WEBGL, gl.MAX_COMBINED_CLIP_AND_CULL_DISTANCES_WEBGL => if (e.clip_cull_distance) .{ .int = 8 } else null,
+                gl.CLIP_DISTANCE0_WEBGL...gl.CLIP_DISTANCE0_WEBGL + 7 => if (e.clip_cull_distance) .{ .bool = s.clip_distances[pname - gl.CLIP_DISTANCE0_WEBGL] } else null,
+                gl.MIN_FRAGMENT_INTERPOLATION_OFFSET_OES => if (e.multisample_interpolation) .{ .float = -0.5 } else null,
+                gl.MAX_FRAGMENT_INTERPOLATION_OFFSET_OES => if (e.multisample_interpolation) .{ .float = 0.5 } else null,
+                gl.FRAGMENT_INTERPOLATION_OFFSET_BITS_OES => if (e.multisample_interpolation) .{ .int = 4 } else null,
+                // Blink never gives the GPU's time here.
+                gl.TIMESTAMP_EXT => if (e.disjoint_timer_query) .{ .int = 0 } else null,
+                gl.GPU_DISJOINT_EXT => if (e.disjoint_timer_query) .{ .bool = false } else null,
+                gl.MAX_DUAL_SOURCE_DRAW_BUFFERS_WEBGL => if (e.blend_func_extended) .{ .int = 1 } else null,
+                gl.MAX_TEXTURE_MAX_ANISOTROPY_EXT => if (e.texture_filter_anisotropic) .{ .float = 16 } else null,
                 else => null,
             };
         }
 
         /// The GPU's limits and strings.
-        fn constantParameter(pname: u32) ?Parameter {
+        fn constantParameter(s: *const State, pname: u32) ?Parameter {
             const gpu = Fingerprint.get().gpu();
             return switch (pname) {
                 gl.VENDOR => .{ .string = "WebKit" },
                 gl.RENDERER => .{ .string = "WebKit WebGL" },
                 gl.VERSION => .{ .string = if (version == 1) "WebGL 1.0 (OpenGL ES 2.0 Chromium)" else "WebGL 2.0 (OpenGL ES 3.0 Chromium)" },
                 gl.SHADING_LANGUAGE_VERSION => .{ .string = if (version == 1) "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)" else "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)" },
-                gl.UNMASKED_VENDOR_WEBGL => .{ .string = gpu.vendor },
-                gl.UNMASKED_RENDERER_WEBGL => .{ .string = gpu.renderer },
+                gl.UNMASKED_VENDOR_WEBGL => if (s.ext.debug_renderer_info) .{ .string = gpu.vendor } else null,
+                gl.UNMASKED_RENDERER_WEBGL => if (s.ext.debug_renderer_info) .{ .string = gpu.renderer } else null,
 
                 gl.MAX_TEXTURE_SIZE, gl.MAX_RENDERBUFFER_SIZE, gl.MAX_CUBE_MAP_TEXTURE_SIZE => .{ .int = texture.max_size },
                 gl.MAX_VERTEX_ATTRIBS => .{ .int = objects.max_vertex_attribs },
@@ -1688,7 +1954,6 @@ pub fn Common(comptime Ctx: type, comptime version: u8) type {
                 gl.MAX_VIEWPORT_DIMS => .{ .i32s = .{ .values = &.{ limits.current.max_viewport_dims, limits.current.max_viewport_dims } } },
                 gl.ALIASED_POINT_SIZE_RANGE => .{ .f32s = .{ .values = &.{ 1, raster.max_point_size } } },
                 gl.ALIASED_LINE_WIDTH_RANGE => .{ .f32s = .{ .values = &.{ 1, limits.current.max_line_width } } },
-                gl.MAX_TEXTURE_MAX_ANISOTROPY_EXT => .{ .float = 16 },
                 gl.SUBPIXEL_BITS => .{ .int = 4 },
                 else => null,
             };

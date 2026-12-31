@@ -533,7 +533,7 @@ const pairs = [_]Pair{
     },
 };
 
-fn sample(_: *anyopaque, _: u32, _: glsl.SamplerDim, coord: [3]f32, _: ?f32, _: f32) [4]u32 {
+fn sample(_: *anyopaque, _: u32, _: glsl.SamplerDim, coord: [3]f32, _: ?f32, _: f32, _: ?f32) [4]u32 {
     return @bitCast([4]f32{ coord[0], coord[1], 0.5, 1 });
 }
 
@@ -567,7 +567,7 @@ test "glsl: real-world shaders compile, link and run" {
             return error.TestUnexpectedResult;
         };
         defer fs.deinit();
-        const lr = try glsl.link(gpa, vs, fs, &.{}, 16);
+        const lr = try glsl.link(gpa, vs, fs, .{ .max_vertex_attribs = 16 });
         defer gpa.free(lr.log);
         const program = lr.program orelse {
             std.debug.print("{s}\n", .{lr.log});

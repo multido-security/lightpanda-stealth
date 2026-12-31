@@ -25,8 +25,10 @@ const gl = @import("gl.zig");
 const Image = @import("Image.zig");
 const State = @import("State.zig");
 const objects = @import("objects.zig");
+const multisample = @import("multisample.zig");
 
 const WebGLTexture = objects.WebGLTexture;
+const WebGLSampler = objects.WebGLSampler;
 const WebGLFramebuffer = objects.WebGLFramebuffer;
 const WebGLRenderbuffer = objects.WebGLRenderbuffer;
 const Attachment = objects.Attachment;
@@ -118,67 +120,100 @@ fn isWrap(v: u32) bool {
     return v == gl.REPEAT or v == gl.CLAMP_TO_EDGE or v == gl.MIRRORED_REPEAT;
 }
 
-pub const TexParam = union(enum) { int: i32, float: f32 };
+pub const TexParam = union(enum) {
+    int: i32,
+    float: f32,
+
+    fn int32(self: TexParam) i32 {
+        return switch (self) {
+            .int => |v| v,
+            .float => |f| if (std.math.isNan(f)) 0 else @intFromFloat(std.math.clamp(f, -2147483648.0, 2147483520.0)),
+        };
+    }
+
+    fn float32(self: TexParam) f32 {
+        return switch (self) {
+            .int => |v| @floatFromInt(v),
+            .float => |f| f,
+        };
+    }
+};
 
 pub fn texParameter(s: *State, target: u32, pname: u32, param: TexParam) void {
     const slot = unitSlot(s, target) orelse return s.setError(gl.INVALID_ENUM);
     const t = slot.* orelse return s.setError(gl.INVALID_OPERATION);
-    const iv: i32 = switch (param) {
-        .int => |v| v,
-        .float => |f| if (std.math.isNan(f)) 0 else @intFromFloat(std.math.clamp(f, -2147483648.0, 2147483647.0)),
+    const iv = param.int32();
+    if (setSampling(s, &t._sampling, pname, param)) return;
+    if (s.isWebGL2()) switch (pname) {
+        gl.TEXTURE_BASE_LEVEL => {
+            if (iv < 0) return s.setError(gl.INVALID_VALUE);
+            t._base_level = @intCast(iv);
+            return;
+        },
+        gl.TEXTURE_MAX_LEVEL => {
+            if (iv < 0) return s.setError(gl.INVALID_VALUE);
+            t._max_level = @intCast(iv);
+            return;
+        },
+        else => {},
     };
-    const fv: f32 = switch (param) {
-        .int => |v| @floatFromInt(v),
-        .float => |f| f,
-    };
-    const uv: u32 = @bitCast(iv);
-    const sp = &t._sampling;
+    s.setError(gl.INVALID_ENUM);
+}
+
+/// Sets what textures and samplers have in common. False: not such a
+/// parameter.
+fn setSampling(s: *State, sp: *objects.Sampling, pname: u32, param: TexParam) bool {
+    const uv: u32 = @bitCast(param.int32());
+    const fv = param.float32();
+    var ok = true;
     switch (pname) {
         gl.TEXTURE_MAG_FILTER => {
-            if (uv != gl.NEAREST and uv != gl.LINEAR) return s.setError(gl.INVALID_ENUM);
-            sp.mag_filter = uv;
+            ok = uv == gl.NEAREST or uv == gl.LINEAR;
+            if (ok) sp.mag_filter = uv;
         },
         gl.TEXTURE_MIN_FILTER => {
-            if (uv < gl.NEAREST or (uv > gl.LINEAR and uv < gl.NEAREST_MIPMAP_NEAREST) or uv > gl.LINEAR_MIPMAP_LINEAR) return s.setError(gl.INVALID_ENUM);
-            sp.min_filter = uv;
+            ok = uv == gl.NEAREST or uv == gl.LINEAR or (uv >= gl.NEAREST_MIPMAP_NEAREST and uv <= gl.LINEAR_MIPMAP_LINEAR);
+            if (ok) sp.min_filter = uv;
         },
         gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T => {
-            if (!isWrap(uv)) return s.setError(gl.INVALID_ENUM);
-            if (pname == gl.TEXTURE_WRAP_S) sp.wrap_s = uv else sp.wrap_t = uv;
+            ok = isWrap(uv);
+            if (ok) if (pname == gl.TEXTURE_WRAP_S) {
+                sp.wrap_s = uv;
+            } else {
+                sp.wrap_t = uv;
+            };
         },
         gl.TEXTURE_MAX_ANISOTROPY_EXT => {
-            if (fv < 1) return s.setError(gl.INVALID_VALUE);
+            if (!s.ext.texture_filter_anisotropic) return false;
+            if (!(fv >= 1)) {
+                s.setError(gl.INVALID_VALUE);
+                return true;
+            }
             sp.max_anisotropy = @min(fv, 16);
         },
         else => {
-            if (!s.isWebGL2()) return s.setError(gl.INVALID_ENUM);
+            if (!s.isWebGL2()) return false;
             switch (pname) {
                 gl.TEXTURE_WRAP_R => {
-                    if (!isWrap(uv)) return s.setError(gl.INVALID_ENUM);
-                    sp.wrap_r = uv;
+                    ok = isWrap(uv);
+                    if (ok) sp.wrap_r = uv;
                 },
                 gl.TEXTURE_MIN_LOD => sp.min_lod = fv,
                 gl.TEXTURE_MAX_LOD => sp.max_lod = fv,
-                gl.TEXTURE_BASE_LEVEL => {
-                    if (iv < 0) return s.setError(gl.INVALID_VALUE);
-                    t._base_level = @intCast(iv);
-                },
-                gl.TEXTURE_MAX_LEVEL => {
-                    if (iv < 0) return s.setError(gl.INVALID_VALUE);
-                    t._max_level = @intCast(iv);
-                },
                 gl.TEXTURE_COMPARE_MODE => {
-                    if (uv != gl.NONE and uv != gl.COMPARE_REF_TO_TEXTURE) return s.setError(gl.INVALID_ENUM);
-                    sp.compare_mode = uv;
+                    ok = uv == gl.NONE or uv == gl.COMPARE_REF_TO_TEXTURE;
+                    if (ok) sp.compare_mode = uv;
                 },
                 gl.TEXTURE_COMPARE_FUNC => {
-                    if (!State.isCompareFunc(uv)) return s.setError(gl.INVALID_ENUM);
-                    sp.compare_func = uv;
+                    ok = State.isCompareFunc(uv);
+                    if (ok) sp.compare_func = uv;
                 },
-                else => s.setError(gl.INVALID_ENUM),
+                else => return false,
             }
         },
     }
+    if (!ok) s.setError(gl.INVALID_ENUM);
+    return true;
 }
 
 pub const TexParameterValue = union(enum) { int: i64, float: f32, bool: bool };
@@ -192,29 +227,71 @@ pub fn getTexParameter(s: *State, target: u32, pname: u32) ?TexParameterValue {
         s.setError(gl.INVALID_OPERATION);
         return null;
     };
-    const sp = &t._sampling;
-    switch (pname) {
-        gl.TEXTURE_MAG_FILTER => return .{ .int = sp.mag_filter },
-        gl.TEXTURE_MIN_FILTER => return .{ .int = sp.min_filter },
-        gl.TEXTURE_WRAP_S => return .{ .int = sp.wrap_s },
-        gl.TEXTURE_WRAP_T => return .{ .int = sp.wrap_t },
-        gl.TEXTURE_MAX_ANISOTROPY_EXT => return .{ .float = sp.max_anisotropy },
-        else => {},
-    }
+    if (getSampling(s, &t._sampling, pname)) |v| return v;
     if (s.isWebGL2()) switch (pname) {
-        gl.TEXTURE_WRAP_R => return .{ .int = sp.wrap_r },
-        gl.TEXTURE_MIN_LOD => return .{ .float = sp.min_lod },
-        gl.TEXTURE_MAX_LOD => return .{ .float = sp.max_lod },
         gl.TEXTURE_BASE_LEVEL => return .{ .int = t._base_level },
         gl.TEXTURE_MAX_LEVEL => return .{ .int = t._max_level },
-        gl.TEXTURE_COMPARE_MODE => return .{ .int = sp.compare_mode },
-        gl.TEXTURE_COMPARE_FUNC => return .{ .int = sp.compare_func },
         gl.TEXTURE_IMMUTABLE_FORMAT => return .{ .bool = t._immutable },
         gl.TEXTURE_IMMUTABLE_LEVELS => return .{ .int = t._immutable_levels },
         else => {},
     };
     s.setError(gl.INVALID_ENUM);
     return null;
+}
+
+fn getSampling(s: *const State, sp: *const objects.Sampling, pname: u32) ?TexParameterValue {
+    switch (pname) {
+        gl.TEXTURE_MAG_FILTER => return .{ .int = sp.mag_filter },
+        gl.TEXTURE_MIN_FILTER => return .{ .int = sp.min_filter },
+        gl.TEXTURE_WRAP_S => return .{ .int = sp.wrap_s },
+        gl.TEXTURE_WRAP_T => return .{ .int = sp.wrap_t },
+        gl.TEXTURE_MAX_ANISOTROPY_EXT => return if (s.ext.texture_filter_anisotropic) .{ .float = sp.max_anisotropy } else null,
+        else => {},
+    }
+    if (!s.isWebGL2()) return null;
+    return switch (pname) {
+        gl.TEXTURE_WRAP_R => .{ .int = sp.wrap_r },
+        gl.TEXTURE_MIN_LOD => .{ .float = sp.min_lod },
+        gl.TEXTURE_MAX_LOD => .{ .float = sp.max_lod },
+        gl.TEXTURE_COMPARE_MODE => .{ .int = sp.compare_mode },
+        gl.TEXTURE_COMPARE_FUNC => .{ .int = sp.compare_func },
+        else => null,
+    };
+}
+
+// == Samplers ==
+
+pub fn deleteSampler(s: *State, sampler: ?*WebGLSampler) void {
+    const sm = sampler orelse return;
+    if (!s.owns(sm) or sm._deleted) return;
+    sm._deleted = true;
+    for (&s.samplers) |*unit| {
+        if (unit.* == sm) unit.* = null;
+    }
+}
+
+pub fn isSampler(s: *State, sampler: ?*WebGLSampler) bool {
+    const sm = sampler orelse return false;
+    return sm._owner == s and !sm._deleted;
+}
+
+pub fn bindSampler(s: *State, unit: u32, sampler: ?*WebGLSampler) void {
+    if (sampler) |sm| if (!s.ownsAlive(sm)) return;
+    if (unit >= State.max_texture_units) return s.setError(gl.INVALID_VALUE);
+    s.samplers[unit] = sampler;
+}
+
+pub fn samplerParameter(s: *State, sampler: *WebGLSampler, pname: u32, param: TexParam) void {
+    if (!s.ownsAlive(sampler)) return;
+    if (!setSampling(s, &sampler._sampling, pname, param)) s.setError(gl.INVALID_ENUM);
+}
+
+pub fn getSamplerParameter(s: *State, sampler: *WebGLSampler, pname: u32) ?TexParameterValue {
+    if (!s.ownsAlive(sampler)) return null;
+    return getSampling(s, &sampler._sampling, pname) orelse {
+        s.setError(gl.INVALID_ENUM);
+        return null;
+    };
 }
 
 /// Client pixels for an upload: null (zeros), or bytes with the view's GL
@@ -227,6 +304,17 @@ pub const Pixels = struct {
     // The bytes are premultiplied already: UNPACK_PREMULTIPLY_ALPHA_WEBGL
     // has nothing to do.
     premultiplied: bool = false,
+    // A pixel unpack buffer's, which has no type.
+    from_buffer: bool = false,
+    // An ImageBitmap's: no unpack parameter applies.
+    as_is: bool = false,
+
+    fn unpack(self: Pixels, s: *const State) Image.Unpack {
+        const p = s.pixel.unpack;
+        if (self.as_is) return .{ .alignment = 1 };
+        if (self.tight) return .{ .alignment = 1, .flip_y = p.flip_y, .premultiply = p.premultiply and !self.premultiplied };
+        return p;
+    }
 };
 
 /// The internal format of an upload, checked against format/type: WebGL 1
@@ -318,7 +406,7 @@ fn sizedMatches(f: *const Image.Format, format: u32, type_: u32) bool {
 fn checkPixels(s: *State, width: u32, height: u32, depth: u32, format: u32, type_: u32, pixels: Pixels) bool {
     const bytes = pixels.bytes orelse return true;
     if (pixels.tight) return true;
-    if (pixels.view_type != State.viewTypeFor(type_)) {
+    if (!pixels.from_buffer and pixels.view_type != State.viewTypeFor(type_)) {
         // Uint8ClampedArray counts as Uint8Array.
         s.setError(gl.INVALID_OPERATION);
         return false;
@@ -365,8 +453,7 @@ pub fn texImage(s: *State, target: u32, level: i32, internalformat: u32, width: 
     img.deinit(s.gpa);
     img.* = try Image.init(s.gpa, f, w, h, d);
     if (pixels.bytes) |bytes| {
-        var unpack = s.pixel.unpack;
-        if (pixels.tight) unpack = .{ .alignment = 1, .flip_y = unpack.flip_y, .premultiply = unpack.premultiply and !pixels.premultiplied };
+        const unpack = pixels.unpack(s);
         // DOM sources are tight RGBA8.
         if (pixels.tight) img.upload(0, 0, 0, w, h, d, gl.RGBA, gl.UNSIGNED_BYTE, bytes, unpack) else img.upload(0, 0, 0, w, h, d, format, type_, bytes, unpack);
     }
@@ -396,8 +483,7 @@ pub fn texSubImage(s: *State, target: u32, level: i32, xoffset: i32, yoffset: i3
         return;
     }
     if (!checkPixels(s, w, h, d, format, type_, pixels)) return;
-    var unpack = s.pixel.unpack;
-    if (pixels.tight) unpack = .{ .alignment = 1, .flip_y = unpack.flip_y, .premultiply = unpack.premultiply and !pixels.premultiplied };
+    const unpack = pixels.unpack(s);
     const src_format: u32 = if (pixels.tight) gl.RGBA else format;
     const src_type: u32 = if (pixels.tight) gl.UNSIGNED_BYTE else type_;
     img.upload(@intCast(xoffset), @intCast(yoffset), @intCast(zoffset), w, h, d, src_format, src_type, pixels.bytes.?, unpack);
@@ -520,11 +606,12 @@ pub fn isRenderable(s: *const State, f: *const Image.Format) bool {
 }
 
 /// copyTexImage2D / copyTexSubImage2D: from the read framebuffer.
-pub fn copyTexImage(s: *State, target: u32, level: i32, internalformat: ?u32, dx: i32, dy: i32, x: i32, y: i32, width: i32, height: i32) !void {
+pub fn copyTexImage(s: *State, target: u32, level: i32, internalformat: ?u32, dx: i32, dy: i32, dz: i32, x: i32, y: i32, width: i32, height: i32) !void {
     const bound = boundTexture(s, target) orelse return;
     const t = bound.tex;
     if (level < 0 or level > levelLimit(target) or width < 0 or height < 0) return s.setError(gl.INVALID_VALUE);
     const src_target = s.readTarget() orelse return;
+    if (src_target.samples > 1) return s.setError(gl.INVALID_OPERATION);
     const read = src_target.colors[0] orelse return s.setError(gl.INVALID_OPERATION);
     const img = &t._images[bound.face][@intCast(level)];
     if (internalformat) |ifmt| {
@@ -539,7 +626,7 @@ pub fn copyTexImage(s: *State, target: u32, level: i32, internalformat: ?u32, dx
         img.deinit(s.gpa);
         img.* = try Image.init(s.gpa, f, @intCast(width), @intCast(height), 1);
     } else {
-        if (dx < 0 or dy < 0 or @as(i64, dx) + width > img.width or @as(i64, dy) + height > img.height) return s.setError(gl.INVALID_VALUE);
+        if (dx < 0 or dy < 0 or dz < 0 or dz >= @max(img.depth, 1) or @as(i64, dx) + width > img.width or @as(i64, dy) + height > img.height) return s.setError(gl.INVALID_VALUE);
     }
     var row: i32 = 0;
     while (row < height) : (row += 1) {
@@ -547,7 +634,7 @@ pub fn copyTexImage(s: *State, target: u32, level: i32, internalformat: ?u32, dx
         while (col < width) : (col += 1) {
             const sx = x + col;
             const sy = y + row;
-            const di = img.index(@intCast(dx + col), @intCast(dy + row), 0);
+            const di = img.index(@intCast(dx + col), @intCast(dy + row), @intCast(dz));
             if (sx < 0 or sy < 0 or sx >= src_target.width or sy >= src_target.height) continue;
             const c = read.image.loadColorRaw(read.offset() + @as(usize, @intCast(sy)) * read.image.width + @as(usize, @intCast(sx)));
             img.storeColorRaw(di, c);
@@ -621,12 +708,12 @@ pub fn renderbufferStorage(s: *State, target: u32, samples: i32, internalformat:
     if (width < 0 or height < 0 or samples < 0) return s.setError(gl.INVALID_VALUE);
     if (width > max_size or height > max_size) return s.setError(gl.INVALID_VALUE);
     if (samples > 0 and f.isInteger()) return s.setError(gl.INVALID_OPERATION);
-    if (samples > 16) return s.setError(gl.INVALID_OPERATION);
+    const granted = multisample.granted(@intCast(samples)) orelse return s.setError(gl.INVALID_OPERATION);
     r._image.deinit(s.gpa);
-    r._image = try Image.init(s.gpa, f, @intCast(width), @intCast(height), 1);
+    r._image = try Image.init(s.gpa, f, @intCast(width), @intCast(height), @max(granted, 1));
     if (f.kind == .depth) s.fillDepthStencil(&r._image, 0, 0);
     r._internal_format = if (!s.isWebGL2() and internalformat == gl.DEPTH_STENCIL) gl.DEPTH_STENCIL else f.internal;
-    r._samples = @intCast(samples);
+    r._samples = granted;
 }
 
 pub fn getRenderbufferParameter(s: *State, target: u32, pname: u32) ?i64 {
@@ -794,7 +881,7 @@ pub fn framebufferTexture(s: *State, target: u32, attachment: u32, tex_target: u
 fn attachmentImage(a: Attachment) ?State.Target.Layer {
     return switch (a) {
         .none => null,
-        .renderbuffer => |r| if (r._deleted) null else .{ .image = &r._image },
+        .renderbuffer => |r| if (r._deleted) null else .{ .image = &r._image, .samples = @max(r._samples, 1) },
         .texture => |t| if (t.tex._deleted) null else .{ .image = &t.tex._images[t.face][t.level], .layer = t.layer },
     };
 }
@@ -813,6 +900,7 @@ pub fn framebufferStatus(s: *State, fb: *WebGLFramebuffer) u32 {
     var width: ?u32 = null;
     var height: u32 = 0;
     var dims_mismatch = false;
+    var samples: ?u32 = null;
     for (allAttachments(fb), 0..) |a, i| {
         if (a.* == .none) continue;
         const layer = attachmentImage(a.*) orelse return gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
@@ -832,6 +920,9 @@ pub fn framebufferStatus(s: *State, fb: *WebGLFramebuffer) u32 {
         } else {
             if (f.kind != .depth or f.stencil_bits == 0 or f.depth_bits == 0) return gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         }
+        if (samples) |n| {
+            if (n != layer.samples) return gl.FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+        } else samples = layer.samples;
         if (width) |w| {
             if (w != img.width or height != img.height) dims_mismatch = true;
         } else {
@@ -886,6 +977,7 @@ pub fn framebufferTarget(s: *State, fb: *WebGLFramebuffer, use: Use) State.Targe
         const layer = attachmentImage(a.*) orelse continue;
         t.width = @min(t.width, layer.image.width);
         t.height = @min(t.height, layer.image.height);
+        t.samples = layer.samples;
     }
     switch (use) {
         .draw => for (fb._draw_buffers, 0..) |db, i| {
@@ -994,50 +1086,113 @@ pub fn readBuffer(s: *State, src: u32) void {
     fb._read_buffer = src;
 }
 
-/// blitFramebuffer, color with NEAREST/LINEAR (as NEAREST) and depth/stencil.
-pub fn blitFramebuffer(s: *State, sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy1_: i32, dx1: i32, dy1: i32, mask: u32, filter: u32) void {
-    if (filter != gl.NEAREST and filter != gl.LINEAR) return s.setError(gl.INVALID_ENUM);
+/// The formats a color blit can go between: both normalized or float, or
+/// integers of one signedness.
+fn blitClass(f: *const Image.Format) u2 {
+    return switch (f.kind) {
+        .sint => 1,
+        .uint => 2,
+        else => 0,
+    };
+}
+
+pub fn blitFramebuffer(s: *State, sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask_: u32, filter: u32) void {
+    var mask = mask_;
     if (mask & ~@as(u32, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT) != 0) return s.setError(gl.INVALID_VALUE);
+    if (filter != gl.NEAREST and filter != gl.LINEAR) return s.setError(gl.INVALID_ENUM);
+    if (filter == gl.LINEAR and mask & (gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT) != 0) return s.setError(gl.INVALID_OPERATION);
     const src = s.readTarget() orelse return;
     const dst = s.drawTarget() orelse return;
-    const dy0 = dy1_;
+    // Samples can be averaged, not written.
+    if (dst.samples > 1 or (s.draw_framebuffer == null and s.defaultSamples() > 1)) return s.setError(gl.INVALID_OPERATION);
+    if (src.samples > 1 and (sx0 != dx0 or sy0 != dy0 or sx1 != dx1 or sy1 != dy1)) return s.setError(gl.INVALID_OPERATION);
+    if (src.colors[0] == null) mask &= ~@as(u32, gl.COLOR_BUFFER_BIT);
+    if (src.depth == null or dst.depth == null) mask &= ~@as(u32, gl.DEPTH_BUFFER_BIT);
+    if (src.stencil == null or dst.stencil == null) mask &= ~@as(u32, gl.STENCIL_BUFFER_BIT);
+    if (mask & gl.COLOR_BUFFER_BIT != 0) {
+        const from = src.colors[0].?;
+        for (dst.colors) |maybe| {
+            const to = maybe orelse continue;
+            if (blitClass(to.image.format) != blitClass(from.image.format)) return s.setError(gl.INVALID_OPERATION);
+            if (to.image == from.image and to.layer == from.layer) return s.setError(gl.INVALID_OPERATION);
+        }
+        if (filter == gl.LINEAR and from.image.format.isInteger()) return s.setError(gl.INVALID_OPERATION);
+    }
+    inline for (.{ .{ gl.DEPTH_BUFFER_BIT, "depth" }, .{ gl.STENCIL_BUFFER_BIT, "stencil" } }) |e| {
+        if (mask & e[0] != 0) {
+            const from = @field(src, e[1]).?.image;
+            const to = @field(dst, e[1]).?.image;
+            if (from == to or from.format != to.format) return s.setError(gl.INVALID_OPERATION);
+        }
+    }
     const dw = dx1 - dx0;
     const dh = dy1 - dy0;
-    if (dw == 0 or dh == 0) return;
-    var y: i32 = @min(dy0, dy1);
-    while (y < @max(dy0, dy1)) : (y += 1) {
-        if (y < 0 or y >= dst.height) continue;
-        var x: i32 = @min(dx0, dx1);
-        while (x < @max(dx0, dx1)) : (x += 1) {
-            if (x < 0 or x >= dst.width) continue;
+    if (dw == 0 or dh == 0 or sx1 == sx0 or sy1 == sy0) return;
+    const rect = s.clearRect(dst);
+    const linear = filter == gl.LINEAR and src.samples == 1 and (@abs(dw) != @abs(sx1 - sx0) or @abs(dh) != @abs(sy1 - sy0));
+    const top = @min(@max(dy0, dy1), @as(i32, @intCast(rect.y1)));
+    const right = @min(@max(dx0, dx1), @as(i32, @intCast(rect.x1)));
+    var y: i32 = @max(@min(dy0, dy1), @as(i32, @intCast(rect.y0)));
+    while (y < top) : (y += 1) {
+        var x: i32 = @max(@min(dx0, dx1), @as(i32, @intCast(rect.x0)));
+        while (x < right) : (x += 1) {
             const fx = (@as(f32, @floatFromInt(x - dx0)) + 0.5) / @as(f32, @floatFromInt(dw));
             const fy = (@as(f32, @floatFromInt(y - dy0)) + 0.5) / @as(f32, @floatFromInt(dh));
-            const sx: i32 = @intFromFloat(@floor(@as(f32, @floatFromInt(sx0)) + fx * @as(f32, @floatFromInt(sx1 - sx0))));
-            const sy: i32 = @intFromFloat(@floor(@as(f32, @floatFromInt(sy0)) + fy * @as(f32, @floatFromInt(sy1 - sy0))));
+            const px = @as(f32, @floatFromInt(sx0)) + fx * @as(f32, @floatFromInt(sx1 - sx0));
+            const py = @as(f32, @floatFromInt(sy0)) + fy * @as(f32, @floatFromInt(sy1 - sy0));
+            const sx: i32 = @intFromFloat(@floor(px));
+            const sy: i32 = @intFromFloat(@floor(py));
             if (sx < 0 or sy < 0 or sx >= src.width or sy >= src.height) continue;
-            const ux: usize = @intCast(x);
-            const uy: usize = @intCast(y);
-            const usx: usize = @intCast(sx);
-            const usy: usize = @intCast(sy);
             if (mask & gl.COLOR_BUFFER_BIT != 0) {
-                if (src.colors[0]) |sl| {
-                    const c = sl.image.loadColorRaw(sl.offset() + usy * sl.image.width + usx);
-                    for (dst.colors) |maybe| {
-                        const dl = maybe orelse continue;
-                        dl.image.storeColorRaw(dl.offset() + uy * dl.image.width + ux, c);
-                    }
+                const sl = src.colors[0].?;
+                const i = texel(sl, sx, sy);
+                for (dst.colors) |maybe| {
+                    const dl = maybe orelse continue;
+                    const o = texel(dl, x, y);
+                    if (src.samples > 1) {
+                        multisample.resolve(sl.image, i, dl.image, o);
+                    } else if (sl.image.format.isInteger()) {
+                        dl.image.storeInt(o, sl.image.fetch(i), @splat(true));
+                    } else if (linear) {
+                        dl.image.storeColor(o, bilinear(sl, px, py), @splat(true));
+                    } else if (sl.image.format.srgb == dl.image.format.srgb) {
+                        dl.image.storeColorRaw(o, sl.image.loadColorRaw(i));
+                    } else dl.image.storeColor(o, sl.image.loadColor(i), @splat(true));
                 }
             }
             if (mask & gl.DEPTH_BUFFER_BIT != 0) {
-                if (src.depth) |sl| if (dst.depth) |dl| {
-                    dl.image.storeDepth(dl.offset() + uy * dl.image.width + ux, sl.image.loadDepth(sl.offset() + usy * sl.image.width + usx));
-                };
+                dst.depth.?.image.storeDepth(texel(dst.depth.?, x, y), src.depth.?.image.loadDepth(texel(src.depth.?, sx, sy)));
             }
             if (mask & gl.STENCIL_BUFFER_BIT != 0) {
-                if (src.stencil) |sl| if (dst.stencil) |dl| {
-                    dl.image.storeStencil(dl.offset() + uy * dl.image.width + ux, sl.image.loadStencil(sl.offset() + usy * sl.image.width + usx));
-                };
+                dst.stencil.?.image.storeStencil(texel(dst.stencil.?, x, y), src.stencil.?.image.loadStencil(texel(src.stencil.?, sx, sy)));
             }
         }
     }
+}
+
+fn texel(l: State.Target.Layer, x: i32, y: i32) usize {
+    return l.offset() + @as(usize, @intCast(y)) * l.image.width + @as(usize, @intCast(x));
+}
+
+/// The color at a point, between pixels' centers.
+fn bilinear(l: State.Target.Layer, x: f32, y: f32) [4]f32 {
+    const u = x - 0.5;
+    const v = y - 0.5;
+    const a = u - @floor(u);
+    const b = v - @floor(v);
+    const max_x: i32 = @intCast(l.image.width - 1);
+    const max_y: i32 = @intCast(l.image.height - 1);
+    const ix: i32 = @intFromFloat(@floor(u));
+    const iy: i32 = @intFromFloat(@floor(v));
+    const xs = [2]i32{ std.math.clamp(ix, 0, max_x), std.math.clamp(ix + 1, 0, max_x) };
+    const ys = [2]i32{ std.math.clamp(iy, 0, max_y), std.math.clamp(iy + 1, 0, max_y) };
+    var out: [4]f32 = undefined;
+    const c00 = l.image.loadColor(texel(l, xs[0], ys[0]));
+    const c10 = l.image.loadColor(texel(l, xs[1], ys[0]));
+    const c01 = l.image.loadColor(texel(l, xs[0], ys[1]));
+    const c11 = l.image.loadColor(texel(l, xs[1], ys[1]));
+    for (&out, c00, c10, c01, c11) |*o, p, q, r, t| {
+        o.* = (p * (1 - a) + q * a) * (1 - b) + (r * (1 - a) + t * a) * b;
+    }
+    return out;
 }

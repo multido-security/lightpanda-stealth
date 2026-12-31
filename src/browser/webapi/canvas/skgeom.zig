@@ -141,6 +141,52 @@ pub const Matrix = struct {
         };
     }
 
+    /// SkMatrix::invert.
+    pub fn invert(m: Matrix) ?Matrix {
+        if (m.kx == 0 and m.ky == 0) {
+            if (m.sx == 0 or m.sy == 0) return null;
+            const ix = 1 / m.sx;
+            const iy = 1 / m.sy;
+            return .{ .sx = ix, .sy = iy, .tx = -m.tx * ix, .ty = -m.ty * iy };
+        }
+        const sx: f64 = m.sx;
+        const sy: f64 = m.sy;
+        const kx: f64 = m.kx;
+        const ky: f64 = m.ky;
+        const det = sx * sy - kx * ky;
+        if (!std.math.isFinite(det) or @abs(det) <= @as(f64, nearly_zero) * nearly_zero * nearly_zero) return null;
+        const k = 1 / det;
+        return .{
+            .sx = @floatCast(sy * k),
+            .kx = @floatCast(-kx * k),
+            .tx = @floatCast((kx * m.ty - sy * m.tx) * k),
+            .ky = @floatCast(-ky * k),
+            .sy = @floatCast(sx * k),
+            .ty = @floatCast((ky * m.tx - sx * m.ty) * k),
+        };
+    }
+
+    /// SkMatrix::rectStaysRect.
+    pub fn keepsRects(m: Matrix) bool {
+        if (m.kx == 0 and m.ky == 0) return m.sx != 0 and m.sy != 0;
+        return m.sx == 0 and m.sy == 0 and m.kx != 0 and m.ky != 0;
+    }
+
+    /// SkMatrix::mapRect, for one that keeps rectangles.
+    pub fn mapRect(m: Matrix, r: Rect) Rect {
+        const a = m.mapPoint(.{ .x = r.left, .y = r.top });
+        const b = m.mapPoint(.{ .x = r.right, .y = r.bottom });
+        return .{ .left = @min(a.x, b.x), .top = @min(a.y, b.y), .right = @max(a.x, b.x), .bottom = @max(a.y, b.y) };
+    }
+
+    /// SkMatrixPriv::ComputeResScaleForStroking.
+    pub fn strokeScale(m: Matrix) f32 {
+        const x = @sqrt(m.sx * m.sx + m.ky * m.ky);
+        const y = @sqrt(m.kx * m.kx + m.sy * m.sy);
+        const k = @max(x, y);
+        return if (std.math.isFinite(x) and std.math.isFinite(y) and k > 0) k else 1;
+    }
+
     /// SkMatrix::setConcat(a, b), the product a * b.
     pub fn concat(a: Matrix, b: Matrix) Matrix {
         return .{
@@ -192,6 +238,89 @@ pub fn ptsInVerb(v: Verb) usize {
         .cubic => 3,
         .close => 0,
     };
+}
+
+fn normalized(x_: f32, y_: f32) [2]f64 {
+    @setFloatMode(.strict);
+    const x: f64 = x_;
+    const y: f64 = y_;
+    const len = @sqrt(x * x + y * y);
+    return .{ x / len, y / len };
+}
+
+fn rectCorners(r: Rect) [4]Point {
+    return .{
+        .{ .x = r.left, .y = r.top },
+        .{ .x = r.right, .y = r.top },
+        .{ .x = r.right, .y = r.bottom },
+        .{ .x = r.left, .y = r.bottom },
+    };
+}
+
+fn allZero(radii: [4]Point) bool {
+    for (radii) |p| {
+        if (p.x != 0 or p.y != 0) return false;
+    }
+    return true;
+}
+
+/// SkRRect::computeType's oval: one radius all round, at least half the
+/// rectangle.
+fn isOval(rect: Rect, radii: [4]Point) bool {
+    for (radii[1..]) |p| {
+        if (!p.eql(radii[0])) return false;
+    }
+    return radii[0].x >= rect.width() * 0.5 and radii[0].y >= rect.height() * 0.5;
+}
+
+/// SkRRect::setRectRadii: a corner with an empty radius is square, and
+/// radii that don't fit a side shrink together.
+fn rrectRadii(rect: Rect, radii_: [4]Point) [4]Point {
+    var radii = radii_;
+    const clampToZero = struct {
+        fn f(rs: *[4]Point) void {
+            for (rs) |*p| {
+                if (p.x <= 0 or p.y <= 0) p.* = .{ .x = 0, .y = 0 };
+            }
+        }
+    }.f;
+    clampToZero(&radii);
+    const width: f64 = @as(f64, rect.right) - @as(f64, rect.left);
+    const height: f64 = @as(f64, rect.bottom) - @as(f64, rect.top);
+    const sides = [4]struct { *f32, *f32, f64 }{
+        .{ &radii[0].x, &radii[1].x, width },
+        .{ &radii[1].y, &radii[2].y, height },
+        .{ &radii[2].x, &radii[3].x, width },
+        .{ &radii[3].y, &radii[0].y, height },
+    };
+    var k: f64 = 1;
+    for (sides) |s| {
+        const sum = @as(f64, s[0].*) + @as(f64, s[1].*);
+        if (sum > s[2]) k = @min(k, s[2] / sum);
+    }
+    for (sides) |s| {
+        // flush_to_zero: a radius lost in the other's rounding is nothing.
+        if (s[0].* + s[1].* == s[0].*) {
+            s[1].* = 0;
+        } else if (s[0].* + s[1].* == s[1].*) s[0].* = 0;
+    }
+    if (k < 1) {
+        for (sides) |s| {
+            const a = s[0];
+            const b = s[1];
+            a.* = @floatCast(@as(f64, a.*) * k);
+            b.* = @floatCast(@as(f64, b.*) * k);
+            if (@as(f64, a.* + b.*) > s[2]) {
+                const small = if (a.* > b.*) b else a;
+                const large = if (a.* > b.*) a else b;
+                var v: f32 = @floatCast(s[2] - @as(f64, small.*));
+                while (@as(f64, v + small.*) > s[2]) v = std.math.nextAfter(f32, v, 0);
+                large.* = v;
+            }
+        }
+    }
+    clampToZero(&radii);
+    return radii;
 }
 
 /// SkPathBuilder, as far as canvas paths use it.
@@ -382,6 +511,160 @@ pub const Builder = struct {
         try self.lineTo(allocator, p);
     }
 
+    /// SkPathBuilder's SVG arc: from the last point to `end` on an ellipse
+    /// turned by `angle` degrees.
+    pub fn svgArcTo(self: *Builder, allocator: Allocator, radii: Point, angle: f32, large: bool, sweep: bool, end: Point) !void {
+        const start = self.lastPoint() orelse Point{ .x = 0, .y = 0 };
+        if (radii.x == 0 or radii.y == 0 or start.eql(end)) return self.lineTo(allocator, end);
+        var rx = @abs(radii.x);
+        var ry = @abs(radii.y);
+        const back = Matrix.rotate(-angle);
+        const mid = back.mapPoint(.{ .x = (start.x - end.x) * 0.5, .y = (start.y - end.y) * 0.5 });
+        const radii_scale = mid.x * mid.x / (rx * rx) + mid.y * mid.y / (ry * ry);
+        if (radii_scale > 1) {
+            const grow = @sqrt(radii_scale);
+            rx *= grow;
+            ry *= grow;
+        }
+        const unit = (Matrix{ .sx = 1 / rx, .sy = 1 / ry }).concat(back);
+        const p0 = unit.mapPoint(start);
+        const p1 = unit.mapPoint(end);
+        var dx = p1.x - p0.x;
+        var dy = p1.y - p0.y;
+        const d = dx * dx + dy * dy;
+        var k = @sqrt(@max(1 / d - 0.25, 0));
+        if (sweep == large) k = -k;
+        dx *= k;
+        dy *= k;
+        const center: Point = .{ .x = (p0.x + p1.x) * 0.5 - dy, .y = (p0.y + p1.y) * 0.5 + dx };
+        const theta1 = std.math.atan2(p0.y - center.y, p0.x - center.x);
+        const theta2 = std.math.atan2(p1.y - center.y, p1.x - center.x);
+        var arc = theta2 - theta1;
+        if (arc < 0 and sweep) {
+            arc += two_pi;
+        } else if (arc > 0 and !sweep) {
+            arc -= two_pi;
+        }
+        if (!std.math.isFinite(arc) or @abs(arc) < pi / (1000.0 * 1000.0)) return self.lineTo(allocator, end);
+
+        const out = Matrix.rotate(angle).preScale(rx, ry);
+        const segments = @ceil(@abs(arc / (2 * pi / 3)));
+        const step = arc / segments;
+        const t = @tan(0.5 * step);
+        if (!std.math.isFinite(t)) return;
+        const w = @sqrt(0.5 + @cos(step) * 0.5);
+        // A quarter of an ellipse on whole numbers stays on them.
+        const whole = @abs(pi / 2.0 - @abs(step)) <= nearly_zero and
+            rx == @floor(rx) and ry == @floor(ry) and end.x == @floor(end.x) and end.y == @floor(end.y);
+        var theta = theta1;
+        for (0..@intFromFloat(segments)) |_| {
+            theta += step;
+            const sin = sinSnapToZero(theta);
+            const cos = cosSnapToZero(theta);
+            const at: Point = .{ .x = cos + center.x, .y = sin + center.y };
+            var c = out.mapPoint(.{ .x = at.x + t * sin, .y = at.y - t * cos });
+            var to = out.mapPoint(at);
+            if (whole) {
+                c = .{ .x = @floor(c.x + 0.5), .y = @floor(c.y + 0.5) };
+                to = .{ .x = @floor(to.x + 0.5), .y = @floor(to.y + 0.5) };
+            }
+            try self.conicTo(allocator, c, to, w);
+        }
+        self.points.items[self.points.items.len - 1] = end;
+    }
+
+    /// SkPathBuilder::addRRect(SkRRect(rect, radii), dir, index), the radii
+    /// from the top left corner clockwise.
+    pub fn addRRect(self: *Builder, allocator: Allocator, rect: Rect, radii_: [4]Point, dir: Direction, index: u32) !void {
+        const radii = rrectRadii(rect, radii_);
+        const cw = dir == .cw;
+        if (rect.isEmpty() or allZero(radii)) return self.addRect(allocator, rect, dir, (index + 1) / 2);
+        if (isOval(rect, radii)) return self.addOval(allocator, rect, dir, index / 2);
+        const l = rect.left;
+        const t = rect.top;
+        const r = rect.right;
+        const b = rect.bottom;
+        const around = [8]Point{
+            .{ .x = l + radii[0].x, .y = t },
+            .{ .x = r - radii[1].x, .y = t },
+            .{ .x = r, .y = t + radii[1].y },
+            .{ .x = r, .y = b - radii[2].y },
+            .{ .x = r - radii[2].x, .y = b },
+            .{ .x = l + radii[3].x, .y = b },
+            .{ .x = l, .y = b - radii[3].y },
+            .{ .x = l, .y = t + radii[0].y },
+        };
+        const corners = rectCorners(rect);
+        var ai = index % 8;
+        var ci = (index / 2 + @as(u32, if (cw) 0 else 1)) % 4;
+        const astep: u32 = if (cw) 1 else 7;
+        const cstep: u32 = if (cw) 1 else 3;
+        const starts_with_conic = ((index & 1) == 1) == cw;
+        try self.moveTo(allocator, around[ai]);
+        for (0..4) |i| {
+            if (!starts_with_conic) {
+                ai = (ai + astep) % 8;
+                try self.lineTo(allocator, around[ai]);
+            }
+            ci = (ci + cstep) % 4;
+            ai = (ai + astep) % 8;
+            try self.conicTo(allocator, corners[ci], around[ai], root2_over_2);
+            if (starts_with_conic and i < 3) {
+                ai = (ai + astep) % 8;
+                try self.lineTo(allocator, around[ai]);
+            }
+        }
+        try self.close(allocator);
+    }
+
+    /// SkPathBuilder::addRect(rect, dir, index).
+    pub fn addRect(self: *Builder, allocator: Allocator, rect: Rect, dir: Direction, index: u32) !void {
+        const corners = rectCorners(rect);
+        const step: u32 = if (dir == .cw) 1 else 3;
+        var i = index % 4;
+        try self.moveTo(allocator, corners[i]);
+        for (0..3) |_| {
+            i = (i + step) % 4;
+            try self.lineTo(allocator, corners[i]);
+        }
+        try self.close(allocator);
+    }
+
+    /// SkPathBuilder::arcTo(p1, p2, radius): the arc tangent to the lines
+    /// from the last point to p1 and from p1 to p2.
+    pub fn tangentArcTo(self: *Builder, allocator: Allocator, p1: Point, p2: Point, radius: f32) !void {
+        try self.ensureMove(allocator);
+        if (radius == 0) return self.lineTo(allocator, p1);
+        const start = self.lastPoint().?;
+        const before = normalized(p1.x - start.x, p1.y - start.y);
+        const after = normalized(p2.x - p1.x, p2.y - p1.y);
+        const cosh = before[0] * after[0] + before[1] * after[1];
+        const sinh = before[0] * after[1] - before[1] * after[0];
+        const finite = std.math.isFinite(before[0]) and std.math.isFinite(before[1]) and
+            std.math.isFinite(after[0]) and std.math.isFinite(after[1]);
+        if (!finite or nearlyZero(@floatCast(sinh), nearly_zero)) return self.lineTo(allocator, p1);
+        const dist: f32 = @abs(@as(f32, @floatCast(@as(f64, radius) * (1 - cosh) / sinh)));
+        const from: Point = .{
+            .x = @floatCast(@as(f64, p1.x) - @as(f64, dist) * before[0]),
+            .y = @floatCast(@as(f64, p1.y) - @as(f64, dist) * before[1]),
+        };
+        const step = setLength(.{ .x = @floatCast(after[0]), .y = @floatCast(after[1]) }, dist);
+        try self.lineTo(allocator, from);
+        const weight = @sqrt(@as(f32, @floatCast(0.5 + cosh * 0.5)));
+        try self.conicTo(allocator, p1, .{ .x = p1.x + step.x, .y = p1.y + step.y }, weight);
+    }
+
+    /// SkPathBuilder::addPath(src, matrix, kAppend).
+    pub fn addPath(self: *Builder, allocator: Allocator, src: *const Builder, m: Matrix) !void {
+        if (src.verbs.items.len == 0) return;
+        const base = self.points.items.len;
+        try self.verbs.appendSlice(allocator, src.verbs.items);
+        try self.weights.appendSlice(allocator, src.weights.items);
+        try self.points.ensureUnusedCapacity(allocator, src.points.items.len);
+        for (src.points.items) |p| self.points.appendAssumeCapacity(m.mapPoint(p));
+        self.last_move = base + src.last_move;
+    }
+
     /// Blink's PathBuilder::AddEllipse(center, rx, ry, start, end) with
     /// radians already canonicalized: a full turn as two half turns.
     pub fn addEllipse(self: *Builder, allocator: Allocator, cx: f32, cy: f32, rx: f32, ry: f32, start: f32, end: f32) !void {
@@ -476,6 +759,28 @@ pub const Path = struct {
     verbs: []const Verb,
     points: []const Point,
     weights: []const f32,
+
+    /// SkPath::isRect, for a path of one contour: its rectangle, when it is
+    /// no more than one.
+    pub fn asRect(self: Path) ?Rect {
+        var lines: usize = 0;
+        for (self.verbs, 0..) |v, i| switch (v) {
+            .move => if (i != 0) return null,
+            .line => lines += 1,
+            .close => if (i + 1 != self.verbs.len) return null,
+            else => return null,
+        };
+        const p = self.points;
+        if (p.len != lines + 1 or (lines != 3 and lines != 4)) return null;
+        if (lines == 4 and !p[4].eql(p[0])) return null;
+        const across = p[0].y == p[1].y;
+        for (0..4) |i| {
+            const a = p[i];
+            const b = p[(i + 1) % 4];
+            if (if (across == (i % 2 == 0)) a.y != b.y else a.x != b.x) return null;
+        }
+        return .bounds(p[0..4]);
+    }
 };
 
 pub const Conic = struct {
@@ -506,6 +811,106 @@ pub const Conic = struct {
             .{ .pts = .{ p0, .{ .x = (p0.x + wp1.x) * scale, .y = (p0.y + wp1.y) * scale }, m }, .w = new_w },
             .{ .pts = .{ m, .{ .x = (wp1.x + p2.x) * scale, .y = (wp1.y + p2.y) * scale }, p2 }, .w = new_w },
         };
+    }
+
+    /// SkConicCoeff: the numerator's and denominator's coefficients.
+    const Coeff = struct {
+        a: [3]f32,
+        b: [3]f32,
+        c: [3]f32,
+
+        fn of(self: *const Conic) Coeff {
+            var r: Coeff = undefined;
+            const p = self.pts;
+            inline for (0..3) |i| {
+                const p0: f32 = if (i == 0) p[0].x else if (i == 1) p[0].y else 1;
+                const p1w: f32 = if (i == 0) p[1].x * self.w else if (i == 1) p[1].y * self.w else self.w;
+                const p2: f32 = if (i == 0) p[2].x else if (i == 1) p[2].y else 1;
+                r.c[i] = p0;
+                r.b[i] = 2 * (p1w - p0);
+                r.a[i] = if (i == 2) 0 - r.b[i] else p2 - 2 * p1w + p0;
+            }
+            return r;
+        }
+
+        fn eval(self: *const Coeff, t: f32) [3]f32 {
+            var r: [3]f32 = undefined;
+            inline for (0..3) |i| r[i] = (self.a[i] * t + self.b[i]) * t + self.c[i];
+            return r;
+        }
+    };
+
+    fn project(v: [3]f32) Point {
+        return .{ .x = v[0] / v[2], .y = v[1] / v[2] };
+    }
+
+    /// SkConic::evalAt.
+    pub fn evalAt(self: *const Conic, t: f32) Point {
+        @setFloatMode(.strict);
+        return project(Coeff.of(self).eval(t));
+    }
+
+    /// SkConic::evalTangentAt.
+    pub fn tangentAt(self: *const Conic, t: f32) Point {
+        const p = self.pts;
+        if ((t == 0 and p[0].eql(p[1])) or (t == 1 and p[1].eql(p[2]))) return p[2].sub(p[0]);
+        const p20 = p[2].sub(p[0]);
+        const p10 = p[1].sub(p[0]);
+        const axis = struct {
+            fn f(w: f32, b: f32, c_: f32, at: f32) f32 {
+                const c = w * c_;
+                const a = w * b - b;
+                return (a * at + (b - c - c)) * at + c;
+            }
+        }.f;
+        return .{ .x = axis(self.w, p20.x, p10.x, t), .y = axis(self.w, p20.y, p10.y, t) };
+    }
+
+    /// SkConic::chopAt(t).
+    pub fn chopAt(self: *const Conic, t: f32) ?[2]Conic {
+        @setFloatMode(.strict);
+        const p = self.pts;
+        const src = [3][3]f32{
+            .{ p[0].x, p[0].y, 1 },
+            .{ p[1].x * self.w, p[1].y * self.w, self.w },
+            .{ p[2].x, p[2].y, 1 },
+        };
+        var ab: [3]f32 = undefined;
+        var bc: [3]f32 = undefined;
+        var mid: [3]f32 = undefined;
+        for (0..3) |i| {
+            ab[i] = src[0][i] + (src[1][i] - src[0][i]) * t;
+            bc[i] = src[1][i] + (src[2][i] - src[1][i]) * t;
+            mid[i] = ab[i] + (bc[i] - ab[i]) * t;
+        }
+        const root = @sqrt(mid[2]);
+        const m = project(mid);
+        const r = [2]Conic{
+            .{ .pts = .{ p[0], project(ab), m }, .w = ab[2] / root },
+            .{ .pts = .{ m, project(bc), p[2] }, .w = bc[2] / root },
+        };
+        for (r) |c| {
+            for (c.pts) |q| {
+                if (!q.isFinite()) return null;
+            }
+        }
+        return r;
+    }
+
+    /// SkConic::chopAt(t1, t2): the part between them.
+    pub fn between2(self: *const Conic, t1: f32, t2: f32) Conic {
+        @setFloatMode(.strict);
+        if (t1 == 0 and t2 == 1) return self.*;
+        if (t1 == 0 or t2 == 1) {
+            if (self.chopAt(if (t1 != 0) t1 else t2)) |pair| return pair[if (t1 != 0) 1 else 0];
+        }
+        const coeff: Coeff = .of(self);
+        const a = coeff.eval(t1);
+        const d = coeff.eval((t1 + t2) / 2);
+        const c = coeff.eval(t2);
+        var b: [3]f32 = undefined;
+        for (0..3) |i| b[i] = 2 * d[i] - (a[i] + c[i]) * 0.5;
+        return .{ .pts = .{ project(a), project(b), project(c) }, .w = b[2] / @sqrt(a[2] * c[2]) };
     }
 
     /// SkConic::computeQuadPOW2.

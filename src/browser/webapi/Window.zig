@@ -622,7 +622,7 @@ fn fetchLater(_: *const Window, input: Fetch.Input, init_: ?js.Value, frame: *Fr
 
 fn createImageBitmap(
     _: *const Window,
-    source: ImageBitmap.Source,
+    source: js.Value,
     sx_or_options: ?js.Value,
     sy: ?js.Value,
     sw: ?js.Value,

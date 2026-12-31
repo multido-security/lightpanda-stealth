@@ -24,6 +24,8 @@ const gl = @import("gl.zig");
 const glsl = @import("glsl.zig");
 const State = @import("State.zig");
 const objects = @import("objects.zig");
+const feedback = @import("feedback.zig");
+const limits = @import("limits.zig");
 
 const WebGLShader = objects.WebGLShader;
 const WebGLProgram = objects.WebGLProgram;
@@ -206,6 +208,7 @@ fn linkPrecheck(vs: ?*WebGLShader, fs: ?*WebGLShader) ?[]const u8 {
 
 pub fn linkProgram(s: *State, program: *WebGLProgram) !void {
     if (!usable(s, program)) return;
+    if (feedback.uses(s, program)) return s.setError(gl.INVALID_OPERATION);
     if (program._linked) |old| old.deinit();
     program._linked = null;
     program._link_status = false;
@@ -218,7 +221,12 @@ pub fn linkProgram(s: *State, program: *WebGLProgram) !void {
         program._log = try s.gpa.dupe(u8, log);
         return;
     }
-    const result = try glsl.link(s.gpa, vs.?._compiled.?, fs.?._compiled.?, program._bindings.items, objects.max_vertex_attribs);
+    const result = try glsl.link(s.gpa, vs.?._compiled.?, fs.?._compiled.?, .{
+        .bindings = program._bindings.items,
+        .max_vertex_attribs = objects.max_vertex_attribs,
+        .captured = program._captured,
+        .separate = program._separate,
+    });
     program._log = result.log;
     const linked = result.program orelse return;
     program._linked = linked;
@@ -229,9 +237,145 @@ pub fn linkProgram(s: *State, program: *WebGLProgram) !void {
     const uniforms = try s.gpa.alloc(u32, linked.uniform_slots);
     @memset(uniforms, 0);
     program._uniforms = uniforms;
+    program._captured_separate = program._separate;
+    s.gpa.free(program._block_bindings);
+    program._block_bindings = &.{};
+    program._block_bindings = try s.gpa.alloc(u32, linked.blocks.len);
+    @memset(program._block_bindings, 0);
+}
+
+// == Transform feedback ==
+
+pub fn transformFeedbackVaryings(s: *State, program: *WebGLProgram, names: []const []const u8, mode: u32) !void {
+    if (!usable(s, program)) return;
+    if (mode != gl.INTERLEAVED_ATTRIBS and mode != gl.SEPARATE_ATTRIBS) return s.setError(gl.INVALID_ENUM);
+    if (mode == gl.SEPARATE_ATTRIBS and names.len > objects.max_transform_feedback_buffers) return s.setError(gl.INVALID_VALUE);
+    const copy = try s.gpa.alloc([]const u8, names.len);
+    for (copy, names) |*c, name| c.* = try s.gpa.dupe(u8, name);
+    for (program._captured) |name| s.gpa.free(name);
+    s.gpa.free(program._captured);
+    program._captured = copy;
+    program._separate = mode == gl.SEPARATE_ATTRIBS;
+}
+
+pub fn getTransformFeedbackVarying(s: *State, program: *WebGLProgram, index: u32) !?*WebGLActiveInfo {
+    const linked = linkedProgram(s, program) orelse return null;
+    if (index >= linked.captured.len) {
+        s.setError(gl.INVALID_VALUE);
+        return null;
+    }
+    const c = linked.captured[index];
+    return try s.factory.create(WebGLActiveInfo{ ._size = 1, ._type = c.type.glEnum(), ._name = c.name });
+}
+
+// == Uniform blocks ==
+
+pub fn getUniformBlockIndex(s: *State, program: *WebGLProgram, name: []const u8) u32 {
+    if (!usable(s, program)) return gl.INVALID_INDEX;
+    const linked = program._linked orelse return gl.INVALID_INDEX;
+    for (linked.blocks, 0..) |b, i| {
+        if (std.mem.eql(u8, b.name, name)) return @intCast(i);
+    }
+    return gl.INVALID_INDEX;
+}
+
+fn block(s: *State, program: *WebGLProgram, index: u32) ?*const glsl.Block {
+    if (!usable(s, program)) return null;
+    const blocks = if (program._linked) |l| l.blocks else &.{};
+    if (index >= blocks.len) {
+        s.setError(gl.INVALID_VALUE);
+        return null;
+    }
+    return &blocks[index];
+}
+
+pub fn getActiveUniformBlockName(s: *State, program: *WebGLProgram, index: u32) ?[]const u8 {
+    return (block(s, program, index) orelse return null).name;
+}
+
+pub fn uniformBlockBinding(s: *State, program: *WebGLProgram, index: u32, binding: u32) void {
+    _ = block(s, program, index) orelse return;
+    if (binding >= s.uniform_bindings.len) return s.setError(gl.INVALID_VALUE);
+    program._block_bindings[index] = binding;
+}
+
+pub const BlockParameter = union(enum) { int: i64, bool: bool, indices: []const u32 };
+
+pub fn getActiveUniformBlockParameter(s: *State, allocator: std.mem.Allocator, program: *WebGLProgram, index: u32, pname: u32) !?BlockParameter {
+    const b = block(s, program, index) orelse return null;
+    switch (pname) {
+        gl.UNIFORM_BLOCK_BINDING => return .{ .int = program._block_bindings[index] },
+        gl.UNIFORM_BLOCK_DATA_SIZE => return .{ .int = std.mem.alignForward(u32, b.size, limits.current.uniform_block_size_alignment) },
+        gl.UNIFORM_BLOCK_ACTIVE_UNIFORMS => return .{ .int = b.uniform_count },
+        gl.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES => {
+            const out = try allocator.alloc(u32, b.uniform_count);
+            for (out, 0..) |*o, i| o.* = b.first_uniform + @as(u32, @intCast(i));
+            return .{ .indices = out };
+        },
+        gl.UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER => return .{ .bool = b.in_vertex },
+        gl.UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER => return .{ .bool = b.in_fragment },
+        else => {
+            s.setError(gl.INVALID_ENUM);
+            return null;
+        },
+    }
+}
+
+pub fn getUniformIndices(s: *State, allocator: std.mem.Allocator, program: *WebGLProgram, names: []const []const u8) !?[]const u32 {
+    if (!usable(s, program)) return null;
+    const uniforms = if (program._linked) |l| l.uniforms else &.{};
+    const out = try allocator.alloc(u32, names.len);
+    for (out, names) |*o, name| {
+        o.* = gl.INVALID_INDEX;
+        for (uniforms, 0..) |u, i| {
+            const bare = if (u.array_len > 0 and std.mem.endsWith(u8, name, "[0]")) name[0 .. name.len - 3] else name;
+            if (std.mem.eql(u8, u.name, bare)) o.* = @intCast(i);
+        }
+    }
+    return out;
+}
+
+pub const UniformProperties = union(enum) { ints: []const i64, bools: []const bool };
+
+pub fn getActiveUniforms(s: *State, allocator: std.mem.Allocator, program: *WebGLProgram, indices: []const u32, pname: u32) !?UniformProperties {
+    if (!usable(s, program)) return null;
+    switch (pname) {
+        gl.UNIFORM_TYPE, gl.UNIFORM_SIZE, gl.UNIFORM_BLOCK_INDEX, gl.UNIFORM_OFFSET, gl.UNIFORM_ARRAY_STRIDE, gl.UNIFORM_MATRIX_STRIDE, gl.UNIFORM_IS_ROW_MAJOR => {},
+        else => {
+            s.setError(gl.INVALID_ENUM);
+            return null;
+        },
+    }
+    const uniforms = if (program._linked) |l| l.uniforms else &.{};
+    for (indices) |i| if (i >= uniforms.len) {
+        s.setError(gl.INVALID_VALUE);
+        return null;
+    };
+    if (pname == gl.UNIFORM_IS_ROW_MAJOR) {
+        const out = try allocator.alloc(bool, indices.len);
+        for (out, indices) |*o, i| o.* = if (uniforms[i].member) |m| m.row_major else false;
+        return .{ .bools = out };
+    }
+    const out = try allocator.alloc(i64, indices.len);
+    for (out, indices) |*o, i| {
+        const u = uniforms[i];
+        o.* = switch (pname) {
+            gl.UNIFORM_TYPE => u.type.glEnum(),
+            gl.UNIFORM_SIZE => @max(u.array_len, 1),
+            else => if (u.member) |m| switch (pname) {
+                gl.UNIFORM_BLOCK_INDEX => m.block,
+                gl.UNIFORM_OFFSET => m.offset,
+                gl.UNIFORM_ARRAY_STRIDE => m.array_stride,
+                else => m.matrix_stride,
+            } else -1,
+        };
+    }
+    return .{ .ints = out };
 }
 
 pub fn useProgram(s: *State, program: ?*WebGLProgram) void {
+    const f = s.feedback();
+    if (f._active and !f._paused) return s.setError(gl.INVALID_OPERATION);
     if (program) |p| {
         if (!s.ownsAlive(p)) return;
         if (!p._link_status) return s.setError(gl.INVALID_OPERATION);
@@ -264,8 +408,10 @@ pub fn getProgramParameter(s: *State, program: *WebGLProgram, pname: u32) ?Shade
         else => {},
     }
     if (s.isWebGL2()) switch (pname) {
-        gl.ACTIVE_UNIFORM_BLOCKS, gl.TRANSFORM_FEEDBACK_VARYINGS => return .{ .int = 0 },
-        gl.TRANSFORM_FEEDBACK_BUFFER_MODE => return .{ .int = gl.SEPARATE_ATTRIBS },
+        gl.ACTIVE_UNIFORM_BLOCKS => return .{ .int = if (linked) |l| @intCast(l.blocks.len) else 0 },
+        gl.TRANSFORM_FEEDBACK_VARYINGS => return .{ .int = if (linked) |l| @intCast(l.captured.len) else 0 },
+        // ANGLE: 0 with nothing captured.
+        gl.TRANSFORM_FEEDBACK_BUFFER_MODE => return .{ .int = if (linked == null or linked.?.captured.len == 0) 0 else if (program._captured_separate) gl.SEPARATE_ATTRIBS else gl.INTERLEAVED_ATTRIBS },
         else => {},
     };
     s.setError(gl.INVALID_ENUM);

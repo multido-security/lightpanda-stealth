@@ -1024,7 +1024,7 @@ pub fn texture(m: *Machine, n: *const Node) [*]u32 {
     const pn = n.imm;
     var coord: [4]f32 = .{ 0, 0, 0, 0 };
     for (0..pn) |x| coord[x] = f(p[x]);
-    var ref: f32 = 0;
+    var ref: ?f32 = null;
     if (n.flags & ir.Tex.proj != 0) {
         const q = coord[pn - 1];
         for (0..3) |x| coord[x] /= q;
@@ -1045,9 +1045,9 @@ pub fn texture(m: *Machine, n: *const Node) [*]u32 {
             coord[x] += @as(f32, @floatFromInt(offset[x])) / sz;
         }
     }
-    const r = sampler.sample(sampler.ctx, unit, dim, .{ coord[0], coord[1], coord[2] }, lod, bias);
+    const r = sampler.sample(sampler.ctx, unit, dim, .{ coord[0], coord[1], coord[2] }, lod, bias, ref);
     if (n.flags & ir.Tex.shadow != 0) {
-        d[0] = w(if (ref <= f(r[0])) 1.0 else 0.0);
+        d[0] = r[0];
         return d;
     }
     @memcpy(d[0..4], &r);

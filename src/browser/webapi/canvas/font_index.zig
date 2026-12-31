@@ -80,6 +80,12 @@ pub fn fallbackFor(io: Io, codepoint: u21, weight: u16, italic: bool) ?Match {
     return global.fallbackFor(io, codepoint, weight, italic);
 }
 
+/// The regular face of family `name` made bold or slanted, if it has
+/// `codepoint`.
+pub fn regularFor(io: Io, name: []const u8, codepoint: u21, weight: u16, italic: bool) ?Match {
+    return global.regularFor(io, name, codepoint, weight, italic);
+}
+
 /// Replaces the process-wide index with a fresh one scanning `roots` (null =
 /// the default directories). Frees the old one, so every Match returned
 /// before (and its font) becomes invalid: tests only, with no other thread
@@ -225,20 +231,21 @@ const sans_families: []const []const u8 = &.{ "Arial", "DejaVu Sans", "Noto Sans
 const mono_families: []const []const u8 = &.{ "DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono", "Noto Mono", "Ubuntu Mono", "FreeMono" };
 const emoji_families: []const []const u8 = &.{ "Noto Color Emoji", "Twemoji", "JoyPixels", "Arial", "DejaVu Sans" };
 
+// The rest have no setting of their own, so they are the standard font.
 pub const generic_families = [_]Generic{
     .{ .name = "serif", .families = serif_families },
     .{ .name = "sans-serif", .families = sans_families },
     .{ .name = "monospace", .families = mono_families },
-    .{ .name = "cursive", .families = sans_families },
-    .{ .name = "fantasy", .families = sans_families },
+    .{ .name = "cursive", .families = serif_families },
+    .{ .name = "fantasy", .families = serif_families },
     .{ .name = "system-ui", .families = sans_families },
-    .{ .name = "ui-sans-serif", .families = sans_families },
+    .{ .name = "ui-sans-serif", .families = serif_families },
     .{ .name = "ui-serif", .families = serif_families },
-    .{ .name = "ui-monospace", .families = mono_families },
-    .{ .name = "ui-rounded", .families = sans_families },
-    .{ .name = "math", .families = sans_families },
+    .{ .name = "ui-monospace", .families = serif_families },
+    .{ .name = "ui-rounded", .families = serif_families },
+    .{ .name = "math", .families = serif_families },
     .{ .name = "emoji", .families = emoji_families },
-    .{ .name = "fangsong", .families = sans_families },
+    .{ .name = "fangsong", .families = serif_families },
 };
 
 /// Used when nothing in the list matched: Chrome's standard font, then
@@ -270,9 +277,10 @@ pub const FallbackPreference = struct {
     prefix: bool = false,
 };
 
-/// Per-character fallback order. Families with glyf outlines come before
-/// CFF / bitmap-only ones; unlisted families follow in path order. Emoji
-/// presentation codepoints try color fonts first.
+/// Per-character fallback order, after the families fontconfig's files prefer
+/// for sans-serif (see `preferredFamilies`). Unlisted families follow, those
+/// with glyf outlines first, in path order. Emoji presentation codepoints try
+/// color fonts first.
 pub const fallback_preference = [_]FallbackPreference{
     .{ .name = "DejaVu Sans" },
     .{ .name = "Liberation Sans" },
@@ -303,6 +311,71 @@ const emoji_presentation = [_][2]u21{
     .{ 0x1F6D0, 0x1F6D2 }, .{ 0x1F6D5, 0x1F6D7 }, .{ 0x1F6DC, 0x1F6DF }, .{ 0x1F6EB, 0x1F6EC },
     .{ 0x1F6F4, 0x1F6FC }, .{ 0x1F7E0, 0x1F7EB }, .{ 0x1F7F0, 0x1F7F0 }, .{ 0x1F90C, 0x1F93A },
     .{ 0x1F93C, 0x1F945 }, .{ 0x1F947, 0x1F9FF }, .{ 0x1FA70, 0x1FAFF },
+};
+
+const fontconfig_dir = "/etc/fonts/conf.d";
+
+const FontconfigGeneric = enum { @"sans-serif", serif, monospace };
+
+/// The families fontconfig tries for `generic`, best first: what its files,
+/// read in name order, prefer for it.
+fn preferredFamilies(io: Io, arena: Allocator, dir_path: []const u8, generic: []const u8) []const []const u8 {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return &.{};
+    defer dir.close(io);
+    var files: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".conf")) continue;
+        files.append(arena, arena.dupe(u8, entry.name) catch break) catch break;
+    }
+    std.mem.sort([]const u8, files.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (files.items) |file| {
+        const xml = dir.readFileAlloc(io, file, arena, .limited(1 << 20)) catch continue;
+        appendPreferred(arena, xml, generic, &names) catch break;
+    }
+    return names.items;
+}
+
+fn appendPreferred(arena: Allocator, xml: []const u8, generic: []const u8, names: *std.ArrayList([]const u8)) !void {
+    // Without its comments, which may hold aliases of their own.
+    var text: std.ArrayList(u8) = .empty;
+    var comments = std.mem.splitSequence(u8, xml, "<!--");
+    try text.appendSlice(arena, comments.first());
+    while (comments.next()) |part| {
+        const end = std.mem.indexOf(u8, part, "-->") orelse continue;
+        try text.appendSlice(arena, part[end + 3 ..]);
+    }
+    var aliases = std.mem.splitSequence(u8, text.items, "<alias");
+    _ = aliases.first();
+    while (aliases.next()) |rest| {
+        const alias = rest[0 .. std.mem.indexOf(u8, rest, "</alias>") orelse continue];
+        const start = std.mem.indexOf(u8, alias, "<prefer>") orelse continue;
+        const end = std.mem.indexOfPos(u8, alias, start, "</prefer>") orelse continue;
+        const matched = for ([_][]const u8{ alias[0..start], alias[end..] }) |part| {
+            var it: FamilyIterator = .{ .xml = part };
+            if (it.next()) |name| break std.mem.eql(u8, name, generic);
+        } else false;
+        if (!matched) continue;
+        var it: FamilyIterator = .{ .xml = alias[start..end] };
+        while (it.next()) |name| try names.append(arena, name);
+    }
+}
+
+const FamilyIterator = struct {
+    xml: []const u8,
+
+    fn next(self: *FamilyIterator) ?[]const u8 {
+        const open = "<family>";
+        const start = (std.mem.indexOf(u8, self.xml, open) orelse return null) + open.len;
+        const end = std.mem.indexOfPos(u8, self.xml, start, "</family>") orelse return null;
+        defer self.xml = self.xml[end..];
+        return std.mem.trim(u8, self.xml[start..end], " \t\r\n");
+    }
 };
 
 fn isEmojiPresentation(cp: u21) bool {
@@ -384,6 +457,8 @@ pub const Index = struct {
     /// Every face's full and PostScript names, lowercase.
     local_names: std.StringHashMapUnmanaged(void) = .empty,
     fallback_order: ?[]const u32 = null,
+    /// See `preferred`.
+    preferred_families: std.EnumArray(FontconfigGeneric, ?u32) = .initFill(null),
     /// codepoint -> family id (or `none`).
     fallback_cache: std.AutoHashMapUnmanaged(u21, u32) = .empty,
     /// The desktop's interface font family, which system-ui tries first.
@@ -428,9 +503,10 @@ pub const Index = struct {
             const name, const quoted = cleanName(raw);
             if (name.len == 0) continue;
             if (if (quoted) null else genericFor(name)) |generic| {
-                if (self.ui_family) |ui| if (std.mem.eql(u8, generic.name, "system-ui")) {
-                    if (self.resolve(io, ui, request)) |m| return m;
-                };
+                if (std.mem.eql(u8, generic.name, "system-ui")) {
+                    if (self.ui_family) |ui| if (self.resolve(io, ui, request)) |m| return m;
+                    if (self.preferred(io, .@"sans-serif")) |fid| if (self.pickFace(io, fid, request.weight, request.italic, null)) |m| return m;
+                }
                 for (generic.families) |family| {
                     if (self.resolve(io, family, request)) |m| return m;
                 }
@@ -458,7 +534,8 @@ pub const Index = struct {
 
         while (true) {
             const fid = self.fallbackFamily(io, codepoint) orelse return null;
-            if (self.pickFace(io, fid, weight, italic, codepoint)) |m| return m;
+            // Blink asks fontconfig without a style.
+            if (self.regularFace(io, fid, codepoint, weight, italic)) |m| return m;
             // Every covering face of `fid` failed to load (they are now marked
             // broken, so the family no longer covers `codepoint`): search again.
             _ = self.fallback_cache.remove(codepoint);
@@ -483,6 +560,41 @@ pub const Index = struct {
         var buf: [max_name_len]u8 = undefined;
         if (name.len > buf.len) return null;
         return self.by_name.get(std.ascii.lowerString(&buf, name));
+    }
+
+    /// The regular face of a family, which Skia then makes bold or slanted.
+    fn regularFace(self: *Index, io: Io, fid: u32, codepoint: u21, weight: u16, italic: bool) ?Match {
+        var out = self.pickFace(io, fid, 400, false, codepoint) orelse return null;
+        out.synthetic_bold = weight >= 600 and out.weight < 600;
+        out.synthetic_italic = italic and !out.italic;
+        return out;
+    }
+
+    pub fn regularFor(self: *Index, io: Io, raw: []const u8, codepoint: u21, weight: u16, italic: bool) ?Match {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.ensureScanned(io);
+        // An emoji goes to the emoji font.
+        if (isEmojiPresentation(codepoint)) return null;
+        const name, const quoted = cleanName(raw);
+        // Blink passes a generic family's name on to fontconfig here.
+        const generic = if (quoted) null else std.meta.stringToEnum(FontconfigGeneric, name);
+        if (generic) |g| return self.regularFace(io, self.preferred(io, g) orelse return null, codepoint, weight, italic);
+        const m = self.resolve(io, name, .{ .families = &.{}, .weight = 400 }) orelse return null;
+        return self.regularFace(io, self.findFamily(m.family) orelse return null, codepoint, weight, italic);
+    }
+
+    /// The installed family fontconfig prefers for `generic`.
+    fn preferred(self: *Index, io: Io, generic: FontconfigGeneric) ?u32 {
+        const slot = self.preferred_families.getPtr(generic);
+        if (slot.* == null) {
+            slot.* = none;
+            for (preferredFamilies(io, self.arena.allocator(), fontconfig_dir, @tagName(generic))) |name| {
+                slot.* = self.findFamily(name) orelse continue;
+                break;
+            }
+        }
+        return if (slot.*.? == none) null else slot.*;
     }
 
     /// `name`, its metric-compatible substitutes, then Blink's alternate
@@ -558,7 +670,7 @@ pub const Index = struct {
 
     fn fallbackFamily(self: *Index, io: Io, cp: u21) ?u32 {
         if (self.fallback_cache.get(cp)) |fid| return if (fid == none) null else fid;
-        const order = self.fallbackOrder();
+        const order = self.fallbackOrder(io);
         var found: u32 = none;
         if (isEmojiPresentation(cp)) {
             for (order) |fid| {
@@ -587,7 +699,7 @@ pub const Index = struct {
         return false;
     }
 
-    fn fallbackOrder(self: *Index) []const u32 {
+    fn fallbackOrder(self: *Index, io: Io) []const u32 {
         if (self.fallback_order) |order| return order;
         const arena = self.arena.allocator();
         var list: std.ArrayList(u32) = .empty;
@@ -596,6 +708,8 @@ pub const Index = struct {
         }
         const Ctx = struct {
             families: []const Family,
+            /// Family id to its place among fontconfig's preferences.
+            ranks: *const std.AutoHashMapUnmanaged(u32, usize),
 
             fn tier(family: *const Family) usize {
                 for (fallback_preference, 0..) |pref, i| {
@@ -609,6 +723,9 @@ pub const Index = struct {
             }
 
             fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                const ra = ctx.ranks.get(a) orelse std.math.maxInt(usize);
+                const rb = ctx.ranks.get(b) orelse std.math.maxInt(usize);
+                if (ra != rb) return ra < rb;
                 const fa = &ctx.families[a];
                 const fb = &ctx.families[b];
                 if (fa.any_glyf != fb.any_glyf) return fa.any_glyf;
@@ -622,7 +739,13 @@ pub const Index = struct {
                 return a < b;
             }
         };
-        std.mem.sort(u32, list.items, Ctx{ .families = self.families.items }, Ctx.lessThan);
+        var ranks: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+        for (preferredFamilies(io, arena, fontconfig_dir, "sans-serif"), 0..) |name, i| {
+            const fid = self.findFamily(name) orelse continue;
+            const entry = ranks.getOrPut(arena, fid) catch break;
+            if (!entry.found_existing) entry.value_ptr.* = i;
+        }
+        std.mem.sort(u32, list.items, Ctx{ .families = self.families.items, .ranks = &ranks }, Ctx.lessThan);
         self.fallback_order = list.items;
         return list.items;
     }
@@ -1239,6 +1362,29 @@ test "font_index: per-character fallback" {
     note("fallbackFor(U+10FFFD) = null: first {d:.1}ms (reads every remaining cmap), cached {d:.3}ms\n", .{
         @as(f64, @floatFromInt(miss_ns)) / 1e6, @as(f64, @floatFromInt(miss_cached_ns)) / 1e6,
     });
+}
+
+test "font_index: families fontconfig prefers" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    try appendPreferred(arena.allocator(),
+        \\<fontconfig>
+        \\  <!-- <alias><family>sans-serif</family><prefer><family>No</family></prefer></alias> -->
+        \\  <alias><family>serif</family><prefer><family>Kinnari</family></prefer></alias>
+        \\  <alias binding="same">
+        \\    <family>sans-serif</family>
+        \\    <prefer>
+        \\      <family>Loma</family> <!-- thai -->
+        \\      <family> Noto Sans </family>
+        \\    </prefer>
+        \\  </alias>
+        \\  <alias><family>Loma</family><default><family>sans-serif</family></default></alias>
+        \\</fontconfig>
+    , "sans-serif", &names);
+    try testing.expectEqual(2, names.items.len);
+    try testing.expectEqualStrings("Loma", names.items[0]);
+    try testing.expectEqualStrings("Noto Sans", names.items[1]);
 }
 
 test "font_index: no fonts" {

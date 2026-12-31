@@ -50,13 +50,142 @@ pub fn parse(bytes: []const u8) ?Dimensions {
             return valid(width + 1, height + 1);
         }
     }
-    return svg(bytes);
+
+    if (bytes.len >= 26 and std.mem.eql(u8, bytes[0..2], "BM") and std.mem.readInt(u32, bytes[14..18], .little) >= 40) {
+        // Rows run upwards, unless the height is negative.
+        return valid(@abs(std.mem.readInt(i32, bytes[18..22], .little)), @abs(std.mem.readInt(i32, bytes[22..26], .little)));
+    }
+
+    if (bytes.len >= 22 and std.mem.eql(u8, bytes[0..4], "\x00\x00\x01\x00")) {
+        return ico(bytes);
+    }
+
+    if (isUnsupported(bytes)) {
+        return avif(bytes);
+    }
+    return null;
 }
 
-/// An SVG document's size: its root element's width and height, a missing
-/// one following from the viewBox's ratio. Only absolute lengths count; a
-/// percentage or a font-relative length leaves the size unknown.
-fn svg(bytes: []const u8) ?Dimensions {
+/// Whether a file that ends here is an image to Blink (a load event), however
+/// little of it draws. A PNG must reach its pixels, a GIF its first frame, a
+/// JPEG its first scan, and a WebP must be whole.
+pub fn loads(bytes: []const u8) bool {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG")) {
+        var at: usize = 8;
+        while (at + 8 <= bytes.len) {
+            const len = std.mem.readInt(u32, bytes[at..][0..4], .big);
+            const name = bytes[at + 4 ..][0..4];
+            if (std.mem.eql(u8, name, "IDAT")) return at > 8;
+            if (std.mem.eql(u8, name, "IEND")) return false;
+            const next = at + 12 + @as(usize, len);
+            if (next > bytes.len) return false;
+            // A chunk the pixels need (its name starts with a capital).
+            if (std.ascii.isUpper(name[0]) and std.hash.Crc32.hash(bytes[at + 4 .. next - 4]) != std.mem.readInt(u32, bytes[next - 4 ..][0..4], .big)) return false;
+            at = next;
+        }
+        return false;
+    }
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8")) {
+        // Up to its first scan's header.
+        var at: usize = 2;
+        while (at + 4 <= bytes.len) {
+            if (bytes[at] != 0xff) return true;
+            const marker = bytes[at + 1];
+            if (marker == 0xff) {
+                at += 1;
+                continue;
+            }
+            const next = at + 2 + @as(usize, std.mem.readInt(u16, bytes[at + 2 ..][0..2], .big));
+            if (marker == 0xda) return next <= bytes.len;
+            at = next;
+        }
+        return false;
+    }
+    if (std.mem.startsWith(u8, bytes, "GIF8")) {
+        if (bytes.len < 13) return false;
+        var at: usize = 13 + colorTable(bytes[10]);
+        while (at < bytes.len) switch (bytes[at]) {
+            0x2c => return at + 10 <= bytes.len,
+            0x21 => {
+                at += 2;
+                while (at < bytes.len and bytes[at] != 0) at += 1 + @as(usize, bytes[at]);
+                at += 1;
+            },
+            else => return false,
+        };
+        return false;
+    }
+    if (bytes.len >= 12 and std.mem.startsWith(u8, bytes, "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) {
+        return bytes.len >= @as(u64, std.mem.readInt(u32, bytes[4..8], .little)) + 8;
+    }
+    return true;
+}
+
+/// The size in bytes of the color table that a GIF's flags announce.
+fn colorTable(flags: u8) usize {
+    return if (flags & 0x80 == 0) 0 else @as(usize, 6) << @as(u3, @truncate(flags));
+}
+
+/// Whether a PNG goes on to its end, its pixels undamaged. Any other fails to
+/// become an ImageBitmap, though an <img> draws what there is of it.
+pub fn isWholePng(bytes: []const u8) bool {
+    var at: usize = 8;
+    while (at + 12 <= bytes.len) {
+        const next = at + 12 + @as(usize, std.mem.readInt(u32, bytes[at..][0..4], .big));
+        const name = bytes[at + 4 ..][0..4];
+        if (next > bytes.len) return false;
+        if (std.mem.eql(u8, name, "IEND")) return true;
+        if (std.ascii.isUpper(name[0]) and std.hash.Crc32.hash(bytes[at + 4 .. next - 4]) != std.mem.readInt(u32, bytes[next - 4 ..][0..4], .big)) return false;
+        at = next;
+    }
+    return false;
+}
+
+/// An AVIF: its size is known, its pixels aren't decoded.
+pub fn isUnsupported(bytes: []const u8) bool {
+    return bytes.len >= 12 and std.mem.eql(u8, bytes[4..8], "ftyp") and
+        (std.mem.eql(u8, bytes[8..12], "avif") or std.mem.eql(u8, bytes[8..12], "avis"));
+}
+
+/// The largest `ispe` (image spatial extents) property: a grid's tiles have
+/// smaller ones.
+fn avif(bytes: []const u8) ?Dimensions {
+    var best: ?Dimensions = null;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, bytes, at, "ispe")) |i| {
+        at = i + 4;
+        if (bytes.len < i + 16) break;
+        const size = valid(std.mem.readInt(u32, bytes[i + 8 ..][0..4], .big), std.mem.readInt(u32, bytes[i + 12 ..][0..4], .big)) orelse continue;
+        if (best == null or @as(u64, size.width) * size.height > @as(u64, best.?.width) * best.?.height) best = size;
+    }
+    return best;
+}
+
+/// The largest picture of an icon.
+fn ico(bytes: []const u8) ?Dimensions {
+    var best: ?Dimensions = null;
+    for (0..std.mem.readInt(u16, bytes[4..6], .little)) |i| {
+        const at = 6 + i * 16;
+        if (at + 16 > bytes.len) break;
+        // 0 stands for 256.
+        const width: u32 = if (bytes[at] == 0) 256 else bytes[at];
+        const height: u32 = if (bytes[at + 1] == 0) 256 else bytes[at + 1];
+        if (best == null or width * height > best.?.width * best.?.height) {
+            best = .{ .width = width, .height = height };
+        }
+    }
+    return best;
+}
+
+/// An SVG document's size as an image: its root element's width and height. A
+/// missing one follows from the viewBox's ratio, or else is the CSS default
+/// for a replaced element's (300 by 150). Null when it isn't an SVG.
+pub fn svgImage(bytes: []const u8) ?Dimensions {
+    return svgImageIn(bytes, 300, 150);
+}
+
+/// The same with a default size of its own: a canvas has its size for one.
+pub fn svgImageIn(bytes: []const u8, default_width: f64, default_height: f64) ?Dimensions {
     var rest = bytes;
     if (std.mem.startsWith(u8, rest, "\xef\xbb\xbf")) rest = rest[3..];
     // The prolog: an XML declaration, comments, a doctype.
@@ -84,9 +213,12 @@ fn svg(bytes: []const u8) ?Dimensions {
     var width: ?f64 = null;
     var height: ?f64 = null;
     var ratio: ?f64 = null;
+    var has_namespace = false;
     var it: AttrIterator = .{ .input = tag };
     while (it.next()) |attr| {
-        if (std.mem.eql(u8, attr.name, "width")) {
+        if (std.mem.eql(u8, attr.name, "xmlns")) {
+            has_namespace = std.mem.eql(u8, attr.value, "http://www.w3.org/2000/svg");
+        } else if (std.mem.eql(u8, attr.name, "width")) {
             width = length(attr.value);
         } else if (std.mem.eql(u8, attr.name, "height")) {
             height = length(attr.value);
@@ -101,18 +233,24 @@ fn svg(bytes: []const u8) ?Dimensions {
             if (n == 4 and nums[2] > 0 and nums[3] > 0) ratio = nums[2] / nums[3];
         }
     }
-    if (width == null and height != null) {
-        if (ratio) |r| width = height.? * r;
-    } else if (height == null and width != null) {
-        if (ratio) |r| height = width.? / r;
+    if (!has_namespace) return null;
+    if (width == null and height == null) {
+        if (ratio) |r| {
+            // The largest box of that ratio inside the default one.
+            width = @min(default_width, default_height * r);
+            height = width.? / r;
+        }
+    } else if (ratio) |r| {
+        if (width == null) width = height.? * r;
+        if (height == null) height = width.? / r;
     }
-    const w = width orelse return null;
-    const h = height orelse return null;
-    if (!(w >= 0.5 and h >= 0.5 and w < 1e7 and h < 1e7)) return null;
-    return valid(@intFromFloat(@round(w)), @intFromFloat(@round(h)));
+    const w = width orelse default_width;
+    const h = height orelse default_height;
+    if (!(w < 1e7 and h < 1e7)) return null;
+    return .{ .width = @intFromFloat(@round(@max(w, 0))), .height = @intFromFloat(@round(@max(h, 0))) };
 }
 
-/// An SVG length in px, when it's absolute.
+/// An SVG length in px; null for a percentage. The em is the default font's.
 fn length(value: []const u8) ?f64 {
     const v = std.mem.trim(u8, value, " \t\r\n");
     var end: usize = 0;
@@ -133,6 +271,10 @@ fn length(value: []const u8) ?f64 {
         96.0 / 2.54
     else if (std.mem.eql(u8, unit, "mm"))
         96.0 / 25.4
+    else if (std.mem.eql(u8, unit, "em") or std.mem.eql(u8, unit, "rem"))
+        16
+    else if (std.mem.eql(u8, unit, "ex") or std.mem.eql(u8, unit, "ch"))
+        8
     else
         return null;
     return num * scale;
@@ -172,55 +314,74 @@ const AttrIterator = struct {
 };
 
 fn jpeg(bytes: []const u8) ?Dimensions {
-    var orientation: u16 = 1;
+    const header = jpegHeader(bytes);
+    const size = header.size orelse return null;
+    // Browsers apply EXIF orientation by default (image-orientation:
+    // from-image); 5-8 are the orientations that rotate by 90°.
+    if (header.orientation >= 5) return valid(size.height, size.width);
+    return valid(size.width, size.height);
+}
+
+/// A JPEG's Exif orientation, 1 (upright) to 8.
+pub fn orientation(bytes: []const u8) u8 {
+    return jpegHeader(bytes).orientation;
+}
+
+const JpegHeader = struct {
+    /// As stored, before the orientation applies.
+    size: ?Dimensions = null,
+    orientation: u8 = 1,
+};
+
+/// What a JPEG's segments up to its frame header say.
+fn jpegHeader(bytes: []const u8) JpegHeader {
+    var out: JpegHeader = .{};
     var pos: usize = 2;
     while (pos < bytes.len) {
         if (bytes[pos] != 0xff) {
-            return null;
+            return out;
         }
         while (pos < bytes.len and bytes[pos] == 0xff) : (pos += 1) {}
         if (pos >= bytes.len) {
-            return null;
+            return out;
         }
 
         const marker = bytes[pos];
         pos += 1;
         if (marker == 0xd9 or marker == 0xda) {
-            return null; // EOI or scan data
+            return out; // EOI or scan data
         }
         if (marker == 0x01 or (marker >= 0xd0 and marker <= 0xd7)) {
             continue;
         }
 
         if (bytes.len - pos < 2) {
-            return null;
+            return out;
         }
         const len = std.mem.readInt(u16, bytes[pos..][0..2], .big);
         if (len < 2 or len > bytes.len - pos) {
-            return null;
+            return out;
         }
 
         const segment = bytes[pos + 2 .. pos + len];
-        if (marker == 0xe1 and orientation == 1) {
-            orientation = exifOrientation(segment);
+        if (marker == 0xe1 and out.orientation == 1) {
+            const value = exifOrientation(segment);
+            if (value >= 1 and value <= 8) out.orientation = @intCast(value);
         }
         // SOF markers (except the non-frame DHT, JPG and DAC markers).
         if ((marker >= 0xc0 and marker <= 0xcf) and marker != 0xc4 and marker != 0xc8 and marker != 0xcc) {
             if (segment.len < 5) {
-                return null;
+                return out;
             }
-            const height = std.mem.readInt(u16, segment[1..3], .big);
-            const width = std.mem.readInt(u16, segment[3..5], .big);
-            // Browsers apply EXIF orientation by default (image-orientation:
-            // from-image); 5-8 are the orientations that rotate by 90°.
-            if (orientation >= 5 and orientation <= 8) {
-                return valid(height, width);
-            }
-            return valid(width, height);
+            out.size = .{
+                .width = std.mem.readInt(u16, segment[3..5], .big),
+                .height = std.mem.readInt(u16, segment[1..3], .big),
+            };
+            return out;
         }
         pos += len;
     }
-    return null;
+    return out;
 }
 
 // The Orientation tag (0x0112) from IFD0 of an APP1 Exif segment, or 1
@@ -296,19 +457,48 @@ test "image dimensions: JPEG EXIF orientation" {
     try testing.expectEqual(Dimensions{ .width = 1000, .height = 750 }, parse(bogus).?);
 }
 
+test "image dimensions: BMP and ICO" {
+    try testing.expectEqual(Dimensions{ .width = 3, .height = 2 }, parse("BM" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x28\x00\x00\x00\x03\x00\x00\x00\xfe\xff\xff\xff").?);
+    const entry = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    try testing.expectEqual(Dimensions{ .width = 32, .height = 32 }, parse("\x00\x00\x01\x00\x02\x00\x10\x10" ++ entry ++ "\x20\x20" ++ entry).?);
+}
+
 test "image dimensions: truncated or invalid headers" {
     try testing.expectEqual(null, parse("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00"));
     try testing.expectEqual(null, parse("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x00\x00\x00\x00\x01"));
     try testing.expectEqual(null, parse("\xff\xd8\xff\xe1\x00\xff\x00"));
 }
 
+test "image dimensions: files cut short" {
+    // 1x1 pixels, as Chrome 155 takes them when they end early.
+    const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+    try testing.expectEqual(false, loads(png));
+    try testing.expectEqual(true, loads(png ++ "\x00\x00\x00\x0dIDAT"));
+    try testing.expectEqual(false, loads(png[0 .. png.len - 1] ++ "x\x00\x00\x00\x0dIDAT"));
+    try testing.expectEqual(false, isWholePng(png ++ "\x00\x00\x00\x0dIDAT"));
+    try testing.expectEqual(true, isWholePng(png ++ "\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
+
+    const gif = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00";
+    try testing.expectEqual(true, loads(gif));
+    for (0..gif.len) |n| {
+        if (n >= 4) try testing.expectEqual(false, loads(gif[0..n]));
+    }
+}
+
 test "image dimensions: SVG" {
-    try testing.expectEqual(Dimensions{ .width = 10, .height = 20 }, parse("<svg width='10' height='20'></svg>").?);
-    try testing.expectEqual(Dimensions{ .width = 86, .height = 40 }, parse("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg width=\"86px\" height=\"40px\" viewBox=\"0 0 86 40\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\">").?);
-    try testing.expectEqual(Dimensions{ .width = 200, .height = 100 }, parse("<!-- a --><svg viewBox='0,0,40,20' width='200'/>").?);
-    try testing.expectEqual(Dimensions{ .width = 96, .height = 48 }, parse("<svg width='1in' height='36pt'>").?);
-    try testing.expectEqual(null, parse("<svg width='100%' height='20'>"));
-    try testing.expectEqual(null, parse("<svg viewBox='0 0 10 10'>"));
-    try testing.expectEqual(null, parse("<svgx width='10' height='20'>"));
-    try testing.expectEqual(null, parse("<html><svg width='10' height='20'>"));
+    const ns = "xmlns='http://www.w3.org/2000/svg' ";
+    try testing.expectEqual(Dimensions{ .width = 10, .height = 20 }, svgImage("<svg " ++ ns ++ "width='10' height='20'></svg>").?);
+    try testing.expectEqual(Dimensions{ .width = 86, .height = 40 }, svgImage("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg width=\"86px\" height=\"40px\" viewBox=\"0 0 86 40\" version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\">").?);
+    try testing.expectEqual(Dimensions{ .width = 200, .height = 100 }, svgImage("<!-- a --><svg " ++ ns ++ "viewBox='0,0,40,20' width='200'/>").?);
+    try testing.expectEqual(Dimensions{ .width = 96, .height = 48 }, svgImage("<svg " ++ ns ++ "width='1in' height='36pt'>").?);
+    // Chrome's sizes for these
+    try testing.expectEqual(Dimensions{ .width = 300, .height = 150 }, svgImage("<svg " ++ ns ++ ">").?);
+    try testing.expectEqual(Dimensions{ .width = 300, .height = 20 }, svgImage("<svg " ++ ns ++ "width='100%' height='20'>").?);
+    try testing.expectEqual(Dimensions{ .width = 150, .height = 150 }, svgImage("<svg " ++ ns ++ "viewBox='0 0 10 10'>").?);
+    try testing.expectEqual(Dimensions{ .width = 300, .height = 75 }, svgImage("<svg " ++ ns ++ "width='100%' height='100%' viewBox='0 0 40 10'>").?);
+    try testing.expectEqual(Dimensions{ .width = 4, .height = 150 }, svgImage("<svg " ++ ns ++ "viewBox='0 0 10 400'>").?);
+    try testing.expectEqual(Dimensions{ .width = 0, .height = 20 }, svgImage("<svg " ++ ns ++ "width='0' height='20'>").?);
+    try testing.expectEqual(null, svgImage("<svg width='10' height='20'>"));
+    try testing.expectEqual(null, svgImage("<svgx " ++ ns ++ "width='10' height='20'>"));
+    try testing.expectEqual(null, svgImage("<html><svg " ++ ns ++ "width='10' height='20'>"));
 }

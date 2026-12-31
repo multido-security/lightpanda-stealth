@@ -31,6 +31,7 @@ const Factory = @import("../../../Factory.zig");
 const gl = @import("gl.zig");
 const Image = @import("Image.zig");
 const objects = @import("objects.zig");
+const multisample = @import("multisample.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -41,6 +42,10 @@ const WebGLFramebuffer = objects.WebGLFramebuffer;
 const WebGLRenderbuffer = objects.WebGLRenderbuffer;
 const VertexArray = objects.VertexArray;
 const VertexAttrib = objects.VertexAttrib;
+const WebGLQuery = objects.WebGLQuery;
+const WebGLSampler = objects.WebGLSampler;
+const WebGLTransformFeedback = objects.WebGLTransformFeedback;
+const BufferRange = objects.BufferRange;
 
 const State = @This();
 
@@ -78,6 +83,15 @@ pub const Extensions = struct {
     srgb: bool = false,
     texture_norm16: bool = false,
     float_blend: bool = false,
+    debug_renderer_info: bool = false,
+    texture_filter_anisotropic: bool = false,
+    clip_control: bool = false,
+    depth_clamp: bool = false,
+    polygon_offset_clamp: bool = false,
+    clip_cull_distance: bool = false,
+    multisample_interpolation: bool = false,
+    disjoint_timer_query: bool = false,
+    blend_func_extended: bool = false,
 };
 
 pub const TextureUnit = struct {
@@ -137,6 +151,19 @@ width: u32 = 0,
 height: u32 = 0,
 color: Image = .{},
 depth_stencil: Image = .{},
+// An antialiased context's samples, once something was drawn: until then, and
+// again after a clear, all of a pixel's samples are what the images above
+// have. `color` is brought up to date by `resolve`.
+ms_color: Image = .{},
+ms_depth: Image = .{},
+ms_color_live: bool = false,
+ms_depth_live: bool = false,
+ms_resolved: bool = true,
+
+// The task the page is in (Scheduler.generation), and how often the commands
+// were flushed: see waits.zig.
+task: u64 = 0,
+flushes: u64 = 0,
 
 // Bindings.
 array_buffer: ?*WebGLBuffer = null,
@@ -146,6 +173,16 @@ pixel_pack_buffer: ?*WebGLBuffer = null,
 pixel_unpack_buffer: ?*WebGLBuffer = null,
 uniform_buffer: ?*WebGLBuffer = null,
 transform_feedback_buffer: ?*WebGLBuffer = null,
+uniform_bindings: [limits.current.max_uniform_buffer_bindings]BufferRange = @splat(.{}),
+default_feedback: WebGLTransformFeedback = .{},
+feedback_object: ?*WebGLTransformFeedback = null,
+samplers: [max_texture_units]?*WebGLSampler = @splat(null),
+// Active queries, by what they count, and the counts.
+samples_query: ?*WebGLQuery = null,
+feedback_query: ?*WebGLQuery = null,
+time_query: ?*WebGLQuery = null,
+samples_passed: bool = false,
+primitives_written: u64 = 0,
 default_vao: VertexArray = .{},
 // The bound vertex array object (VAO or OES), null for the default one.
 vao_object: ?*anyopaque = null,
@@ -177,6 +214,10 @@ sample_coverage: bool = false,
 scissor_test: bool = false,
 stencil_test: bool = false,
 rasterizer_discard: bool = false,
+depth_clamp: bool = false,
+clip_distances: [8]bool = @splat(false),
+clip_origin: u32 = gl.LOWER_LEFT_EXT,
+clip_depth_mode: u32 = gl.NEGATIVE_ONE_TO_ONE_EXT,
 
 clear_color: [4]f32 = .{ 0, 0, 0, 0 },
 clear_depth: f32 = 1,
@@ -197,6 +238,7 @@ front_face: u32 = gl.CCW,
 line_width: f32 = 1,
 polygon_offset_factor: f32 = 0,
 polygon_offset_units: f32 = 0,
+polygon_offset_clamp: f32 = 0,
 sample_coverage_value: f32 = 1,
 sample_coverage_invert: bool = false,
 stencil_front: StencilFace = .{},
@@ -224,6 +266,11 @@ pub fn resize(self: *State, width: u32, height: u32) !void {
     if (self.color.data.len > 0 and w == self.width and h == self.height) return;
     self.color.deinit(self.gpa);
     self.depth_stencil.deinit(self.gpa);
+    self.ms_color.deinit(self.gpa);
+    self.ms_depth.deinit(self.gpa);
+    self.ms_color_live = false;
+    self.ms_depth_live = false;
+    self.ms_resolved = true;
     self.width = w;
     self.height = h;
     const color_format = Image.find(if (self.attrs.alpha) gl.RGBA8 else gl.RGB8).?;
@@ -352,6 +399,8 @@ fn capability(self: *State, cap: u32) ?*bool {
         gl.SCISSOR_TEST => &self.scissor_test,
         gl.STENCIL_TEST => &self.stencil_test,
         gl.RASTERIZER_DISCARD => if (self.isWebGL2()) &self.rasterizer_discard else null,
+        gl.DEPTH_CLAMP_EXT => if (self.ext.depth_clamp) &self.depth_clamp else null,
+        gl.CLIP_DISTANCE0_WEBGL...gl.CLIP_DISTANCE0_WEBGL + 7 => if (self.ext.clip_cull_distance) &self.clip_distances[cap - gl.CLIP_DISTANCE0_WEBGL] else null,
         else => null,
     };
 }
@@ -597,19 +646,80 @@ fn bufferBinding(self: *State, target: u32) ?*?*WebGLBuffer {
 
 pub fn bindBuffer(self: *State, target: u32, buffer: ?*WebGLBuffer) void {
     const slot = self.bufferBinding(target) orelse return self.setError(gl.INVALID_ENUM);
+    if (self.canBind(target, buffer)) slot.* = buffer;
+}
+
+/// Whether a buffer may be bound to `target`, an error if not.
+fn canBind(self: *State, target: u32, buffer: ?*WebGLBuffer) bool {
     if (buffer) |b| {
-        if (!self.ownsAlive(b)) return;
+        if (!self.ownsAlive(b)) return false;
         // An element array buffer can't hold vertex data and vice versa.
         const is_element = target == gl.ELEMENT_ARRAY_BUFFER;
         if (b._target != 0) {
             const was_element = b._target == gl.ELEMENT_ARRAY_BUFFER;
             const neutral = target == gl.COPY_READ_BUFFER or target == gl.COPY_WRITE_BUFFER;
-            if (was_element != is_element and !(self.isWebGL2() and neutral)) return self.setError(gl.INVALID_OPERATION);
+            if (was_element != is_element and !(self.isWebGL2() and neutral)) {
+                self.setError(gl.INVALID_OPERATION);
+                return false;
+            }
         } else if (!(target == gl.COPY_READ_BUFFER or target == gl.COPY_WRITE_BUFFER)) {
             b._target = if (is_element) gl.ELEMENT_ARRAY_BUFFER else gl.ARRAY_BUFFER;
         }
     }
-    slot.* = buffer;
+    return true;
+}
+
+/// The bound transform feedback object, or the default one.
+pub fn feedback(self: *State) *WebGLTransformFeedback {
+    return self.feedback_object orelse &self.default_feedback;
+}
+
+pub fn indexedBindings(self: *State, target: u32) ?[]BufferRange {
+    return switch (target) {
+        gl.UNIFORM_BUFFER => &self.uniform_bindings,
+        gl.TRANSFORM_FEEDBACK_BUFFER => &self.feedback()._buffers,
+        else => null,
+    };
+}
+
+/// bindBufferBase (`range` null) and bindBufferRange.
+pub fn bindBufferIndexed(self: *State, target: u32, index: u32, buffer: ?*WebGLBuffer, range: ?struct { offset: i64, size: i64 }) void {
+    const bindings = self.indexedBindings(target) orelse return self.setError(gl.INVALID_ENUM);
+    if (index >= bindings.len) return self.setError(gl.INVALID_VALUE);
+    var new: BufferRange = .{ .buffer = buffer };
+    if (range) |r| if (buffer != null) {
+        const alignment: i64 = if (target == gl.UNIFORM_BUFFER) limits.current.uniform_buffer_offset_alignment else 4;
+        if (r.offset < 0 or r.size <= 0 or @mod(r.offset, alignment) != 0) return self.setError(gl.INVALID_VALUE);
+        if (target == gl.TRANSFORM_FEEDBACK_BUFFER and @mod(r.size, 4) != 0) return self.setError(gl.INVALID_VALUE);
+        new.offset = @intCast(r.offset);
+        new.size = @intCast(r.size);
+    };
+    if (target == gl.TRANSFORM_FEEDBACK_BUFFER and self.feedback()._active) return self.setError(gl.INVALID_OPERATION);
+    if (!self.canBind(target, buffer)) return;
+    bindings[index] = new;
+    self.bufferBinding(target).?.* = buffer;
+}
+
+pub const IndexedParameter = union(enum) { buffer: ?*WebGLBuffer, int: i64 };
+
+pub fn getIndexedParameter(self: *State, pname: u32, index: u32) ?IndexedParameter {
+    const target: u32 = switch (pname) {
+        gl.UNIFORM_BUFFER_BINDING, gl.UNIFORM_BUFFER_START, gl.UNIFORM_BUFFER_SIZE => gl.UNIFORM_BUFFER,
+        gl.TRANSFORM_FEEDBACK_BUFFER_BINDING, gl.TRANSFORM_FEEDBACK_BUFFER_START, gl.TRANSFORM_FEEDBACK_BUFFER_SIZE => gl.TRANSFORM_FEEDBACK_BUFFER,
+        else => {
+            self.setError(gl.INVALID_ENUM);
+            return null;
+        },
+    };
+    const is_binding = pname == gl.UNIFORM_BUFFER_BINDING or pname == gl.TRANSFORM_FEEDBACK_BUFFER_BINDING;
+    const bindings = self.indexedBindings(target).?;
+    if (index >= bindings.len) {
+        self.setError(gl.INVALID_VALUE);
+        return if (is_binding) null else .{ .int = -1 };
+    }
+    const b = bindings[index];
+    if (is_binding) return .{ .buffer = b.buffer };
+    return .{ .int = @intCast(if (pname == gl.UNIFORM_BUFFER_START or pname == gl.TRANSFORM_FEEDBACK_BUFFER_START) b.offset else b.size) };
 }
 
 pub fn deleteBuffer(self: *State, buffer: ?*WebGLBuffer) void {
@@ -618,6 +728,12 @@ pub fn deleteBuffer(self: *State, buffer: ?*WebGLBuffer) void {
     b._deleted = true;
     inline for (.{ "array_buffer", "copy_read_buffer", "copy_write_buffer", "pixel_pack_buffer", "pixel_unpack_buffer", "uniform_buffer", "transform_feedback_buffer" }) |name| {
         if (@field(self, name) == b) @field(self, name) = null;
+    }
+    for (&self.uniform_bindings) |*r| {
+        if (r.buffer == b) r.* = .{};
+    }
+    for (&self.feedback()._buffers) |*r| {
+        if (r.buffer == b) r.* = .{};
     }
     // Detached from the bound vertex array (others keep it, as in GL).
     if (self.vao().element_buffer == b) self.vao().element_buffer = null;
@@ -858,16 +974,94 @@ pub const Target = struct {
     colors: [objects.max_color_attachments]?Layer = @splat(null),
     depth: ?Layer = null,
     stencil: ?Layer = null,
+    samples: u32 = 1,
 
     pub const Layer = struct {
         image: *Image,
         layer: u32 = 0,
+        // A multisampled image's samples are its layers.
+        samples: u32 = 1,
 
         pub fn offset(self: Layer) usize {
-            return @as(usize, self.layer) * self.image.width * self.image.height;
+            return @as(usize, self.layer) * self.plane();
+        }
+
+        pub fn plane(self: Layer) usize {
+            return @as(usize, self.image.width) * self.image.height;
         }
     };
 };
+
+/// The drawing buffer's samples per pixel.
+pub fn defaultSamples(self: *const State) u32 {
+    return if (self.attrs.antialias) multisample.default_samples else 1;
+}
+
+/// drawTarget, to be drawn to: a multisampled drawing buffer's samples.
+pub fn rasterTarget(self: *State) !?Target {
+    var t = self.drawTarget() orelse return null;
+    if (self.draw_framebuffer != null) return t;
+    const n = self.defaultSamples();
+    if (n == 1) return t;
+    t.samples = n;
+    if (t.colors[0] != null) {
+        if (!self.ms_color_live) try self.expand(&self.color, &self.ms_color, n);
+        self.ms_color_live = true;
+        self.ms_resolved = false;
+        t.colors[0] = .{ .image = &self.ms_color, .samples = n };
+    }
+    if (t.depth != null or t.stencil != null) {
+        if (!self.ms_depth_live) try self.expand(&self.depth_stencil, &self.ms_depth, n);
+        self.ms_depth_live = true;
+        if (t.depth != null) t.depth = .{ .image = &self.ms_depth, .samples = n };
+        if (t.stencil != null) t.stencil = .{ .image = &self.ms_depth, .samples = n };
+    }
+    return t;
+}
+
+fn expand(self: *State, from: *const Image, to: *Image, samples: u32) !void {
+    if (to.data.len == 0) to.* = try Image.init(self.gpa, from.format, from.width, from.height, samples);
+    for (0..samples) |k| @memcpy(to.data[k * from.data.len ..][0..from.data.len], from.data);
+}
+
+/// Averages the drawing buffer's samples into `color`, before it's read.
+pub fn resolve(self: *State) void {
+    if (!self.ms_color_live or self.ms_resolved) return;
+    self.ms_resolved = true;
+    for (0..self.color.texelCount()) |i| multisample.resolve(&self.ms_color, i, &self.color, i);
+}
+
+/// Before a clear of all of the drawing buffer's color or depth/stencil: no
+/// need to keep samples then.
+fn dropSamples(self: *State, target: Target, rect: Rect, mask: u32) void {
+    if (self.draw_framebuffer != null) return;
+    if (rect.x0 != 0 or rect.y0 != 0 or rect.x1 != target.width or rect.y1 != target.height) return;
+    if (mask & gl.COLOR_BUFFER_BIT != 0 and target.colors[0] != null and std.mem.eql(bool, &self.color_mask, &.{ true, true, true, true })) {
+        self.ms_color_live = false;
+        self.ms_resolved = true;
+    }
+    const depth = target.depth == null or (mask & gl.DEPTH_BUFFER_BIT != 0 and self.depth_mask);
+    const stencil = target.stencil == null or (mask & gl.STENCIL_BUFFER_BIT != 0 and self.stencil_front.writemask & 0xFF == 0xFF);
+    if (depth and stencil) self.ms_depth_live = false;
+}
+
+/// drawTarget, for clears: the samples if they matter by now.
+pub fn clearTarget(self: *State, mask: u32) ?struct { Target, Rect } {
+    var t = self.drawTarget() orelse return null;
+    const rect = self.clearRect(t);
+    if (self.draw_framebuffer != null) return .{ t, rect };
+    self.dropSamples(t, rect, mask);
+    const n = self.defaultSamples();
+    if (self.ms_color_live and t.colors[0] != null) {
+        t.colors[0] = .{ .image = &self.ms_color, .samples = n };
+        if (mask & gl.COLOR_BUFFER_BIT != 0) self.ms_resolved = false;
+    }
+    if (self.ms_depth_live) {
+        if (t.depth != null) t.depth = .{ .image = &self.ms_depth, .samples = n };
+        if (t.stencil != null) t.stencil = .{ .image = &self.ms_depth, .samples = n };
+    }
+    return .{ t, rect };
+}
 
 pub fn drawTarget(self: *State) ?Target {
     const fb = self.draw_framebuffer orelse {
@@ -889,9 +1083,15 @@ pub fn drawTarget(self: *State) ?Target {
 
 pub fn readTarget(self: *State) ?Target {
     const fb = self.read_framebuffer orelse {
+        self.resolve();
         var t: Target = .{ .width = self.width, .height = self.height };
         if (self.default_read_buffer == gl.BACK) t.colors[0] = .{ .image = &self.color };
-        if (self.depth_stencil.data.len > 0) t.depth = .{ .image = &self.depth_stencil };
+        if (self.depth_stencil.data.len > 0) {
+            // Multisampled depth is read from the first sample.
+            const image = if (self.ms_depth_live) &self.ms_depth else &self.depth_stencil;
+            t.depth = .{ .image = image };
+            if (self.attrs.stencil) t.stencil = .{ .image = image };
+        }
         return t;
     };
     const texture = @import("texture.zig");
@@ -906,9 +1106,11 @@ pub fn readTarget(self: *State) ?Target {
 
 pub fn clear(self: *State, mask: u32) void {
     if (mask & ~@as(u32, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT) != 0) return self.setError(gl.INVALID_VALUE);
-    const target = self.drawTarget() orelse return;
-    if (self.rasterizer_discard) return;
-    const rect = self.clearRect(target);
+    if (self.rasterizer_discard) {
+        _ = self.drawTarget();
+        return;
+    }
+    const target, const rect = self.clearTarget(mask) orelse return;
     if (mask & gl.COLOR_BUFFER_BIT != 0) {
         for (target.colors) |maybe| {
             const layer = maybe orelse continue;
@@ -935,14 +1137,24 @@ pub fn clearRect(self: *const State, target: Target) Rect {
     return r;
 }
 
-pub fn fillColor(self: *State, layer: Target.Layer, rect: Rect, color: [4]f32) void {
+pub fn fillColor(self: *State, layer: Target.Layer, rect: Rect, color_: [4]f32) void {
     const img = layer.image;
-    const base = layer.offset();
-    var y = rect.y0;
-    while (y < rect.y1) : (y += 1) {
-        var x = rect.x0;
-        while (x < rect.x1) : (x += 1) {
-            img.storeColor(base + @as(usize, y) * img.width + x, color, self.color_mask);
+    var color = color_;
+    if (img.format.kind == .unorm8 and !img.format.srgb) {
+        // The GPU converts a clear color once, rounding half to even, unlike
+        // what a shader writes (Image.toUnorm8).
+        for (&color, img.format.quant) |*c, q| {
+            if (q == .unorm8) c.* = Image.roundEven(std.math.clamp(if (std.math.isNan(c.*)) 0 else c.*, 0, 1) * 255) / 255;
+        }
+    }
+    for (0..layer.samples) |k| {
+        const base = layer.offset() + k * layer.plane();
+        var y = rect.y0;
+        while (y < rect.y1) : (y += 1) {
+            var x = rect.x0;
+            while (x < rect.x1) : (x += 1) {
+                img.storeColor(base + @as(usize, y) * img.width + x, color, self.color_mask);
+            }
         }
     }
 }
@@ -950,10 +1162,13 @@ pub fn fillColor(self: *State, layer: Target.Layer, rect: Rect, color: [4]f32) v
 pub fn clearDepthStencil(self: *State, target: Target, rect: Rect, depth: bool, stencil: bool, depth_value: f32, stencil_value: i32) void {
     if (depth and self.depth_mask) {
         if (target.depth) |layer| {
-            var y = rect.y0;
-            while (y < rect.y1) : (y += 1) {
-                var x = rect.x0;
-                while (x < rect.x1) : (x += 1) layer.image.storeDepth(layer.offset() + @as(usize, y) * layer.image.width + x, depth_value);
+            for (0..layer.samples) |k| {
+                const base = layer.offset() + k * layer.plane();
+                var y = rect.y0;
+                while (y < rect.y1) : (y += 1) {
+                    var x = rect.x0;
+                    while (x < rect.x1) : (x += 1) layer.image.storeDepth(base + @as(usize, y) * layer.image.width + x, depth_value);
+                }
             }
         }
     }
@@ -961,13 +1176,16 @@ pub fn clearDepthStencil(self: *State, target: Target, rect: Rect, depth: bool, 
         if (target.stencil) |layer| {
             const mask: u8 = @truncate(self.stencil_front.writemask);
             const value: u8 = @truncate(@as(u32, @bitCast(stencil_value)));
-            var y = rect.y0;
-            while (y < rect.y1) : (y += 1) {
-                var x = rect.x0;
-                while (x < rect.x1) : (x += 1) {
-                    const i = layer.offset() + @as(usize, y) * layer.image.width + x;
-                    const old = layer.image.loadStencil(i);
-                    layer.image.storeStencil(i, (old & ~mask) | (value & mask));
+            for (0..layer.samples) |k| {
+                const base = layer.offset() + k * layer.plane();
+                var y = rect.y0;
+                while (y < rect.y1) : (y += 1) {
+                    var x = rect.x0;
+                    while (x < rect.x1) : (x += 1) {
+                        const i = base + @as(usize, y) * layer.image.width + x;
+                        const old = layer.image.loadStencil(i);
+                        layer.image.storeStencil(i, (old & ~mask) | (value & mask));
+                    }
                 }
             }
         }
@@ -1000,7 +1218,9 @@ fn readTargetQuiet(self: *State) ?Target {
 
 pub fn readPixels(self: *State, x: i32, y: i32, w: i32, h: i32, format: u32, type_: u32, dest: ReadDest) void {
     if (w < 0 or h < 0) return self.setError(gl.INVALID_VALUE);
+    self.flushes +%= 1;
     const target = self.readTarget() orelse return;
+    if (target.samples > 1) return self.setError(gl.INVALID_OPERATION);
     // readTarget puts the read buffer first.
     const layer = target.colors[0] orelse return self.setError(gl.INVALID_OPERATION);
     const f = layer.image.format;
@@ -1073,15 +1293,11 @@ pub fn viewTypeFor(type_: u32) u32 {
 
 // == The drawing buffer, for 2D-canvas integration ==
 
-/// The drawing buffer as top-down, unpremultiplied RGBA8, written to `out`
-/// (width * height * 4 bytes).
-pub fn readDrawingBuffer(self: *const State, out: []u8) void {
-    self.readDrawingBufferAs(out, false);
-}
-
-/// readDrawingBuffer, or with `premultiplied` the colors as stored when the
-/// context has premultipliedAlpha (what a premultiplying upload wants).
-pub fn readDrawingBufferAs(self: *const State, out: []u8, premultiplied: bool) void {
+/// The drawing buffer as top-down RGBA8 rows, the colors as stored, written to
+/// `out` (width * height * 4 bytes). Opaque without an alpha channel.
+pub fn readDrawingBuffer(self: *State, out: []u8) void {
+    self.flushes +%= 1;
+    self.resolve();
     const w = self.width;
     const h = self.height;
     std.debug.assert(out.len >= @as(usize, w) * h * 4);
@@ -1090,30 +1306,20 @@ pub fn readDrawingBufferAs(self: *const State, out: []u8, premultiplied: bool) v
         return;
     }
     for (0..h) |row| {
-        const src = self.color.data[(h - 1 - row) * w * 4 ..][0 .. w * 4];
         const dst = out[row * w * 4 ..][0 .. w * 4];
-        @memcpy(dst, src);
+        @memcpy(dst, self.color.data[(h - 1 - row) * w * 4 ..][0 .. w * 4]);
         if (!self.attrs.alpha) {
             var i: usize = 3;
             while (i < dst.len) : (i += 4) dst[i] = 255;
-        } else if (self.attrs.premultipliedAlpha and !premultiplied) {
-            var i: usize = 0;
-            while (i < dst.len) : (i += 4) {
-                const a = dst[i + 3];
-                if (a == 255) continue;
-                if (a == 0) {
-                    dst[i] = 0;
-                    dst[i + 1] = 0;
-                    dst[i + 2] = 0;
-                    continue;
-                }
-                for (0..3) |c| {
-                    const v: u32 = (@as(u32, dst[i + c]) * 255 + a / 2) / a;
-                    dst[i + c] = @intCast(@min(v, 255));
-                }
-            }
         }
     }
+}
+
+/// Back to transparent, once its pixels were handed over.
+pub fn clearDrawingBuffer(self: *State) void {
+    @memset(self.color.data, 0);
+    self.ms_color_live = false;
+    self.ms_resolved = true;
 }
 
 const testing = std.testing;

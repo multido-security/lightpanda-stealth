@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<head>
+  <script src="../testing.js"></script>
+</head>
+
+<script id=pixels>
+{
+  // Hashes of what Chrome 155's software canvas (willReadFrequently) draws.
+  const mk = (w, h, a) => new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true, ...a });
+  const hash = (x) => {
+    let h = 0x811c9dc5;
+    for (const v of x.getImageData(0, 0, x.canvas.width, x.canvas.height).data) h = Math.imul(h ^ v, 0x01000193);
+    return (h >>> 0).toString(16);
+  };
+  const noise = (w, h) => {
+    const x = mk(w, h), d = x.createImageData(w, h);
+    for (let k = 0; k < w * h; k++) d.data.set([k * 37 % 256, k * 91 % 256, k * 53 % 256, k < w * 3 ? 255 : k * 29 % 256], k * 4);
+    x.putImageData(d, 0, 0);
+    return x.canvas;
+  };
+  const draw = (f) => { const x = mk(40, 40); x.drawImage(noise(40, 12), 0, 0); f(x); return hash(x); };
+  const shadow = (x) => { x.shadowColor = 'rgba(10,100,200,.8)'; x.shadowBlur = 4; x.shadowOffsetX = 3; x.shadowOffsetY = 2; };
+  const gradient = (g) => { g.addColorStop(0, 'red'); g.addColorStop(0.4, '#0f08'); g.addColorStop(1, 'blue'); return g; };
+  const cases = {
+    'linear gradient': (x) => { x.fillStyle = gradient(x.createLinearGradient(3, 1, 33, 30)); x.fillRect(0, 0, 40, 40); },
+    'focal gradient': (x) => { x.fillStyle = gradient(x.createRadialGradient(18, 18, 2, 22, 19, 14)); x.fillRect(0, 0, 40, 40); },
+    'conic gradient': (x) => { x.fillStyle = gradient(x.createConicGradient(1, 20, 20)); x.fillRect(0, 0, 40, 40); },
+    'fractional rects': (x) => { x.fillStyle = 'rgba(200,40,90,.8)'; x.fillRect(2.3, 4.6, 20.5, 9.2); x.lineWidth = 2.5; x.strokeRect(5.2, 18.1, 20, 12); x.clearRect(8.4, 8.5, 9.3, 14.2); },
+    'round rect': (x) => { x.beginPath(); x.roundRect(3, 4, 30, 28, [3, 9, 14, 0]); x.fillStyle = '#c40'; x.fill(); x.lineWidth = 3; x.stroke(); },
+    'dashes': (x) => { x.setLineDash([5, 2, 1]); x.lineDashOffset = 3; x.lineWidth = 3; x.beginPath(); x.moveTo(3, 3); x.bezierCurveTo(30, 4, 2, 30, 36, 36); x.stroke(); },
+    'svg path': (x) => { x.fill(new Path2D('M4 4 h20 a8 5 30 1 1 -6 14 q-9 4 -2 12 t-8 -6 z')); },
+    'arcTo': (x) => { x.beginPath(); x.moveTo(2, 2); x.arcTo(36, 6, 30, 36, 12); x.lineTo(5, 30); x.fill(); },
+    'soft clip': (x) => { x.beginPath(); x.arc(20, 14, 11, 0, 7); x.clip(); x.fillStyle = '#c40'; x.fillRect(0, 0, 40, 40); },
+    'scaled image': (x) => { x.globalAlpha = 0.7; x.drawImage(noise(8, 8), 3, 3, 30, 22); },
+    'shadow rect': (x) => { shadow(x); x.fillStyle = '#c40'; x.fillRect(4, 4, 24, 22); },
+    'shadow path': (x) => { shadow(x); x.beginPath(); x.arc(18, 18, 11, 0, 5); x.fill(); },
+    'shadow image': (x) => { shadow(x); x.drawImage(noise(16, 16), 10, 10); },
+    'shadow multiply': (x) => { shadow(x); x.globalCompositeOperation = 'multiply'; x.fillStyle = 'rgba(90,200,30,.7)'; x.beginPath(); x.arc(18, 12, 9, 0, 7); x.fill(); },
+  };
+  for (const op of ['source-in', 'source-out', 'source-atop', 'destination-over', 'destination-in', 'destination-out', 'destination-atop', 'lighter', 'copy', 'xor', 'multiply', 'screen', 'overlay', 'darken', 'color-dodge', 'soft-light', 'luminosity']) {
+    cases[op] = (x) => { x.globalCompositeOperation = op; x.fillStyle = 'rgba(20,120,240,.7)'; x.beginPath(); x.arc(19, 9, 8.7, 0, 7); x.fill(); };
+  }
+  for (const f of ['blur(1.5px)', 'blur(4px)', 'sepia(.6)', 'saturate(2)', 'hue-rotate(90deg)', 'invert(.8)', 'opacity(40%)', 'brightness(1.5)', 'contrast(2)', 'drop-shadow(3px 2px 2px rgba(0,90,200,.5))', 'invert(1) blur(2px) sepia(1)']) {
+    cases[f] = (x) => { x.filter = f; x.drawImage(noise(16, 16), 10, 10); x.fillStyle = '#c40'; x.fillRect(-4, 24, 20, 9); };
+  }
+
+  const want = {
+    'linear gradient': 'cd61e11d',
+    'focal gradient': 'c146ce3d',
+    'conic gradient': 'b87aa94f',
+    'fractional rects': 'dd094b1d',
+    'round rect': 'ac7c76db',
+    'dashes': 'cc87a8c',
+    'svg path': 'a4fef614',
+    'arcTo': 'd263782',
+    'soft clip': '4cba4dad',
+    'scaled image': '3087cb8b',
+    'shadow rect': 'ec107cb6',
+    'shadow path': '33b0ddea',
+    'shadow image': '74381a74',
+    'shadow multiply': '78dd0cde',
+    'source-in': 'effa46ad',
+    'source-out': '2b367f80',
+    'source-atop': 'b846ef91',
+    'destination-over': '51279a01',
+    'destination-in': '8940ab84',
+    'destination-out': 'dc182ef0',
+    'destination-atop': '8c94786',
+    'lighter': 'd4ac72c0',
+    'copy': 'fb3f9c8',
+    'xor': 'f9c6b592',
+    'multiply': 'eee6949a',
+    'screen': 'fcbb8f78',
+    'overlay': '2463e142',
+    'darken': '1194a82a',
+    'color-dodge': 'e50912d1',
+    'soft-light': '8b12588c',
+    'luminosity': '2122eb97',
+    'blur(1.5px)': 'e63ac28e',
+    'blur(4px)': 'bfcf0c8e',
+    'sepia(.6)': '28da5c99',
+    'saturate(2)': '38d7cfdf',
+    'hue-rotate(90deg)': 'e1a722e7',
+    'invert(.8)': 'c161a75e',
+    'opacity(40%)': '74eb8b62',
+    'brightness(1.5)': 'b535271',
+    'contrast(2)': '8c4268db',
+    'drop-shadow(3px 2px 2px rgba(0,90,200,.5))': '9553839e',
+    'invert(1) blur(2px) sepia(1)': '6bef422b',
+  };
+  for (const name in cases) testing.expectEqual(name + ' ' + want[name], name + ' ' + draw(cases[name]));
+}
+</script>
+
+<script id=cutEdges>
+{
+  // A shape reaching past the canvas' side has the same edges in any
+  // opaque color (its pixels blend one by one).
+  const alphas = (color, cx) => {
+    const x = new OffscreenCanvas(80, 50).getContext('2d', { willReadFrequently: true });
+    x.fillStyle = color;
+    for (let i = 0; i < 24; i++) x.lineTo(cx + 35 * Math.cos(i * Math.PI / 12), 25 + 24 * Math.sin(i * Math.PI / 12));
+    x.fill();
+    return Array.from(x.getImageData(0, 0, 80, 50).data).filter((_, i) => i % 4 == 3).join();
+  };
+  testing.expectEqual(true, alphas('#000', 50) == alphas('#f00', 50));
+  testing.expectEqual(true, alphas('#000', 30) == alphas('#f00', 30));
+  // Within the canvas, Chrome rounds two of them at once, a little lower.
+  testing.expectEqual(false, alphas('#000', 40) == alphas('#f00', 40));
+}
+</script>

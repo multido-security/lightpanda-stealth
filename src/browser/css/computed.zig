@@ -385,8 +385,15 @@ pub const Lengths = struct {
     root_font_size: f64 = 16,
     viewport_width: f64 = 1920,
     viewport_height: f64 = 1080,
+    /// What 100% is, where percentages resolve to lengths.
+    percent_base: ?f64 = null,
+    /// The font-relative units, where the fonts' metrics are known.
+    font_units: []const struct { []const u8, f64 } = &.{},
 
-    fn factor(self: Lengths, unit: []const u8) ?f64 {
+    pub fn factor(self: Lengths, unit: []const u8) ?f64 {
+        for (self.font_units) |entry| {
+            if (std.ascii.eqlIgnoreCase(unit, entry[0])) return entry[1];
+        }
         const table = [_]struct { []const u8, f64 }{
             .{ "px", 1 },  .{ "cm", 96.0 / 2.54 }, .{ "mm", 96.0 / 25.4 }, .{ "q", 96.0 / 101.6 },
             .{ "in", 96 }, .{ "pt", 96.0 / 72.0 }, .{ "pc", 16 },
@@ -583,7 +590,7 @@ fn matchingParen(value: []const u8, open: usize) ?usize {
 }
 
 fn isMathFunction(name: []const u8) bool {
-    inline for (.{ "calc", "-webkit-calc", "min", "max", "clamp" }) |f| {
+    inline for (.{ "calc", "-webkit-calc", "min", "max", "clamp", "abs", "round" }) |f| {
         if (std.ascii.eqlIgnoreCase(name, f)) return true;
     }
     return false;
@@ -668,6 +675,15 @@ const MathParser = struct {
             if (count != 3) return null;
             return .{ .value = @max(list[0].value, @min(list[1].value, list[2].value)), .px = list[0].px };
         }
+        if (std.ascii.eqlIgnoreCase(name, "abs")) {
+            return if (count == 1) .{ .value = @abs(list[0].value), .px = list[0].px } else null;
+        }
+        if (std.ascii.eqlIgnoreCase(name, "round")) {
+            // To the nearest, halves up; the other strategies are left alone.
+            const step: f64 = if (count == 2) @abs(list[1].value) else if (count == 1 and !list[0].px) 1 else return null;
+            if (step == 0) return null;
+            return .{ .value = @floor(list[0].value / step + 0.5) * step, .px = list[0].px };
+        }
         return null;
     }
 
@@ -678,7 +694,10 @@ const MathParser = struct {
             if (self.pos >= self.input.len) return left;
             const op = self.input[self.pos];
             if (op != '+' and op != '-') return left;
+            // Without whitespace on both sides it is a number's sign.
+            if (!std.ascii.isWhitespace(self.input[self.pos - 1])) return null;
             self.pos += 1;
+            if (self.pos >= self.input.len or !std.ascii.isWhitespace(self.input[self.pos])) return null;
             const right = self.product() orelse return null;
             if (left.px != right.px) {
                 // a unitless zero added to a length
@@ -730,6 +749,10 @@ const MathParser = struct {
             const unit = self.input[end..unit_end];
             self.pos = unit_end;
             if (unit.len == 0) return .{ .value = number, .px = false };
+            if (unit[0] == '%') {
+                const base = self.lengths.percent_base orelse return null;
+                return .{ .value = number * base / 100, .px = true };
+            }
             const f = self.lengths.factor(unit) orelse return null;
             return .{ .value = number * f, .px = true };
         }

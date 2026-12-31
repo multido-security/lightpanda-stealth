@@ -17,6 +17,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 const std = @import("std");
+const data_url = @import("../../data_url.zig");
 const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
@@ -189,7 +190,7 @@ pub fn load(self: *FontFace, frame: *Frame) !js.Promise {
     self._resolver = null;
     defer pending.release();
     const resolver = pending.local(local);
-    if (sourceAvailable(self._source)) {
+    if (sourceAvailable(frame.local_arena, self._source)) {
         self._status = .loaded;
         resolver.resolve("FontFace.load", self);
     } else {
@@ -204,7 +205,31 @@ fn getLoaded(self: *FontFace, frame: *Frame) !js.Promise {
     return self.statusPromise(frame.js.local.?);
 }
 
-fn sourceAvailable(source: []const u8) bool {
+/// The data: URL a source starts with.
+fn dataUrlOf(source: []const u8) ?[]const u8 {
+    const open = std.mem.findScalar(u8, source, '(') orelse return null;
+    var url = std.mem.trimStart(u8, source[open + 1 ..], &std.ascii.whitespace);
+    const quote: u8 = if (url.len > 0 and (url[0] == '"' or url[0] == '\'')) url[0] else ')';
+    if (quote != ')') url = url[1..];
+    if (!std.ascii.startsWithIgnoreCase(url, "data:")) return null;
+    return url[0 .. std.mem.findScalar(u8, url, quote) orelse url.len];
+}
+
+/// Whether a data: URL can hold a font: one that reads, or a WOFF whose
+/// header says as much as the file has.
+fn isFontFile(allocator: std.mem.Allocator, url: []const u8) bool {
+    const parsed = data_url.parse(allocator, url) catch return false;
+    const data = parsed.body;
+    if (std.mem.startsWith(u8, data, "wOFF") or std.mem.startsWith(u8, data, "wOF2")) {
+        return data.len >= 48 and std.mem.readInt(u32, data[8..12], .big) == data.len;
+    }
+    return validFontData(data);
+}
+
+fn sourceAvailable(allocator: std.mem.Allocator, source: []const u8) bool {
+    if (std.ascii.startsWithIgnoreCase(std.mem.trim(u8, source, &std.ascii.whitespace), "url(")) {
+        if (dataUrlOf(source)) |url| return isFontFile(allocator, url);
+    }
     var items = std.mem.splitScalar(u8, source, ',');
     while (items.next()) |raw| {
         const item = std.mem.trim(u8, raw, &std.ascii.whitespace);

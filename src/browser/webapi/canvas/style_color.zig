@@ -24,6 +24,7 @@
 
 const std = @import("std");
 
+const colorspace = @import("colorspace.zig");
 const css_color = @import("../../color.zig");
 
 pub const Color = struct {
@@ -37,7 +38,7 @@ pub const Color = struct {
     css_len: u8 = 0,
     css_buf: [80]u8 = undefined,
     /// The unclamped (extended) sRGB of a color outside the sRGB gamut, so
-    /// a display-p3 canvas can paint it.
+    /// a display-p3 or float16 canvas can paint it.
     wide: ?[3]f32 = null,
 
     pub const black: Color = .{ .r = 0, .g = 0, .b = 0, .a = 1 };
@@ -54,6 +55,11 @@ pub const Color = struct {
     }
     pub fn a8(self: Color) u8 {
         return toByte(self.a);
+    }
+
+    /// Its sRGB channels, past 0..1 for one outside the gamut.
+    pub fn extended(self: *const Color) [3]f32 {
+        return self.wide orelse .{ self.r, self.g, self.b };
     }
 
     pub fn css(self: *const Color) ?[]const u8 {
@@ -126,7 +132,7 @@ pub fn parseIn(input: []const u8, current: Color, scheme: Scheme) ?Color {
         .unsupported => return parseModern(trimmed),
         .value => |v| switch (v) {
             .named => |n| return .fromRgb255(n.rgb.r, n.rgb.g, n.rgb.b, n.rgb.alpha),
-            .rgb => |rgb| return .fromRgb255(rgb.r, rgb.g, rgb.b, rgb.alpha),
+            .rgb => |rgb| return Precision.of(trimmed).apply(.fromRgb255(rgb.r, rgb.g, rgb.b, rgb.alpha)),
             .keyword => |k| return keyword(k, current, scheme),
             .missing => {
                 // A `none` component is zero in a canvas color.
@@ -134,7 +140,7 @@ pub fn parseIn(input: []const u8, current: Color, scheme: Scheme) ?Color {
                 const replaced = replaceNone(trimmed, &buf) orelse return null;
                 return switch (css_color.parse(replaced)) {
                     .value => |again| switch (again) {
-                        .rgb => |rgb| .fromRgb255(rgb.r, rgb.g, rgb.b, rgb.alpha),
+                        .rgb => |rgb| Precision.of(trimmed).apply(.fromRgb255(rgb.r, rgb.g, rgb.b, rgb.alpha)),
                         else => null,
                     },
                     else => null,
@@ -143,6 +149,51 @@ pub fn parseIn(input: []const u8, current: Color, scheme: Scheme) ?Color {
         },
     }
 }
+
+/// Which parts of an rgb(), hsl() or hwb() color Blink rounds to 8 bits. Its
+/// fast parser does; anything it leaves to the full one (none, calc(), a
+/// percentage alpha, mixed channels) mostly keeps its floats.
+const Precision = struct {
+    channels: bool = false,
+    alpha: bool = false,
+
+    fn of(input: []const u8) Precision {
+        const open = std.mem.indexOfScalar(u8, input, '(') orelse return .{ .channels = true, .alpha = true };
+        const name = input[0..open];
+        const body = input[open + 1 ..];
+        const legacy = std.mem.indexOfScalar(u8, body, ',') != null;
+        var fast = std.mem.indexOfScalar(u8, body, '(') == null and std.ascii.findIgnoreCase(body, "none") == null;
+        var percents: [4]bool = @splat(false);
+        var count: usize = 0;
+        var it = std.mem.tokenizeAny(u8, body, " \t\n\r\x0c,/)");
+        while (it.next()) |token| : (count += 1) {
+            if (count == 4) break;
+            percents[count] = token[token.len - 1] == '%';
+        }
+        if (percents[3]) fast = false;
+        if (std.ascii.startsWithIgnoreCase(name, "rgb")) {
+            if (percents[0] != percents[1] or percents[1] != percents[2]) fast = false;
+            return .{ .channels = fast, .alpha = fast or legacy };
+        }
+        if (std.ascii.startsWithIgnoreCase(name, "hsl")) {
+            return .{ .alpha = fast and percents[1] and percents[2] };
+        }
+        return .{};
+    }
+
+    fn apply(self: Precision, color: Color) Color {
+        var out = color;
+        if (self.channels) {
+            inline for (.{ "r", "g", "b" }) |k| @field(out, k) = byteValue(@field(color, k));
+        }
+        if (self.alpha) out.a = byteValue(color.a);
+        return out;
+    }
+
+    fn byteValue(v: f32) f32 {
+        return @as(f32, @floatFromInt(toByte(v))) * (1.0 / 255.0);
+    }
+};
 
 fn replaceNone(input: []const u8, buf: []u8) ?[]const u8 {
     var len: usize = 0;
@@ -398,11 +449,6 @@ const xyz65_to_srgb: Mat3 = .{
     .{ -0.9692436362808796, 1.8759675015077202, 0.04155505740717559 },
     .{ 0.05563007969699366, -0.20397695888897652, 1.0569715142428786 },
 };
-const srgb_to_xyz65: Mat3 = .{
-    .{ 0.41239079926595934, 0.357584339383878, 0.1804807884018343 },
-    .{ 0.21263900587151027, 0.715168678767756, 0.07219231536073371 },
-    .{ 0.01933081871559182, 0.11919477979462598, 0.9505321522496607 },
-};
 const d50_to_d65: Mat3 = .{
     .{ 0.955473421488075, -0.02309845494876471, 0.06325924320057072 },
     .{ -0.0283697093338637, 1.0099953980813041, 0.021041441191917323 },
@@ -412,11 +458,6 @@ const p3_to_xyz65: Mat3 = .{
     .{ 0.4865709486482162, 0.26566769316909306, 0.1982172852343625 },
     .{ 0.2289745640697488, 0.6917385218365064, 0.079286914093745 },
     .{ 0.0, 0.04511338185890264, 1.043944368900976 },
-};
-const xyz65_to_p3: Mat3 = .{
-    .{ 2.493496911941425, -0.9313836179191239, -0.40271078445071684 },
-    .{ -0.8294889695615747, 1.7626640603183463, 0.023624685841943577 },
-    .{ 0.03584583024378447, -0.07617238926804182, 0.9568845240076872 },
 };
 const a98_to_xyz65: Mat3 = .{
     .{ 0.5766690429101305, 0.1855582379065463, 0.1882286462349947 },
@@ -435,15 +476,11 @@ const prophoto_to_xyz50: Mat3 = .{
 };
 
 fn srgbDecode(c: f64) f64 {
-    const a = @abs(c);
-    const v = if (a <= 0.04045) a / 12.92 else std.math.pow(f64, (a + 0.055) / 1.055, 2.4);
-    return std.math.copysign(v, c);
+    return colorspace.decode(@floatCast(c));
 }
 
 fn srgbEncode(c: f64) f64 {
-    const a = @abs(c);
-    const v = if (a <= 0.0031308) a * 12.92 else 1.055 * std.math.pow(f64, a, 1.0 / 2.4) - 0.055;
-    return std.math.copysign(v, c);
+    return colorspace.encode(@floatCast(c));
 }
 
 fn linearToSrgb(lin: [3]f64) [3]f64 {
@@ -510,36 +547,6 @@ fn oklabToSrgb(lab: [3]f64) [3]f64 {
     });
 }
 
-/// The color in Display P3 bytes, for a display-p3 canvas.
-pub fn displayP3Bytes(c: *const Color) [3]u8 {
-    const w = c.wide orelse [3]f32{ c.r, c.g, c.b };
-    const lin: [3]f64 = .{ srgbDecode(w[0]), srgbDecode(w[1]), srgbDecode(w[2]) };
-    const p3 = linearToSrgb(mul(xyz65_to_p3, mul(srgb_to_xyz65, lin)));
-    return .{ toByte(@floatCast(p3[0])), toByte(@floatCast(p3[1])), toByte(@floatCast(p3[2])) };
-}
-
-/// An 8-bit sRGB pixel re-expressed in Display P3, for getImageData with
-/// colorSpace "display-p3".
-pub fn srgbToDisplayP3(rgb: [3]u8) [3]u8 {
-    const lin: [3]f64 = .{
-        srgbDecode(@as(f64, @floatFromInt(rgb[0])) / 255),
-        srgbDecode(@as(f64, @floatFromInt(rgb[1])) / 255),
-        srgbDecode(@as(f64, @floatFromInt(rgb[2])) / 255),
-    };
-    const p3 = linearToSrgb(mul(xyz65_to_p3, mul(srgb_to_xyz65, lin)));
-    return .{ toByte(@floatCast(p3[0])), toByte(@floatCast(p3[1])), toByte(@floatCast(p3[2])) };
-}
-
-/// The inverse, for putImageData of display-p3 ImageData.
-pub fn displayP3ToSrgb(rgb: [3]u8) [3]u8 {
-    const c = toSrgb(.@"display-p3", .{
-        @as(f64, @floatFromInt(rgb[0])) / 255,
-        @as(f64, @floatFromInt(rgb[1])) / 255,
-        @as(f64, @floatFromInt(rgb[2])) / 255,
-    });
-    return .{ toByte(@floatCast(c[0])), toByte(@floatCast(c[1])), toByte(@floatCast(c[2])) };
-}
-
 const testing = std.testing;
 
 fn expectFormat(expected: []const u8, input: []const u8) !void {
@@ -575,5 +582,4 @@ test "canvas.style_color: display-p3" {
     try testing.expectEqual(255, c.r8());
     try testing.expectEqual(27, c.g8());
     try testing.expectEqual(127, c.b8());
-    try testing.expectEqual([3]u8{ 234, 59, 127 }, srgbToDisplayP3(.{ 255, 27, 127 }));
 }

@@ -63,14 +63,19 @@ const Settings = struct {
 pub const ConstructorSettings = struct {
     /// Specifies the color space of the image data.
     /// Can be set to "srgb" for the sRGB color space or "display-p3" for the display-p3 color space.
-    colorSpace: String = .wrap("srgb"),
+    colorSpace: ?String = null,
     /// Specifies the pixel format.
     /// https://developer.mozilla.org/en-US/docs/Web/API/CanvasRenderingContext2D/createImageData#pixelformat
     pixelFormat: String = .wrap("rgba-unorm8"),
 };
 
 pub fn init(width: u32, height: u32, maybe_settings: ?ConstructorSettings, exec: *Execution) !*ImageData {
-    const settings = try checkSettings(maybe_settings, exec);
+    return initIn(width, height, maybe_settings, .srgb, exec);
+}
+
+/// As init, in `space` when the settings don't name one.
+pub fn initIn(width: u32, height: u32, maybe_settings: ?ConstructorSettings, space: ColorSpace, exec: *Execution) !*ImageData {
+    const settings = try checkSettings(maybe_settings, space, exec);
     try validateDimension(width, "width", exec);
     try validateDimension(height, "height", exec);
     return (try create(width, height, settings, exec)) orelse error.IndexSizeError;
@@ -116,28 +121,14 @@ pub fn bytes(self: *const ImageData, local: *const js.Local, arena: Allocator) !
     }
 }
 
-/// Fills float16 data from the RGBA bytes `bytes` gave (a no-op for 8-bit
-/// data, which they are).
-pub fn storeBytes(self: *const ImageData, local: *const js.Local, src: []const u8) void {
-    switch (self._data) {
-        .@"rgba-unorm8" => {},
-        .@"rgba-float16" => |d| {
-            const halves = d.local(local).slice();
-            for (halves, src[0..halves.len]) |*h, b| {
-                h.* = @floatCast(@as(f32, @floatFromInt(b)) / 255);
-            }
-        },
-    }
-}
-
 /// ImageDataSettings, as Blink converts it: a TypeError naming the member
 /// and enum that a value isn't in.
-pub fn checkSettings(settings_: ?ConstructorSettings, exec: *Execution) !Settings {
-    const settings = settings_ orelse return .{};
+pub fn checkSettings(settings_: ?ConstructorSettings, space: ColorSpace, exec: *Execution) !Settings {
+    const settings = settings_ orelse return .{ .color_space = space };
     const prefix = "Failed to read the '{s}' property from 'ImageDataSettings': The provided value '{s}' is not a valid enum value of type {s}.";
-    const color_space = std.meta.stringToEnum(ColorSpace, settings.colorSpace.str()) orelse {
-        return exec.js.fail(error.TypeError, prefix, .{ "colorSpace", settings.colorSpace.str(), "PredefinedColorSpace" });
-    };
+    const color_space = if (settings.colorSpace) |s| std.meta.stringToEnum(ColorSpace, s.str()) orelse {
+        return exec.js.fail(error.TypeError, prefix, .{ "colorSpace", s.str(), "PredefinedColorSpace" });
+    } else space;
     const pixel_format = std.meta.stringToEnum(PixelFormat, settings.pixelFormat.str()) orelse {
         return exec.js.fail(error.TypeError, prefix, .{ "pixelFormat", settings.pixelFormat.str(), "ImageDataPixelFormat" });
     };
@@ -153,7 +144,7 @@ fn initWithData(
     settings: ?ConstructorSettings,
     exec: *Execution,
 ) !*ImageData {
-    const s = try checkSettings(settings, exec);
+    const s = try checkSettings(settings, .srgb, exec);
 
     // The data's type must be the pixel format's.
     const is_float16 = data.isFloat16Array();
@@ -310,10 +301,10 @@ pub const JsApi = struct {
         }
     }.wrap, .{});
 
+    pub const data = bridge.accessor(ImageData.getData, null, .{});
     pub const width = bridge.accessor(ImageData.getWidth, null, .{});
     pub const height = bridge.accessor(ImageData.getHeight, null, .{});
     pub const colorSpace = bridge.accessor(ImageData.getColorSpace, null, .{});
-    pub const data = bridge.accessor(ImageData.getData, null, .{});
     pub const pixelFormat = bridge.accessor(ImageData.getPixelFormat, null, .{});
 };
 

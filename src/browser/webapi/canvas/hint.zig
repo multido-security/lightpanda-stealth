@@ -30,8 +30,45 @@ pub const Face = opaque {};
 
 extern "c" fn lp_hint_font_new(data: [*]const u8, len: usize, index: u32) ?*Face;
 extern "c" fn lp_hint_font_free(face: *Face) void;
-extern "c" fn lp_hint_glyph_box(face: *const Face, size: f32, skew_x: f32, glyph: u16, out: *[4]f32) bool;
+extern "c" fn lp_hint_glyph_box(face: *const Face, size: f32, skew_x: f32, hinted: bool, glyph: u16, out: *[4]f32) bool;
 extern "c" fn lp_hint_glyph_path(face: *const Face, size: f32, hinted: bool, glyph: u16, verbs: [*]u8, verbs_cap: usize, points: [*]f32, points_cap: usize, counts: *[2]usize) bool;
+
+/// A glyph of shaped text, in 16.16 px, y up.
+pub const Shaped = extern struct {
+    id: u32,
+    /// The byte its cluster starts at.
+    cluster: u32,
+    advance: i32,
+    x: i32,
+    y: i32,
+};
+
+pub const ShapeOptions = struct { rtl: bool, kerning: bool, ligatures: bool };
+
+extern "c" fn lp_hint_shape(face: *const Face, text: [*]const u8, len: usize, size: f32, rtl: bool, kerning: bool, ligatures: bool, out: [*]Shaped, cap: usize) usize;
+
+extern "c" fn lp_bidi_levels(text: [*]const u8, len: usize, rtl: bool, out: [*]u8) bool;
+
+/// The bidi embedding level of each byte of `text`, one paragraph.
+pub fn bidiLevels(allocator: Allocator, text: []const u8, rtl: bool) ![]u8 {
+    const out = try allocator.alloc(u8, text.len);
+    if (!lp_bidi_levels(text.ptr, text.len, rtl, out.ptr)) @memset(out, @intFromBool(rtl));
+    return out;
+}
+
+/// `text`, all in one direction and script, as HarfBuzz shapes it at `size`
+/// px, in visual order. Empty when the font can't be read.
+pub fn shape(allocator: Allocator, face: *const Face, text: []const u8, size: f32, opts: ShapeOptions) ![]Shaped {
+    // Few scripts have more glyphs than bytes.
+    var out = try allocator.alloc(Shaped, text.len + 8);
+    errdefer allocator.free(out);
+    while (true) {
+        const n = lp_hint_shape(face, text.ptr, text.len, size, opts.rtl, opts.kerning, opts.ligatures, out.ptr, out.len);
+        const fits = n <= out.len;
+        out = try allocator.realloc(out, n);
+        if (fits) return out;
+    }
+}
 
 /// A handle on the face at `index` of the file `data`, or null when it has
 /// no outlines. `data` must outlive it.
@@ -58,9 +95,9 @@ pub const Box = struct {
 /// Glyph `id`'s box at `size` px, x skewed by `skew_x` per px down (Skia's
 /// fake italic is -1/4, and turns hinting off), or null when the face has no
 /// outline for it.
-pub fn glyphBox(face: *const Face, size: f32, skew_x: f32, id: u16) ?Box {
+pub fn glyphBox(face: *const Face, size: f32, skew_x: f32, hinted: bool, id: u16) ?Box {
     var out: [4]f32 = undefined;
-    if (!lp_hint_glyph_box(face, size, skew_x, id, &out)) return null;
+    if (!lp_hint_glyph_box(face, size, skew_x, hinted, id, &out)) return null;
     return .{ .left = out[0], .top = out[1], .right = out[2], .bottom = out[3] };
 }
 

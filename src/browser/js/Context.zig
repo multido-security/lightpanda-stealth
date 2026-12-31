@@ -1221,6 +1221,17 @@ pub fn queueMutationDelivery(self: *Context) !void {
     }.run);
 }
 
+pub fn queueImageSettling(self: *Context) !void {
+    self.enqueueMicrotask(struct {
+        fn run(ctx: *Context) void {
+            switch (ctx.global) {
+                .frame => |frame| Frame.resource_load.settleImages(frame),
+                .worker => unreachable,
+            }
+        }
+    }.run);
+}
+
 pub fn queueIntersectionChecks(self: *Context) !void {
     self.enqueueMicrotask(struct {
         fn run(ctx: *Context) void {

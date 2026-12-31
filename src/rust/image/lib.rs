@@ -53,8 +53,9 @@ pub unsafe extern "C" fn lp_image_free(ptr: *mut u8, len: usize) {
 }
 
 /// What Blink asks Skia for: the Up filter on every row and deflate level 1,
-/// in the 4096-byte IDATs of the crate's stream writer. RGB when `opaque`.
-fn encode(rgba: &[u8], width: u32, height: u32, opaque: bool, icc: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
+/// in the 4096-byte IDATs of the crate's stream writer. RGB when `opaque`, 16 bits a
+/// channel (big-endian) when `deep`.
+fn encode(rgba: &[u8], width: u32, height: u32, opaque: bool, deep: bool, icc: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
     let mut out = Vec::new();
     let mut info = png::Info::with_size(width, height);
     if !icc.is_empty() {
@@ -62,16 +63,17 @@ fn encode(rgba: &[u8], width: u32, height: u32, opaque: bool, icc: &[u8]) -> Res
     }
     let mut encoder = Encoder::with_info(&mut out, info)?;
     encoder.set_color(if opaque { ColorType::Rgb } else { ColorType::Rgba });
-    encoder.set_depth(BitDepth::Eight);
+    encoder.set_depth(if deep { BitDepth::Sixteen } else { BitDepth::Eight });
     encoder.set_deflate_compression(DeflateCompression::Level(1));
     encoder.set_filter(Filter::Up);
     let mut writer = encoder.write_header()?;
     let mut stream = writer.stream_writer()?;
     let mut rgb = Vec::new();
-    for row in rgba.chunks_exact(width as usize * 4) {
+    let bytes = if deep { 2 } else { 1 };
+    for row in rgba.chunks_exact(width as usize * 4 * bytes) {
         if opaque {
             rgb.clear();
-            rgb.extend(row.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+            rgb.extend(row.chunks_exact(4 * bytes).flat_map(|p| &p[..3 * bytes]));
             stream.write_all(&rgb)?;
         } else {
             stream.write_all(row)?;
@@ -83,7 +85,7 @@ fn encode(rgba: &[u8], width: u32, height: u32, opaque: bool, icc: &[u8]) -> Res
 }
 
 /// # Safety
-/// `rgba` holds width * height * 4 bytes, `icc` `icc_len`, and `out` is
+/// `rgba` holds width * height * 4 bytes, twice that when `deep`, `icc` `icc_len`, and `out` is
 /// writable.
 #[no_mangle]
 pub unsafe extern "C" fn lp_png_encode(
@@ -91,13 +93,14 @@ pub unsafe extern "C" fn lp_png_encode(
     width: u32,
     height: u32,
     opaque: bool,
+    deep: bool,
     icc: *const u8,
     icc_len: usize,
     out: *mut Output,
 ) -> bool {
-    let rgba = std::slice::from_raw_parts(rgba, width as usize * height as usize * 4);
+    let rgba = std::slice::from_raw_parts(rgba, width as usize * height as usize * 4 * if deep { 2 } else { 1 });
     let icc = if icc_len == 0 { &[] } else { std::slice::from_raw_parts(icc, icc_len) };
-    match encode(rgba, width, height, opaque, icc) {
+    match encode(rgba, width, height, opaque, deep, icc) {
         Ok(bytes) => {
             *out = Output::new(bytes, width, height);
             true
@@ -118,9 +121,24 @@ fn decode_png(data: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     }
     let mut buf = vec![0; reader.output_buffer_size()?];
     let (color, _) = reader.output_color_type();
-    if reader.next_frame(&mut buf).is_err() && buf.iter().all(|b| *b == 0) {
-        return None;
+    // How much of it there is: the rows after a cut stay transparent.
+    let mut have = buf.len();
+    if reader.info().interlaced {
+        if reader.next_frame(&mut buf).is_err() && buf.iter().all(|b| *b == 0) {
+            return None;
+        }
+    } else {
+        have = 0;
+        while let Ok(Some(row)) = reader.next_row() {
+            let row = row.data();
+            buf[have..have + row.len()].copy_from_slice(row);
+            have += row.len();
+        }
+        if have == 0 {
+            return None;
+        }
     }
+    let buf = buf[..have].to_vec();
     let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
     match color {
         ColorType::Rgba => rgba = buf,

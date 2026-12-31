@@ -19,7 +19,8 @@
 const std = @import("std");
 
 const js = @import("../../js/js.zig");
-const paint = @import("paint.zig");
+const gradient = @import("gradient.zig");
+const skgeom = @import("skgeom.zig");
 const style_color = @import("style_color.zig");
 
 const Execution = js.Execution;
@@ -27,25 +28,28 @@ const Execution = js.Execution;
 /// https://html.spec.whatwg.org/multipage/canvas.html#canvasgradient
 const CanvasGradient = @This();
 
-_kind: paint.Gradient.Kind,
+_kind: gradient.Kind,
 /// Sorted by offset; a stop at an offset already present goes after it.
-_stops: std.ArrayList(paint.Stop) = .empty,
+_stops: std.ArrayList(gradient.Stop) = .empty,
+/// An SVG gradient's own transform, and what it paints past its ends.
+_local: skgeom.Matrix = .{},
+_spread: gradient.Spread = .pad,
 
-pub fn init(kind: paint.Gradient.Kind, exec: *const Execution) !*CanvasGradient {
+pub fn init(kind: gradient.Kind, exec: *const Execution) !*CanvasGradient {
     return exec._factory.create(CanvasGradient{ ._kind = kind });
 }
 
 fn addColorStop(self: *CanvasGradient, offset: f64, color: []const u8, exec: *const Execution) !void {
     if (!(offset >= 0 and offset <= 1)) return error.IndexSizeError;
     const c = style_color.parse(color, .black) orelse return error.SyntaxError;
-    const stop: paint.Stop = .{ .offset = @floatCast(offset), .color = .{ c.r, c.g, c.b, c.a } };
+    const stop: gradient.Stop = .{ .offset = @floatCast(offset), .color = c.extended() ++ [1]f32{c.a}, .legacy = c.css() == null };
     var i: usize = self._stops.items.len;
     while (i > 0 and self._stops.items[i - 1].offset > stop.offset) i -= 1;
     try self._stops.insert(exec._factory.storageAllocator(), i, stop);
 }
 
-pub fn gradient(self: *const CanvasGradient) paint.Gradient {
-    return .{ .kind = self._kind, .stops = self._stops.items };
+pub fn stops(self: *const CanvasGradient) []const gradient.Stop {
+    return self._stops.items;
 }
 
 pub const JsApi = struct {

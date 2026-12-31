@@ -747,105 +747,114 @@ const EdgeIter = struct {
 
 const conic_tolerance: f32 = 0.25;
 
-const EdgeBuilder = struct {
-    edges: std.ArrayList(Edge) = .empty,
-    allocator: Allocator,
+const EdgeBuilder = EdgeBuilderOf(Edge);
 
-    fn addLine(self: *EdgeBuilder, p0: Point, p1: Point) !void {
-        var e: Edge = .{};
-        if (!e.setLine(p0, p1)) return;
-        const items = self.edges.items;
-        const combine: Combine = if (e.dx == 0 and items.len > 0) combineVertical(&e, &items[items.len - 1]) else .no;
-        switch (combine) {
-            .total => _ = self.edges.pop(),
-            .partial => {},
-            .no => try self.edges.append(self.allocator, e),
+/// The edges are the rasterizer's own: the analytic one's, or the one that
+/// samples pixel centers.
+fn EdgeBuilderOf(comptime E: type) type {
+    return struct {
+        const Self = @This();
+
+        edges: std.ArrayList(E) = .empty,
+        allocator: Allocator,
+
+        fn addLine(self: *Self, p0: Point, p1: Point) !void {
+            var e: E = .{};
+            if (!e.setLine(p0, p1)) return;
+            if (E != Edge) return self.edges.append(self.allocator, e);
+            const items = self.edges.items;
+            const combine: Combine = if (e.dx == 0 and items.len > 0) combineVertical(&e, &items[items.len - 1]) else .no;
+            switch (combine) {
+                .total => _ = self.edges.pop(),
+                .partial => {},
+                .no => try self.edges.append(self.allocator, e),
+            }
         }
-    }
 
-    fn addQuad(self: *EdgeBuilder, pts: [3]Point) !void {
-        var e: Edge = .{};
-        if (e.setQuadratic(pts)) try self.edges.append(self.allocator, e);
-    }
+        fn addQuad(self: *Self, pts: [3]Point) !void {
+            var e: E = .{};
+            if (e.setQuadratic(pts)) try self.edges.append(self.allocator, e);
+        }
 
-    fn addCubic(self: *EdgeBuilder, pts: [4]Point) !void {
-        var e: Edge = .{};
-        if (e.setCubic(pts)) try self.edges.append(self.allocator, e);
-    }
+        fn addCubic(self: *Self, pts: [4]Point) !void {
+            var e: E = .{};
+            if (e.setCubic(pts)) try self.edges.append(self.allocator, e);
+        }
 
-    fn addMonoQuads(self: *EdgeBuilder, pts: [3]Point) !void {
-        var mono: [5]Point = undefined;
-        const n = skgeom.chopQuadAtExtrema(pts, .y, &mono);
-        for (0..n + 1) |i| try self.addQuad(mono[i * 2 ..][0..3].*);
-    }
+        fn addMonoQuads(self: *Self, pts: [3]Point) !void {
+            var mono: [5]Point = undefined;
+            const n = skgeom.chopQuadAtExtrema(pts, .y, &mono);
+            for (0..n + 1) |i| try self.addQuad(mono[i * 2 ..][0..3].*);
+        }
 
-    /// SkEdgeBuilder::build: the edges of `path`, clipped to `clip` when
-    /// given. Returns false when clipping met a non-finite point, which
-    /// leaves no edges.
-    fn build(self: *EdgeBuilder, path: skgeom.Path, clip: ?Rect, can_cull_to_the_right: bool) !bool {
-        var iter: EdgeIter = .{ .path = path };
-        var quads: [65]Point = undefined;
-        if (clip) |c| {
-            var clipper: Clipper = .{ .cull_right = can_cull_to_the_right };
-            var finite = true;
+        /// SkEdgeBuilder::build: the edges of `path`, clipped to `clip` when
+        /// given. Returns false when clipping met a non-finite point, which
+        /// leaves no edges.
+        fn build(self: *Self, path: skgeom.Path, clip: ?Rect, can_cull_to_the_right: bool) !bool {
+            var iter: EdgeIter = .{ .path = path };
+            var quads: [65]Point = undefined;
+            if (clip) |c| {
+                var clipper: Clipper = .{ .cull_right = can_cull_to_the_right };
+                var finite = true;
+                while (iter.next()) |s| {
+                    switch (s.verb) {
+                        .line => clipper.clipLine(s.pts[0], s.pts[1], c),
+                        .quad => clipper.clipQuad(s.pts[0..3].*, c),
+                        .conic => {
+                            const n = skgeom.conicToQuads(s.pts[0..3].*, s.w, conic_tolerance, &quads);
+                            for (0..n) |i| {
+                                clipper.clipQuad(quads[i * 2 ..][0..3].*, c);
+                                if (!try self.consume(&clipper)) finite = false;
+                            }
+                            continue;
+                        },
+                        .cubic => clipper.clipCubic(s.pts, c),
+                        else => unreachable,
+                    }
+                    if (!try self.consume(&clipper)) finite = false;
+                }
+                if (!finite) self.edges.clearRetainingCapacity();
+                return finite;
+            }
             while (iter.next()) |s| {
                 switch (s.verb) {
-                    .line => clipper.clipLine(s.pts[0], s.pts[1], c),
-                    .quad => clipper.clipQuad(s.pts[0..3].*, c),
+                    .line => try self.addLine(s.pts[0], s.pts[1]),
+                    .quad => try self.addMonoQuads(s.pts[0..3].*),
                     .conic => {
                         const n = skgeom.conicToQuads(s.pts[0..3].*, s.w, conic_tolerance, &quads);
-                        for (0..n) |i| {
-                            clipper.clipQuad(quads[i * 2 ..][0..3].*, c);
-                            if (!try self.consume(&clipper)) finite = false;
-                        }
-                        continue;
+                        for (0..n) |i| try self.addMonoQuads(quads[i * 2 ..][0..3].*);
                     },
-                    .cubic => clipper.clipCubic(s.pts, c),
+                    .cubic => {
+                        var mono: [10]Point = undefined;
+                        const n = skgeom.chopCubicAtExtrema(s.pts, .y, &mono);
+                        for (0..n + 1) |i| try self.addCubic(mono[i * 3 ..][0..4].*);
+                    },
                     else => unreachable,
                 }
-                if (!try self.consume(&clipper)) finite = false;
             }
-            if (!finite) self.edges.clearRetainingCapacity();
-            return finite;
+            return true;
         }
-        while (iter.next()) |s| {
-            switch (s.verb) {
-                .line => try self.addLine(s.pts[0], s.pts[1]),
-                .quad => try self.addMonoQuads(s.pts[0..3].*),
-                .conic => {
-                    const n = skgeom.conicToQuads(s.pts[0..3].*, s.w, conic_tolerance, &quads);
-                    for (0..n) |i| try self.addMonoQuads(quads[i * 2 ..][0..3].*);
-                },
-                .cubic => {
-                    var mono: [10]Point = undefined;
-                    const n = skgeom.chopCubicAtExtrema(s.pts, .y, &mono);
-                    for (0..n + 1) |i| try self.addCubic(mono[i * 3 ..][0..4].*);
-                },
-                else => unreachable,
-            }
-        }
-        return true;
-    }
 
-    /// The clipper's output for one segment, stopping at a non-finite
-    /// point (false).
-    fn consume(self: *EdgeBuilder, clipper: *Clipper) !bool {
-        defer clipper.count = 0;
-        for (clipper.out[0..clipper.count]) |s| {
-            const n = skgeom.ptsInVerb(s.verb) + 1;
-            for (s.pts[0..n]) |p| {
-                if (!std.math.isFinite(p.x) or !std.math.isFinite(p.y)) return false;
+        /// The clipper's output for one segment, stopping at a non-finite
+        /// point (false).
+        fn consume(self: *Self, clipper: *Clipper) !bool {
+            defer clipper.count = 0;
+            for (clipper.out[0..clipper.count]) |s| {
+                const n = skgeom.ptsInVerb(s.verb) + 1;
+                for (s.pts[0..n]) |p| {
+                    if (!std.math.isFinite(p.x) or !std.math.isFinite(p.y)) return false;
+                }
+                switch (s.verb) {
+                    .line => try self.addLine(s.pts[0], s.pts[1]),
+                    .quad => try self.addQuad(s.pts[0..3].*),
+                    .cubic => try self.addCubic(s.pts),
+                    else => {},
+                }
             }
-            switch (s.verb) {
-                .line => try self.addLine(s.pts[0], s.pts[1]),
-                .quad => try self.addQuad(s.pts[0..3].*),
-                .cubic => try self.addCubic(s.pts),
-                else => {},
-            }
+            return true;
         }
-        return true;
-    }
-};
+    };
+}
 
 const Combine = enum { no, partial, total };
 
@@ -1295,6 +1304,9 @@ fn RealBlitter(comptime Sink: type) type {
     return struct {
         sink: Sink,
         clip: ?IRect,
+        /// Whether the shape reaches past the clip's sides, where
+        /// SkScanClipper puts an SkRectClipBlitter in between.
+        cut_x: bool,
 
         const Self = @This();
 
@@ -1361,9 +1373,11 @@ fn RealBlitter(comptime Sink: type) type {
 
         fn blitAntiH2(self: *Self, x: i32, y: i32, a0: u8, a1: u8) void {
             if (self.clip) |c| {
-                const inside = y >= c.top and y < c.bottom and x >= c.left and x + 2 <= c.right;
-                if (!inside) {
-                    // SkBlitter::blitAntiH2: two runs through blitAntiH.
+                if (y < c.top or y >= c.bottom) return;
+                if (self.cut_x) {
+                    // SkRectClipBlitter leaves it to SkBlitter::blitAntiH2:
+                    // two runs through blitAntiH, which some blitters round
+                    // differently.
                     self.antiRun(x, y, 1, a0);
                     self.antiRun(x + 1, y, 1, a1);
                     return;
@@ -2704,6 +2718,212 @@ fn sortEdges(list: []*Edge) void {
 
 // The entry point (SkScan::AntiFillPath and SkScan::AAAFillPath).
 
+// Pixel centers (SkEdge.cpp, SkScan_Path.cpp).
+
+/// SkEdge, SkQuadraticEdge and SkCubicEdge: an edge stepped a row at a time
+/// at pixel centers.
+const CenterEdge = struct {
+    x: i32 = 0,
+    dx: i32 = 0,
+    first_y: i32 = 0,
+    last_y: i32 = 0,
+    winding: i32 = 1,
+    /// Positive for the lines left of a quadratic, negative for a cubic's.
+    curve_count: i32 = 0,
+    curve_shift: u5 = 0,
+    d_shift: u5 = 0,
+    cx: Forward = .{},
+    cy: Forward = .{},
+
+    /// One coordinate's forward differences.
+    const Forward = struct {
+        at: i32 = 0,
+        d: i32 = 0,
+        dd: i32 = 0,
+        ddd: i32 = 0,
+        last: i32 = 0,
+
+        fn quad(a: i32, b: i32, c: i32, shift: u5) Forward {
+            const k = leftShift(a -% b -% b +% c, 9);
+            const m = fdot6ToFixed(b -% a);
+            return .{ .at = fdot6ToFixed(a), .d = m +% (k >> shift), .dd = k >> (shift - 1), .last = fdot6ToFixed(c) };
+        }
+
+        fn cubic(p: [4]i32, shift: u5, up: u5) Forward {
+            const b = leftShift(3 *% (p[1] -% p[0]), up);
+            const c = leftShift(3 *% (p[0] -% p[1] -% p[1] +% p[2]), up);
+            const d = leftShift(p[3] +% 3 *% (p[1] -% p[2]) -% p[0], up);
+            return .{
+                .at = fdot6ToFixed(p[0]),
+                .d = b +% (c >> shift) +% (d >> (2 * shift)),
+                .dd = 2 *% c +% ((3 *% d) >> (shift - 1)),
+                .ddd = (3 *% d) >> (shift - 1),
+                .last = fdot6ToFixed(p[3]),
+            };
+        }
+    };
+
+    fn fdot6(v: f32) i32 {
+        return floatToInt(v * 64);
+    }
+
+    /// The rows whose centers the line crosses, and x at the first of them.
+    fn setSpan(e: *CenterEdge, x0: i32, y0: i32, x1: i32, y1: i32) bool {
+        const top = fdot6Round(y0);
+        const bottom = fdot6Round(y1);
+        if (top >= bottom) return false;
+        const slope = fdot6Div(x1 -% x0, y1 -% y0);
+        const dy = (leftShift(top, 6) +% 32) -% y0;
+        e.x = fdot6ToFixed(x0 +% fixedMul(slope, dy));
+        e.dx = slope;
+        e.first_y = top;
+        e.last_y = bottom - 1;
+        return true;
+    }
+
+    fn setLine(e: *CenterEdge, p0: Point, p1: Point) bool {
+        const y0 = fdot6(p0.y);
+        const y1 = fdot6(p1.y);
+        if (y0 <= y1) return e.setSpan(fdot6(p0.x), y0, fdot6(p1.x), y1);
+        e.winding = -1;
+        return e.setSpan(fdot6(p1.x), y1, fdot6(p0.x), y0);
+    }
+
+    fn setQuadratic(e: *CenterEdge, pts: [3]Point) bool {
+        var x: [3]i32 = undefined;
+        var y: [3]i32 = undefined;
+        for (pts, 0..) |p, i| {
+            x[i] = fdot6(p.x);
+            y[i] = fdot6(p.y);
+        }
+        if (y[0] > y[2]) {
+            std.mem.swap(i32, &x[0], &x[2]);
+            std.mem.swap(i32, &y[0], &y[2]);
+            e.winding = -1;
+        }
+        if (fdot6Round(y[0]) == fdot6Round(y[2])) return false;
+        const dx = (leftShift(x[1], 1) -% x[0] -% x[2]) >> 2;
+        const dy = (leftShift(y[1], 1) -% y[0] -% y[2]) >> 2;
+        const shift: u5 = @intCast(std.math.clamp(diffToShift(dx, dy, 0), 1, max_coeff_shift));
+        e.curve_count = @as(i32, 1) << shift;
+        e.curve_shift = shift - 1;
+        e.cx = .quad(x[0], x[1], x[2], shift);
+        e.cy = .quad(y[0], y[1], y[2], shift);
+        return e.update();
+    }
+
+    fn setCubic(e: *CenterEdge, pts: [4]Point) bool {
+        var x: [4]i32 = undefined;
+        var y: [4]i32 = undefined;
+        for (pts, 0..) |p, i| {
+            x[i] = fdot6(p.x);
+            y[i] = fdot6(p.y);
+        }
+        if (y[0] > y[3]) {
+            std.mem.reverse(i32, &x);
+            std.mem.reverse(i32, &y);
+            e.winding = -1;
+        }
+        if (fdot6Round(y[0]) == fdot6Round(y[3])) return false;
+        const dx = cubicDeltaFromLine(x[0], x[1], x[2], x[3]);
+        const dy = cubicDeltaFromLine(y[0], y[1], y[2], y[3]);
+        const shift: u5 = @intCast(@min(diffToShift(dx, dy, 2) + 1, max_coeff_shift));
+        // Up as far as the coefficients allow, the rest taken back per step.
+        const up: u5 = if (shift < 4) 10 - shift else 6;
+        e.curve_count = -(@as(i32, 1) << shift);
+        e.curve_shift = shift;
+        e.d_shift = if (shift < 4) 0 else shift - 4;
+        e.cx = .cubic(x, shift, up);
+        e.cy = .cubic(y, shift, up);
+        return e.update();
+    }
+
+    /// The curve's next line that crosses a pixel center, if any is left.
+    fn update(e: *CenterEdge) bool {
+        while (e.curve_count != 0) {
+            const x = e.cx.at;
+            const y = e.cy.at;
+            const cubic = e.curve_count < 0;
+            e.curve_count += if (cubic) 1 else -1;
+            for ([_]*Forward{ &e.cx, &e.cy }) |f| {
+                if (e.curve_count == 0) {
+                    f.at = f.last;
+                } else if (cubic) {
+                    f.at +%= f.d >> e.d_shift;
+                    f.d +%= f.dd >> e.curve_shift;
+                    f.dd +%= f.ddd;
+                } else {
+                    f.at +%= f.d >> e.curve_shift;
+                    f.d +%= f.dd;
+                }
+            }
+            if (cubic and e.cy.at < y) e.cy.at = y;
+            if (e.setSpan(x >> 10, y >> 10, e.cx.at >> 10, e.cy.at >> 10)) return true;
+        }
+        return false;
+    }
+
+    fn startsBefore(_: void, a: CenterEdge, b: CenterEdge) bool {
+        return a.first_y < b.first_y;
+    }
+};
+
+/// SkScan::FillPath: the pixels whose centers are inside `path`, whole.
+pub fn fillPathCenters(allocator: Allocator, path: skgeom.Path, fill: FillType, clip: IRect, sink: anytype) !void {
+    if (path.points.len == 0) return;
+    const bounds = Rect.bounds(path.points);
+    if (!std.math.isFinite(bounds.left) or !std.math.isFinite(bounds.top) or
+        !std.math.isFinite(bounds.right) or !std.math.isFinite(bounds.bottom)) return;
+    const ir = safeRoundOut(bounds);
+    if (ir.intersect(clip) == null) return;
+
+    var builder: EdgeBuilderOf(CenterEdge) = .{ .allocator = allocator };
+    defer builder.edges.deinit(allocator);
+    _ = try builder.build(path, if (clip.contains(ir)) null else .{
+        .left = @floatFromInt(clip.left),
+        .top = @floatFromInt(clip.top),
+        .right = @floatFromInt(clip.right),
+        .bottom = @floatFromInt(clip.bottom),
+    }, false);
+    const edges = builder.edges.items;
+    std.mem.sort(CenterEdge, edges, {}, CenterEdge.startsBefore);
+
+    var active: std.ArrayList(*CenterEdge) = .empty;
+    defer active.deinit(allocator);
+    const mask: i32 = if (fill == .even_odd) 1 else -1;
+    var waiting: usize = 0;
+    var y = @max(ir.top, clip.top);
+    while (y < @min(ir.bottom, clip.bottom)) : (y += 1) {
+        while (waiting < edges.len and edges[waiting].first_y <= y) : (waiting += 1) {
+            try active.append(allocator, &edges[waiting]);
+        }
+        // Nearly in order already.
+        const row = active.items;
+        for (1..@max(row.len, 1)) |i| {
+            var j = i;
+            while (j > 0 and row[j - 1].x > row[j].x) : (j -= 1) std.mem.swap(*CenterEdge, &row[j - 1], &row[j]);
+        }
+        var winding: i32 = 0;
+        var left: i32 = 0;
+        for (row) |e| {
+            const x = std.math.clamp(fixedRoundToInt(e.x), clip.left, clip.right);
+            if (winding & mask == 0) left = x;
+            winding += e.winding;
+            if (winding & mask == 0 and x > left) sink.blitRun(left, y, x - left, 255);
+        }
+        if (winding & mask != 0 and clip.right > left) sink.blitRun(left, y, clip.right - left, 255);
+        var kept: usize = 0;
+        for (row) |e| {
+            if (e.last_y > y) {
+                e.x +%= e.dx;
+            } else if (!e.update()) continue;
+            row[kept] = e;
+            kept += 1;
+        }
+        active.shrinkRetainingCapacity(kept);
+    }
+}
+
 pub const FillOptions = struct {
     fill: FillType = .winding,
     /// The path's convexity as Skia computes it.
@@ -2731,8 +2951,12 @@ pub fn fillPath(allocator: Allocator, path: skgeom.Path, opts: FillOptions, sink
     // take Skia's non-AA path; canvases are never that large.
     if (overflowsShortShift(clipped_ir)) return;
 
-    var real: RealBlitter(@TypeOf(sink)) = .{ .sink = sink, .clip = if (opts.clip.contains(ir)) null else opts.clip };
     const contained = opts.clip.contains(ir);
+    var real: RealBlitter(@TypeOf(sink)) = .{
+        .sink = sink,
+        .clip = if (contained) null else opts.clip,
+        .cut_x = ir.left < opts.clip.left or ir.right > opts.clip.right,
+    };
 
     const kind: Kind = if (canHandleRect(ir) and !opts.force_rle)
         .mask

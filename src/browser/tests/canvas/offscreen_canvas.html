@@ -70,6 +70,12 @@
 <script id=OffscreenCanvas#convertToBlob>
 {
   const canvas = new OffscreenCanvas(64, 64);
+  // Not without a context.
+  canvas.convertToBlob().then(
+    () => testing.expectEqual('rejected', 'resolved'),
+    (err) => testing.expectEqual('InvalidStateError', err.name),
+  );
+  canvas.getContext('2d');
   const promise = canvas.convertToBlob();
   testing.expectEqual(true, promise instanceof Promise);
   // A blank 64x64 PNG.

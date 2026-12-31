@@ -85,6 +85,13 @@ pub const WebGLProgram = struct {
     _vs: ?*WebGLShader = null,
     _fs: ?*WebGLShader = null,
     _bindings: std.ArrayList(glsl.AttribBinding) = .empty,
+    // transformFeedbackVaryings', for the next link, and whether the last one
+    // captures them to separate buffers.
+    _captured: []const []const u8 = &.{},
+    _separate: bool = false,
+    _captured_separate: bool = false,
+    // uniformBlockBinding's, by block.
+    _block_bindings: []u32 = &.{},
     _linked: ?*glsl.Program = null,
     _link_status: bool = false,
     _validate_status: bool = false,
@@ -145,6 +152,7 @@ pub const WebGLRenderbuffer = struct {
     _bound: bool = false,
     _internal_format: u32 = gl.RGBA4,
     _samples: u32 = 0,
+    // A layer per sample.
     _image: Image = .{},
 
     pub const JsApi = ObjectApi(WebGLRenderbuffer, "WebGLRenderbuffer", true);
@@ -210,6 +218,81 @@ pub const WebGLVertexArrayObjectOES = struct {
     _vao: VertexArray = .{},
 
     pub const JsApi = ObjectApi(WebGLVertexArrayObjectOES, "WebGLVertexArrayObjectOES", false);
+};
+
+/// ANY_SAMPLES_PASSED and the like. The draws are done when they are made,
+/// but a result only shows once the page has gone back to its event loop.
+pub const WebGLQuery = struct {
+    _owner: ?*State = null,
+    _deleted: bool = false,
+    // The target of the first beginQuery; not a query before it.
+    _target: u32 = 0,
+    _active: bool = false,
+    // The task the query ended in, and State.flushes then.
+    _ended_in: u64 = 0,
+    _flushes: u64 = 0,
+    _available: bool = false,
+    _result: u64 = 0,
+    // TIME_ELAPSED_EXT's start.
+    _started: u64 = 0,
+
+    pub const JsApi = ObjectApi(WebGLQuery, "WebGLQuery", true);
+};
+
+/// EXT_disjoint_timer_query's.
+pub const WebGLTimerQueryEXT = struct {
+    _query: WebGLQuery = .{},
+
+    pub const JsApi = ObjectApi(WebGLTimerQueryEXT, "WebGLTimerQueryEXT", false);
+};
+
+pub const WebGLSampler = struct {
+    _owner: ?*State = null,
+    _deleted: bool = false,
+    _sampling: Sampling = .{},
+
+    pub const JsApi = ObjectApi(WebGLSampler, "WebGLSampler", true);
+};
+
+pub const WebGLSync = struct {
+    _owner: ?*State = null,
+    _deleted: bool = false,
+    // The task fenceSync was called in: signaled in a later one.
+    _made_in: u64 = 0,
+    _signaled: bool = false,
+
+    pub const JsApi = ObjectApi(WebGLSync, "WebGLSync", true);
+};
+
+pub const max_transform_feedback_buffers = 4;
+
+/// Part of a buffer: bindBufferBase (size 0, all of it) and bindBufferRange.
+pub const BufferRange = struct {
+    buffer: ?*WebGLBuffer = null,
+    offset: u64 = 0,
+    size: u64 = 0,
+
+    pub fn bytes(self: BufferRange) []u8 {
+        const b = self.buffer orelse return &.{};
+        const start: usize = @intCast(@min(self.offset, b._data.len));
+        const rest = b._data[start..];
+        return if (self.size == 0) rest else rest[0..@intCast(@min(self.size, rest.len))];
+    }
+};
+
+pub const WebGLTransformFeedback = struct {
+    _owner: ?*State = null,
+    _deleted: bool = false,
+    _bound: bool = false,
+    _buffers: [max_transform_feedback_buffers]BufferRange = @splat(.{}),
+    _active: bool = false,
+    _paused: bool = false,
+    _mode: u32 = 0,
+    _program: ?*WebGLProgram = null,
+    // Vertices written since beginTransformFeedback.
+    _written: usize = 0,
+
+    pub const JsApi = ObjectApi(WebGLTransformFeedback, "WebGLTransformFeedback", true);
 };
 
 pub const WebGLActiveInfo = struct {

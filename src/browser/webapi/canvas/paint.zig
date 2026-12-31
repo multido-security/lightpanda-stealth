@@ -26,7 +26,9 @@
 const std = @import("std");
 
 const geom = @import("geom.zig");
+const gradient = @import("gradient.zig");
 
+const mad = gradient.mad;
 const Point = geom.Point;
 const Transform = geom.Transform;
 
@@ -66,7 +68,7 @@ pub const Op = enum(u8) {
     /// destination: drawing clears everything outside the shape.
     pub fn isUnbounded(op: Op) bool {
         return switch (op) {
-            .@"source-in", .@"source-out", .@"destination-in", .@"destination-atop", .copy => true,
+            .@"source-in", .@"source-out", .@"destination-in", .@"destination-atop" => true,
             else => false,
         };
     }
@@ -80,124 +82,62 @@ pub const Op = enum(u8) {
         };
     }
 
+    /// A Porter-Duff op, plus or screen (up to SkBlendMode::kLastCoeffMode).
+    fn isCoefficients(op: Op) bool {
+        return switch (op) {
+            .multiply, .overlay, .darken, .lighten, .@"color-dodge", .@"color-burn", .@"hard-light", .@"soft-light", .difference, .exclusion, .hue, .saturation, .color, .luminosity => false,
+            else => true,
+        };
+    }
+
     /// The ops Skia's 8-bit pipeline implements.
     fn hasLowp(op: Op) bool {
         return switch (op) {
             .@"color-dodge", .@"color-burn", .@"soft-light", .hue, .saturation, .color, .luminosity => false,
-            // Chrome's results for these round exactly, as the float
-            // pipeline does (measured).
-            .@"source-in", .@"source-out", .@"destination-over", .screen => false,
             else => true,
         };
     }
 };
-
-pub const Stop = struct {
-    offset: f32,
-    /// Unpremultiplied sRGB.
-    color: [4]f32,
-};
-
-pub const Gradient = struct {
-    kind: Kind,
-    /// Sorted by offset; equal offsets keep their insertion order.
-    stops: []const Stop,
-
-    pub const Kind = union(enum) {
-        linear: struct { x0: f64, y0: f64, x1: f64, y1: f64 },
-        radial: struct { x0: f64, y0: f64, r0: f64, x1: f64, y1: f64, r1: f64 },
-        conic: struct { angle: f64, x: f64, y: f64 },
-    };
-
-    /// The gradient position at `p` (user space), or null where the
-    /// gradient paints nothing.
-    fn position(self: *const Gradient, p: Point) ?f64 {
-        switch (self.kind) {
-            .linear => |l| {
-                const dx = l.x1 - l.x0;
-                const dy = l.y1 - l.y0;
-                const len2 = dx * dx + dy * dy;
-                return ((p.x - l.x0) * dx + (p.y - l.y0) * dy) / len2;
-            },
-            .radial => |r| {
-                const cdx = r.x1 - r.x0;
-                const cdy = r.y1 - r.y0;
-                const dr = r.r1 - r.r0;
-                const qx = p.x - r.x0;
-                const qy = p.y - r.y0;
-                const a = cdx * cdx + cdy * cdy - dr * dr;
-                const b = qx * cdx + qy * cdy + r.r0 * dr;
-                const c = qx * qx + qy * qy - r.r0 * r.r0;
-                if (@abs(a) < 1e-12) {
-                    if (b == 0) return null;
-                    const w = c / (2 * b);
-                    if (r.r0 + w * dr < 0) return null;
-                    return w;
-                }
-                const disc = b * b - a * c;
-                if (disc < 0) return null;
-                const sq = @sqrt(disc);
-                const w0 = (b + sq) / a;
-                const w1 = (b - sq) / a;
-                const hi = @max(w0, w1);
-                const lo = @min(w0, w1);
-                if (r.r0 + hi * dr >= 0) return hi;
-                if (r.r0 + lo * dr >= 0) return lo;
-                return null;
-            },
-            .conic => |c| {
-                var t = (std.math.atan2(p.y - c.y, p.x - c.x) - c.angle) / (2 * std.math.pi);
-                t -= @floor(t);
-                return t;
-            },
-        }
-    }
-
-    /// Whether the gradient paints anything at all.
-    pub fn isPaintable(self: *const Gradient) bool {
-        if (self.stops.len == 0) return false;
-        switch (self.kind) {
-            .linear => |l| return !(l.x0 == l.x1 and l.y0 == l.y1),
-            .radial => |r| return !(r.x0 == r.x1 and r.y0 == r.y1 and r.r0 == r.r1),
-            .conic => return true,
-        }
-    }
-
-    /// Premultiplied color at position t (padded to [0, 1]), with the
-    /// stops interpolated unpremultiplied, as Skia does for canvas.
-    fn colorAt(self: *const Gradient, t_: f64) [4]f32 {
-        const stops = self.stops;
-        const t: f32 = @floatCast(std.math.clamp(t_, 0, 1));
-        if (stops.len == 1 or t <= stops[0].offset) return premul(stops[0].color);
-        const last = stops[stops.len - 1];
-        if (t >= last.offset) return premul(last.color);
-        // The interval containing t: the last stop at or before it.
-        var i: usize = 0;
-        while (i + 1 < stops.len and stops[i + 1].offset <= t) : (i += 1) {}
-        const s0 = stops[i];
-        const s1 = stops[i + 1];
-        const span = s1.offset - s0.offset;
-        if (span <= 0) return premul(s1.color);
-        var c: [4]f32 = undefined;
-        for (0..4) |k| {
-            // Skia's per-interval t * scale + bias.
-            const f = (s1.color[k] - s0.color[k]) / span;
-            const b = s0.color[k] - f * s0.offset;
-            c[k] = t * f + b;
-        }
-        return premul(c);
-    }
-};
-
-fn premul(c: [4]f32) [4]f32 {
-    return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
-}
 
 /// Premultiplied RGBA8 pixels.
 pub const Image = struct {
     width: u32,
     height: u32,
     pixels: []const u8,
+
+    fn isSmallest(self: Image) bool {
+        return self.width == 1 and self.height == 1;
+    }
+
+    /// The next mip level (SkMipmap): halved, rounding down, by averaging
+    /// 2 pixels or, along an odd side, 3 weighted 1 2 1.
+    fn half(self: Image, allocator: std.mem.Allocator) !Image {
+        const w: usize = @max(1, self.width / 2);
+        const h: usize = @max(1, self.height / 2);
+        const out = try allocator.alloc(u8, w * h * 4);
+        const taps = struct {
+            fn of(len: u32) []const u32 {
+                if (len == 1) return &.{1};
+                return if (len % 2 == 0) &.{ 1, 1 } else &.{ 1, 2, 1 };
+            }
+        }.of;
+        const tx = taps(self.width);
+        const ty = taps(self.height);
+        const shift: u5 = @intCast((tx.len - 1) + (ty.len - 1));
+        for (0..h) |y| {
+            for (0..w) |x| {
+                var acc: [4]u32 = @splat(0);
+                for (ty, 0..) |wy, j| {
+                    for (tx, 0..) |wx, i| {
+                        const t = self.texel(@intCast(2 * x + i), @intCast(2 * y + j));
+                        for (0..4) |k| acc[k] += t[k] * wx * wy;
+                    }
+                }
+                for (0..4) |k| out[(y * w + x) * 4 + k] = @intCast(acc[k] >> shift);
+            }
+        }
+        return .{ .width = @intCast(w), .height = @intCast(h), .pixels = out };
+    }
 
     fn texel(self: *const Image, x: i64, y: i64) [4]u32 {
         const i: usize = @intCast((y * @as(i64, self.width) + x) * 4);
@@ -206,76 +146,313 @@ pub const Image = struct {
     }
 };
 
+/// How an image is resampled: canvas' imageSmoothingQuality and
+/// createImageBitmap's resizeQuality.
+pub const Quality = enum { pixelated, low, medium, high };
+
+/// Draws `image` over the whole of `out`, `inverse` taking a pixel of it to
+/// the image. What lies outside the image is transparent.
+pub fn resize(scratch: std.mem.Allocator, image: Image, inverse: Transform, quality: Quality, out: []u8, w: u32, h: u32) !void {
+    const src = try (ImageSource{
+        .image = image,
+        .inverse = inverse,
+        .tile_x = .clamp,
+        .tile_y = .clamp,
+        .smooth = true,
+        .alpha = 1,
+    }).withQuality(scratch, quality, .lowp);
+    const iw: f64 = @floatFromInt(image.width);
+    const ih: f64 = @floatFromInt(image.height);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const at = inverse.apply(.{ .x = @as(f64, @floatFromInt(x)) + 0.5, .y = @as(f64, @floatFromInt(y)) + 0.5 });
+            const inside = at.x >= 0 and at.y >= 0 and at.x < iw and at.y < ih;
+            out[(y * w + x) * 4 ..][0..4].* = if (inside) src.sample(0, @intCast(y), x) else @splat(0);
+        }
+    }
+}
+
 pub const Tiling = enum { clamp, repeat, decal };
 
-/// An image drawn through a transform (drawImage, patterns), sampled the
-/// way Skia's 8-bit pipeline does: nearest, or bilinear with 8-bit weights.
+/// An image drawn through a transform (drawImage, patterns), sampled as
+/// Skia's software renderer does, which has a filter for each of its
+/// pipelines.
 pub const ImageSource = struct {
     image: Image,
     /// Device space to image pixel space.
     inverse: Transform,
     tile_x: Tiling,
     tile_y: Tiling,
+    /// Interpolated (with `filter`), or the nearest pixel.
     smooth: bool,
-    /// Global alpha, 0-255.
-    alpha: u8,
-    /// The texels that may be sampled (drawImage's source rectangle);
-    /// defaults to the whole image.
-    bounds: ?struct { x0: i64, y0: i64, x1: i64, y1: i64 } = null,
+    filter: Filter = .lowp,
+    /// Global alpha.
+    alpha: f32,
+    /// Moved by whole pixels only, and not behind an anti-aliased clip:
+    /// Skia copies it as a sprite.
+    sprite: bool = false,
+    /// The next smaller mip level and its weight.
+    smaller: ?struct { image: Image, inverse: Transform, weight: f32 } = null,
 
-    fn sample(self: *const ImageSource, px: f64, py: f64) [4]u8 {
-        const img = &self.image;
-        if (img.width == 0 or img.height == 0 or img.pixels.len == 0) return .{ 0, 0, 0, 0 };
-        const p = self.inverse.apply(.{ .x = px, .y = py });
-        if (!(@abs(p.x) < 1e9 and @abs(p.y) < 1e9)) return .{ 0, 0, 0, 0 };
-        var lo_x: i64 = 0;
-        var lo_y: i64 = 0;
-        var hi_x: i64 = img.width;
-        var hi_y: i64 = img.height;
-        if (self.bounds) |b| {
-            lo_x = b.x0;
-            lo_y = b.y0;
-            hi_x = b.x1;
-            hi_y = b.y1;
+    pub const Filter = enum {
+        /// SkBitmapProcState: 1/16 pixel steps, 8-bit arithmetic. What
+        /// drawImage takes for the ops Skia's legacy blitters do.
+        legacy,
+        /// The raster pipeline's 8-bit bilinear stage (bilerp_clamp_8888).
+        lowp,
+        /// Bilinear in floats, between mip levels when there are any.
+        highp,
+        /// SkCubicResampler::Mitchell, in floats.
+        cubic,
+
+        fn isFloat(self: Filter) bool {
+            return self == .highp or self == .cubic;
         }
-        if (hi_x <= lo_x or hi_y <= lo_y) return .{ 0, 0, 0, 0 };
-        var out: [4]u32 = undefined;
-        if (!self.smooth) {
-            const ix = tile(@intFromFloat(@floor(p.x)), self.tile_x, lo_x, hi_x) orelse return .{ 0, 0, 0, 0 };
-            const iy = tile(@intFromFloat(@floor(p.y)), self.tile_y, lo_y, hi_y) orelse return .{ 0, 0, 0, 0 };
-            out = img.texel(ix, iy);
-        } else {
-            const x = p.x - 0.5;
-            const y = p.y - 0.5;
-            const fx = @floor(x);
-            const fy = @floor(y);
-            const wx: u32 = @intFromFloat(@round((x - fx) * 256));
-            const wy: u32 = @intFromFloat(@round((y - fy) * 256));
-            const x0: i64 = @intFromFloat(fx);
-            const y0: i64 = @intFromFloat(fy);
-            const xs = [2]?i64{ tile(x0, self.tile_x, lo_x, hi_x), tile(x0 + 1, self.tile_x, lo_x, hi_x) };
-            const ys = [2]?i64{ tile(y0, self.tile_y, lo_y, hi_y), tile(y0 + 1, self.tile_y, lo_y, hi_y) };
-            const wxs = [2]u32{ 256 - wx, wx };
-            const wys = [2]u32{ 256 - wy, wy };
-            var acc: [4]u32 = .{ 0, 0, 0, 0 };
-            for (ys, wys) |iy, wgt_y| {
-                if (wgt_y == 0) continue;
-                const ty = iy orelse continue;
-                var row: [4]u32 = .{ 0, 0, 0, 0 };
-                for (xs, wxs) |ix, wgt_x| {
-                    if (wgt_x == 0) continue;
-                    const tx = ix orelse continue;
-                    const t = img.texel(tx, ty);
-                    for (0..4) |k| row[k] += t[k] * wgt_x;
-                }
-                for (0..4) |k| acc[k] += row[k] * wgt_y;
+    };
+
+    /// Set up for `quality`. `low` is the filter for the low one.
+    pub fn withQuality(self: ImageSource, scratch: std.mem.Allocator, quality: Quality, low: Filter) !ImageSource {
+        var out = self;
+        out.filter = low;
+        const t = self.inverse;
+        if (quality == .pixelated or t.isWholeMove() or self.image.pixels.len == 0) {
+            out.smooth = false;
+            return out;
+        }
+        if (quality == .low) {
+            // The legacy one only scales, and tiles both ways alike.
+            const tiles_alike = out.tile_x == out.tile_y and out.tile_x != .decal;
+            if (low == .legacy and (t.b != 0 or t.c != 0 or !tiles_alike)) out.filter = out.rasterFilter();
+            return out;
+        }
+        // How many times larger it is drawn, across and down.
+        const kx = 1 / std.math.hypot(t.a, t.b);
+        const ky = 1 / std.math.hypot(t.c, t.d);
+        if (quality == .high and kx > 1 and ky > 1) {
+            out.filter = .cubic;
+            return out;
+        }
+        out.filter = .highp;
+        // SkMipmap::ComputeLevel
+        const level = -@log2(@sqrt(kx * ky)) - 0.5;
+        if (!(level > 0) or !std.math.isFinite(level)) return out;
+
+        const base = out.image;
+        const inverse = out.inverse;
+        for (0..@intFromFloat(@floor(level))) |_| {
+            if (out.image.isSmallest()) return out;
+            out.image = try out.image.half(scratch);
+        }
+        out.inverse = levelInverse(inverse, base, out.image);
+        const weight: f32 = @floatCast(level - @floor(level));
+        if (weight > 0 and !out.image.isSmallest()) {
+            const next = try out.image.half(scratch);
+            out.smaller = .{ .image = next, .inverse = levelInverse(inverse, base, next), .weight = weight };
+        }
+        return out;
+    }
+
+    /// SkMipmapMode::kNearest: interpolated from one mip level.
+    pub fn withNearestLevel(self: ImageSource, scratch: std.mem.Allocator) !ImageSource {
+        var out = try self.withQuality(scratch, .medium, .legacy);
+        if (out.smaller) |s| {
+            if (s.weight >= 0.5) {
+                out.image = s.image;
+                out.inverse = s.inverse;
             }
-            for (0..4) |k| out[k] = acc[k] >> 16;
+            out.smaller = null;
         }
-        if (self.alpha != 255) {
-            for (&out) |*v| v.* = div255(v.* * self.alpha);
+        const t = out.inverse;
+        out.filter = if (t.b == 0 and t.c == 0) .legacy else out.rasterFilter();
+        return out;
+    }
+
+    /// The raster pipeline's bilinear filter: 8-bit only for a clamped image.
+    fn rasterFilter(self: *const ImageSource) Filter {
+        return if (self.tile_x == .clamp and self.tile_y == .clamp) .lowp else .highp;
+    }
+
+    fn levelInverse(t: Transform, base: Image, level: Image) Transform {
+        const kx = @as(f64, @floatFromInt(level.width)) / @as(f64, @floatFromInt(base.width));
+        const ky = @as(f64, @floatFromInt(level.height)) / @as(f64, @floatFromInt(base.height));
+        return .{ .a = t.a * kx, .b = t.b * ky, .c = t.c * kx, .d = t.d * ky, .e = t.e * kx, .f = t.f * ky };
+    }
+
+    fn isEmpty(self: *const ImageSource) bool {
+        return self.image.width == 0 or self.image.height == 0 or self.image.pixels.len == 0;
+    }
+
+    fn texelAt(self: *const ImageSource, x: i64, y: i64) [4]u32 {
+        const tx = tile(x, self.tile_x, 0, self.image.width) orelse return @splat(0);
+        const ty = tile(y, self.tile_y, 0, self.image.height) orelse return @splat(0);
+        return self.image.texel(tx, ty);
+    }
+
+    fn alpha8(self: *const ImageSource) u32 {
+        return lowpAlpha(self.alpha);
+    }
+
+    /// The pixel `i` after (x0, y), where a span starts, in 8 bits, with
+    /// the alpha applied.
+    pub fn sample(self: *const ImageSource, x0: i32, y: i32, i: usize) [4]u8 {
+        var out = self.texels(x0, y, i);
+        const a = self.alpha8();
+        if (a != 255) {
+            for (&out) |*v| v.* = @intCast(if (self.filter == .legacy) (@as(u32, v.*) * (a + 1)) >> 8 else div255(@as(u32, v.*) * a));
+        }
+        return out;
+    }
+
+    /// The same, before the alpha.
+    fn texels(self: *const ImageSource, x0: i32, y: i32, i: usize) [4]u8 {
+        const px = @as(f64, @floatFromInt(x0)) + 0.5;
+        const py = @as(f64, @floatFromInt(y)) + 0.5;
+        const along: f64 = @floatFromInt(i);
+        if (self.smooth and self.filter.isFloat()) {
+            const c = self.sampleFloat(px + along, py);
+            return .{ storeUnorm(c[0]), storeUnorm(c[1]), storeUnorm(c[2]), storeUnorm(c[3]) };
+        }
+        if (self.isEmpty()) return @splat(0);
+        const t = &self.inverse;
+        const start = t.apply(.{ .x = px, .y = py });
+        if (!(@abs(start.x) < 1e9 and @abs(start.y) < 1e9)) return @splat(0);
+        var out: [4]u32 = undefined;
+        if (self.smooth and self.filter != .legacy) {
+            out = self.bilerpLowp(@floatCast(start.x + along * t.a), @floatCast(start.y + along * t.b));
+        } else {
+            const ax: LegacyAxis = .of(start.x, t.a, t.a, i, self.image.width, self.tile_x, self.smooth);
+            const ay: LegacyAxis = .of(start.y, t.b, t.d, i, self.image.height, self.tile_y, self.smooth);
+            const c00 = self.texelAt(ax.i0, ay.i0);
+            if (self.smooth) {
+                const c10 = self.texelAt(ax.i1, ay.i0);
+                const c01 = self.texelAt(ax.i0, ay.i1);
+                const c11 = self.texelAt(ax.i1, ay.i1);
+                for (0..4) |k| {
+                    out[k] = (c00[k] * (16 - ax.w) * (16 - ay.w) + c10[k] * ax.w * (16 - ay.w) + c01[k] * (16 - ax.w) * ay.w + c11[k] * ax.w * ay.w) >> 8;
+                }
+            } else {
+                out = c00;
+            }
         }
         return .{ @intCast(out[0]), @intCast(out[1]), @intCast(out[2]), @intCast(out[3]) };
+    }
+
+    /// Where a pixel samples along one axis, as SkBitmapProcState has it: in
+    /// 32.32 steps along the span, then 16.16. A repeated image counts in
+    /// tiles.
+    const LegacyAxis = struct {
+        i0: i64,
+        i1: i64,
+        /// Of the second, in sixteenths.
+        w: u32,
+
+        fn of(start: f64, step: f64, scale_: f64, i: usize, size: u32, tiling: Tiling, smooth: bool) LegacyAxis {
+            const repeats = tiling == .repeat;
+            const unit: f32 = if (repeats) @floatFromInt(size) else 1;
+            const one: i64 = if (repeats) @divTrunc(65536, @as(i64, size)) else 65536;
+            // Between two pixels, the nearest is the lower.
+            const bias: i64 = if (smooth) one >> 1 else @intFromBool(scale_ > 0);
+            const s = fractional(@as(f32, @floatCast(start)) / unit) - (bias << 16);
+            const f = (s +% fractional(@as(f32, @floatCast(step)) / unit) *% @as(i64, @intCast(i))) >> 16;
+            if (repeats) return .{
+                .i0 = ((f & 0xffff) * size) >> 16,
+                .i1 = (((f + one) & 0xffff) * size) >> 16,
+                .w = @intCast((((f & 0xffff) * size) >> 12) & 15),
+            };
+            return .{ .i0 = f >> 16, .i1 = (f + one) >> 16, .w = @intCast((f >> 12) & 15) };
+        }
+
+        fn fractional(v: f32) i64 {
+            return @intFromFloat(std.math.clamp(v * 4294967296.0, -9e18, 9e18));
+        }
+    };
+
+    /// bilerp_clamp_8888 in SkRasterPipeline's lowp stages, whose arithmetic
+    /// it follows step by step (`_mm256_mulhrs_epi16` for the products).
+    fn bilerpLowp(self: *const ImageSource, x: f32, y: f32) [4]u32 {
+        const qx = @as(i64, @intFromFloat(@floor(65536.0 * x + 0.5))) - 32768;
+        const qy = @as(i64, @intFromFloat(@floor(65536.0 * y + 0.5))) - 32768;
+        const tx: i32 = @as(i32, @intCast(qx & 0xffff)) - 32768;
+        const ty: i32 = @as(i32, @intCast(qy & 0xffff)) - 32768;
+        const sx = qx >> 16;
+        const sy = qy >> 16;
+        const c00 = self.texelAt(sx, sy);
+        const c10 = self.texelAt(sx + 1, sy);
+        const c01 = self.texelAt(sx, sy + 1);
+        const c11 = self.texelAt(sx + 1, sy + 1);
+        const ops = struct {
+            fn mulhrs(a: i32, b: i32) i32 {
+                return (a * b + 0x4000) >> 15;
+            }
+            fn across(w: i32, l: u32, r_: u32) i32 {
+                const width = (@as(i32, @intCast(r_)) - @as(i32, @intCast(l))) << 7;
+                const middle: i32 = @intCast((l + r_) << 7);
+                return ((mulhrs(w, width) + middle + 1) & 0xffff) >> 1;
+            }
+            fn down(w: i32, top: i32, bottom: i32) u32 {
+                return @intCast(((mulhrs(w, bottom - top) + bottom + top + 0x80) & 0xffff) >> 8);
+            }
+        };
+        var out: [4]u32 = undefined;
+        for (0..4) |k| out[k] = ops.down(ty, ops.across(tx, c00[k], c10[k]), ops.across(tx, c01[k], c11[k]));
+        return out;
+    }
+
+    /// The float filters, before the alpha.
+    fn sampleFloat(self: *const ImageSource, px: f64, py: f64) [4]f32 {
+        if (self.isEmpty()) return @splat(0);
+        const p = self.inverse.apply(.{ .x = px, .y = py });
+        if (!(@abs(p.x) < 1e9 and @abs(p.y) < 1e9)) return @splat(0);
+        var out: [4]f32 = undefined;
+        if (self.filter == .cubic) {
+            out = self.weighted(4, p, mitchell);
+            out[3] = std.math.clamp(out[3], 0, 1);
+            for (0..3) |k| out[k] = std.math.clamp(out[k], 0, out[3]);
+        } else {
+            out = self.weighted(2, p, linear);
+            if (self.smaller) |s| {
+                var level = self.*;
+                level.image = s.image;
+                const c = level.weighted(2, s.inverse.apply(.{ .x = px, .y = py }), linear);
+                for (0..4) |k| out[k] = @mulAdd(f32, c[k] - out[k], s.weight, out[k]);
+            }
+        }
+        return out;
+    }
+
+    fn weighted(self: *const ImageSource, comptime n: usize, p: Point, weights: fn (f32) [n]f32) [4]f32 {
+        // In floats throughout, as Skia: rounding shows in halves.
+        const x: f32 = @floatCast(p.x);
+        const y: f32 = @floatCast(p.y);
+        const fx = x + 0.5;
+        const fy = y + 0.5;
+        const wx = weights(fx - @floor(fx));
+        const wy = weights(fy - @floor(fy));
+        const x0 = @as(i64, @intFromFloat(@floor(fx))) - n / 2;
+        const y0 = @as(i64, @intFromFloat(@floor(fy))) - n / 2;
+        var acc: [4]f32 = @splat(0);
+        for (wy, 0..) |ky, j| {
+            for (wx, 0..) |kx, i| {
+                const t = self.texelAt(x0 + @as(i64, @intCast(i)), y0 + @as(i64, @intCast(j)));
+                for (0..4) |k| acc[k] = @mulAdd(f32, kx * ky, @as(f32, @floatFromInt(t[k])) * (1.0 / 255.0), acc[k]);
+            }
+        }
+        return acc;
+    }
+
+    fn linear(t: f32) [2]f32 {
+        return .{ 1 - t, t };
+    }
+
+    fn mitchell(t: f32) [4]f32 {
+        const t2 = t * t;
+        const t3 = t2 * t;
+        return .{
+            (1.0 - 9.0 * t + 15.0 * t2 - 7.0 * t3) / 18.0,
+            (16.0 - 36.0 * t2 + 21.0 * t3) / 18.0,
+            (1.0 + 9.0 * t + 27.0 * t2 - 21.0 * t3) / 18.0,
+            (-6.0 * t2 + 7.0 * t3) / 18.0,
+        };
     }
 
     fn tile(i: i64, mode: Tiling, lo: i64, hi: i64) ?i64 {
@@ -287,146 +464,327 @@ pub const ImageSource = struct {
     }
 };
 
-fn scale(c: [4]f32, a: f32) [4]f32 {
-    if (a == 1) return c;
-    return .{ c[0] * a, c[1] * a, c[2] * a, c[3] * a };
-}
-
 pub const Source = union(enum) {
-    /// Premultiplied, global alpha applied.
-    solid: [4]u8,
+    solid: Solid,
     gradient: struct {
-        gradient: *const Gradient,
-        /// Device space to the gradient's (user) space.
-        inverse: Transform,
+        shader: *const gradient.Shader,
         alpha: f32,
+        /// The first pixel of what is being drawn on, which dithering counts
+        /// from: a filter's layer starts outside the canvas.
+        origin: *const [2]i32 = &.{ 0, 0 },
     },
     image: ImageSource,
 };
 
-/// A span of pixels to composite onto: `dst` is premultiplied RGBA8.
-pub fn compositeSpan(dst: []u8, y: i32, x0: i32, coverage: []const u8, src: *const Source, op: Op, opaque_: bool) void {
+/// One color, the global alpha applied.
+pub const Solid = struct {
+    /// Premultiplied, as the raster pipeline has it.
+    color: [4]f32,
+    /// As the legacy blitters have it: rounded to bytes, then premultiplied.
+    pm: [4]u8,
+
+    pub fn of(rgb: [3]f32, alpha: f32) Solid {
+        const b = struct {
+            fn b(v: f32) u8 {
+                return @intFromFloat(@round(std.math.clamp(v, 0, 1) * 255));
+            }
+        }.b;
+        return .{
+            .color = premul(.{ rgb[0], rgb[1], rgb[2], alpha }),
+            .pm = premulColor(b(rgb[0]), b(rgb[1]), b(rgb[2]), b(alpha)),
+        };
+    }
+
+    /// Blend(this, SrcIn) as a color filter: the color, in a pixel's alpha.
+    pub fn tint(self: *const Solid, px: *[4]u8) void {
+        const a: u32 = px[3];
+        for (px, self.lowp()) |*v, c| v.* = @intCast(div255Accurate(c * a));
+    }
+
+    pub fn isInGamut(self: *const Solid) bool {
+        for (self.color) |c| {
+            if (!(c >= 0 and c <= 1)) return false;
+        }
+        return true;
+    }
+
+    /// The uniform_color stage's bytes.
+    fn lowp(self: *const Solid) [4]u8 {
+        var out: [4]u8 = undefined;
+        for (&out, self.color) |*o, c| o.* = @intFromFloat(std.math.clamp(c, 0, 1) * 255 + 0.5);
+        return out;
+    }
+};
+
+fn premul(c: [4]f32) [4]f32 {
+    return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
+}
+
+/// How a bitmap's pixels are stored, premultiplied.
+pub const Format = enum {
+    rgba8,
+    rgba16f,
+
+    pub fn bytes(self: Format) usize {
+        return switch (self) {
+            .rgba8 => 4,
+            .rgba16f => 8,
+        };
+    }
+
+    pub fn load(self: Format, px: []const u8) [4]f32 {
+        switch (self) {
+            .rgba8 => return .{ unorm(px[0]), unorm(px[1]), unorm(px[2]), unorm(px[3]) },
+            .rgba16f => {
+                var out: [4]f32 = undefined;
+                for (&out, 0..) |*o, k| o.* = @as(f16, @bitCast(std.mem.readInt(u16, px[k * 2 ..][0..2], .little)));
+                return out;
+            },
+        }
+    }
+
+    pub fn store(self: Format, px: []u8, c: [4]f32) void {
+        for (c, 0..) |v, k| switch (self) {
+            .rgba8 => px[k] = storeUnorm(v),
+            .rgba16f => std.mem.writeInt(u16, px[k * 2 ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little),
+        };
+    }
+
+    /// Alpha 1 over a span: an opaque canvas stays so.
+    pub fn makeOpaque(self: Format, px: []u8) void {
+        var i: usize = 0;
+        while (i < px.len) : (i += self.bytes()) switch (self) {
+            .rgba8 => px[i + 3] = 255,
+            .rgba16f => std.mem.writeInt(u16, px[i + 6 ..][0..2], @bitCast(@as(f16, 1)), .little),
+        };
+    }
+};
+
+/// Composites `src` onto a span of pixels through 8-bit coverage.
+pub fn compositeSpan(dst: []u8, format: Format, y: i32, x0: i32, coverage: []const u8, src: *const Source, op: Op, opaque_: bool) void {
     switch (op) {
-        inline else => |o| {
-            if (comptime o.hasLowp()) {
-                switch (src.*) {
-                    .solid => |s| lowpSpan(o, dst, y, x0, coverage, src, s),
-                    .image => lowpSpan(o, dst, y, x0, coverage, src, null),
-                    .gradient => highpSpan(o, dst, y, x0, coverage, src),
-                }
-            } else {
-                highpSpan(o, dst, y, x0, coverage, src);
+        inline else => |o| op: {
+            if (comptime o.isUnbounded()) {
+                // Drawn through a layer (compositeLayerSpan).
+                unreachable;
+            } else if (format != .rgba8) {
+                highpSpan(o, dst, format, y, x0, coverage, src);
+            } else switch (src.*) {
+                .image => |*img| imageSpan(o, dst, y, x0, coverage, img),
+                .solid => |*s| {
+                    if (comptime o.hasLowp()) {
+                        if (s.isInGamut()) {
+                            lowpSpan(o, dst, y, x0, coverage, src, s.lowp());
+                            break :op;
+                        }
+                    }
+                    highpSpan(o, dst, format, y, x0, coverage, src);
+                },
+                .gradient => highpSpan(o, dst, format, y, x0, coverage, src),
             }
         },
     }
-    if (opaque_) {
-        var i: usize = 3;
-        while (i < dst.len) : (i += 4) dst[i] = 255;
+    if (opaque_) format.makeOpaque(dst);
+}
+
+/// An image's span, through the pipeline Skia picks for it.
+fn imageSpan(comptime op: Op, dst: []u8, y: i32, x0: i32, coverage: []const u8, img: *const ImageSource) void {
+    if (img.sprite) {
+        if (comptime op == .@"source-over") return spriteSpan(dst, y, x0, coverage, img);
+    } else if (img.filter == .legacy) {
+        if (comptime op == .@"source-over") return legacyImageSpan(dst, y, x0, coverage, img);
+        if (comptime !op.isCoefficients()) {
+            // Past the legacy blitters' ops.
+            var lowp = img.*;
+            lowp.filter = img.rasterFilter();
+            return imageSpan(op, dst, y, x0, coverage, &lowp);
+        }
+    }
+    const src: Source = .{ .image = img.* };
+    if (comptime op.hasLowp()) {
+        if (!img.smooth or !img.filter.isFloat()) return lowpSpan(op, dst, y, x0, coverage, &src, null);
+    }
+    highpSpan(op, dst, .rgba8, y, x0, coverage, &src);
+}
+
+/// SkARGB32_Shader_Blitter: S32A_Opaque_BlitRow32 where the coverage is
+/// full, S32A_Blend_BlitRow32 where it isn't.
+fn legacyImageSpan(dst: []u8, y: i32, x0: i32, coverage: []const u8, img: *const ImageSource) void {
+    for (coverage, 0..) |c, i| {
+        if (c == 0) continue;
+        blitRow32(dst[i * 4 ..][0..4], img.sample(x0, y, i), c);
     }
 }
 
-/// For the ops that affect everything inside the clip (copy, source-in,
-/// ...): the shape is drawn as a layer, the source scaled by coverage, and
-/// that layer composited over every pixel of the span, mixed with the
-/// destination only by the clip mask. A null source is transparent.
-pub fn compositeLayerSpan(dst: []u8, y: i32, x0: i32, coverage: []const u8, clip: ?[]const u8, src: ?*const Source, op: Op, opaque_: bool) void {
+/// Sprite_D32_S32: the same rows, with the alpha as their coverage.
+fn spriteSpan(dst: []u8, y: i32, x0: i32, coverage: []const u8, img: *const ImageSource) void {
+    const a = img.alpha8();
+    for (coverage, 0..) |c, i| {
+        if (c == 0) continue;
+        const k = if (c == 255) a else mulDiv255Round(c, @intCast(a));
+        blitRow32(dst[i * 4 ..][0..4], img.texels(x0, y, i), k);
+    }
+}
+
+fn blitRow32(d: *[4]u8, s: [4]u8, c: u32) void {
+    if (c == 255) {
+        const k = 256 - @as(u32, s[3]);
+        for (d, s) |*dv, sv| dv.* = @intCast(@min(255, sv + ((@as(u32, dv.*) * k) >> 8)));
+    } else {
+        const ks = c + 1;
+        const prod = 0xffff - @as(u32, s[3]) * ks;
+        const kd = (prod + (prod >> 8)) >> 8;
+        for (d, s) |*dv, sv| dv.* = @intCast(@min(255, (sv * ks + @as(u32, dv.*) * kd) >> 8));
+    }
+}
+
+/// Composites a layer (the canvas' format, premultiplied) over a span,
+/// every pixel of it, mixed with what was there by the clip. `sprite` for a
+/// plain layer, which Skia blits as it does an image.
+pub fn compositeLayerSpan(dst: []u8, format: Format, layer: []const u8, layer_format: Format, clip: ?[]const u8, op: Op, sprite: bool, opaque_: bool) void {
+    const step = format.bytes();
+    const layer_step = layer_format.bytes();
+    if (sprite and op == .@"source-over" and format == .rgba8 and layer_format == .rgba8) {
+        for (0..dst.len / 4) |i| {
+            const m: u8 = if (clip) |cl| cl[i] else 255;
+            if (m != 0) blitRow32(dst[i * 4 ..][0..4], layer[i * 4 ..][0..4].*, m);
+        }
+        if (opaque_) format.makeOpaque(dst);
+        return;
+    }
     switch (op) {
         inline else => |o| {
-            for (coverage, 0..) |c, i| {
-                const m: u32 = if (clip) |cl| cl[i] else 255;
+            for (0..dst.len / step) |i| {
+                const m: u8 = if (clip) |cl| cl[i] else 255;
                 if (m == 0) continue;
-                const x = x0 + @as(i32, @intCast(i));
-                // The layer: the source drawn through its coverage, in 8 bits.
-                var s8: [4]u8 = .{ 0, 0, 0, 0 };
-                if (c != 0) {
-                    if (src) |sp| s8 = layerPixel(sp, x, y, c);
-                }
-                const d8 = dst[i * 4 ..][0..4];
+                const d8 = dst[i * step ..][0..step];
+                const s8 = layer[i * layer_step ..][0..layer_step];
                 if (comptime o.hasLowp()) {
-                    const dv: [4]u32 = .{ d8[0], d8[1], d8[2], d8[3] };
-                    const r = lowpBlend(o, .{ s8[0], s8[1], s8[2], s8[3] }, dv);
-                    for (0..4) |k| {
-                        const rk: u32 = @min(255, r[k]);
-                        d8[k] = @intCast(if (m == 255) rk else div255(dv[k] * (255 - m) + rk * m));
+                    if (format == .rgba8 and layer_format == .rgba8) {
+                        lowpPixel(o, d8[0..4], .{ s8[0], s8[1], s8[2], s8[3] }, m);
+                        continue;
                     }
-                } else {
-                    const sf: [4]f32 = .{ unorm(s8[0]), unorm(s8[1]), unorm(s8[2]), unorm(s8[3]) };
-                    const d: [4]f32 = .{ unorm(d8[0]), unorm(d8[1]), unorm(d8[2]), unorm(d8[3]) };
-                    var r = highpBlend(o, sf, d);
-                    if (m != 255) {
-                        const mf = unorm(@intCast(m));
-                        for (0..4) |k| r[k] = d[k] + (r[k] - d[k]) * mf;
-                    }
-                    for (0..4) |k| d8[k] = storeUnorm(r[k]);
                 }
+                format.store(d8, highpPixel(o, format.load(d8), layer_format.load(s8), m));
             }
         },
     }
-    if (opaque_) {
-        var i: usize = 3;
-        while (i < dst.len) : (i += 4) dst[i] = 255;
-    }
+    if (opaque_) format.makeOpaque(dst);
 }
 
-/// The source at pixel (x, y) drawn through coverage `c` onto a
-/// transparent layer, in 8 bits.
-pub fn layerPixel(src: *const Source, x: i32, y: i32, c: u8) [4]u8 {
-    const v = sampleU8(src, @as(f64, @floatFromInt(x)) + 0.5, @as(f64, @floatFromInt(y)) + 0.5, x, y);
-    var s8: [4]u8 = undefined;
-    for (0..4) |k| s8[k] = @intCast(div255(@as(u32, v[k]) * c));
-    return s8;
+/// A layer's pixel over another's.
+pub fn layerPixel(dst: *[4]u8, src: *const [4]u8) void {
+    blitRow32(dst, src.*, 255);
 }
 
-fn sampleU8(src: *const Source, px: f64, py: f64, x: i32, y: i32) [4]u8 {
-    return switch (src.*) {
-        .solid => |s| s,
-        .image => |*img| img.sample(px, py),
-        .gradient => blk: {
-            const c = shade(src, px, py, x, y);
-            break :blk .{ storeUnorm(c[0]), storeUnorm(c[1]), storeUnorm(c[2]), storeUnorm(c[3]) };
+pub fn layerPixelFloat(dst: *[4]u8, src: [4]f32) void {
+    Format.rgba8.store(dst, highpPixel(.@"source-over", Format.rgba8.load(dst), src, 255));
+}
+
+/// Composites a span of floats (premultiplied) as compositeLayerSpan does.
+pub fn compositeFloats(dst: []u8, format: Format, layer: []const [4]f32, clip: ?[]const u8, op: Op, opaque_: bool) void {
+    const step = format.bytes();
+    switch (op) {
+        inline else => |o| for (layer, 0..) |s, i| {
+            const m: u8 = if (clip) |cl| cl[i] else 255;
+            if (m == 0) continue;
+            const px = dst[i * step ..][0..step];
+            format.store(px, highpPixel(o, format.load(px), s, m));
         },
-    };
+    }
+    if (opaque_) format.makeOpaque(dst);
+}
+
+/// clearRect, and a clear under a clip: what `clip` covers of a span goes
+/// transparent.
+pub fn clearSpan(dst: []u8, format: Format, clip: ?[]const u8, opaque_: bool) void {
+    const step = format.bytes();
+    if (clip) |cl| {
+        for (cl, 0..) |m, i| {
+            const px = dst[i * step ..][0..step];
+            switch (format) {
+                .rgba8 => for (px) |*v| {
+                    v.* = @intCast(div255(@as(u32, v.*) * (255 - m)));
+                },
+                .rgba16f => {
+                    var c = format.load(px);
+                    for (&c) |*v| v.* = mad(0 - v.*, unorm(m), v.*);
+                    format.store(px, c);
+                },
+            }
+        }
+    } else @memset(dst, 0);
+    if (opaque_) format.makeOpaque(dst);
 }
 
 /// The source's alpha at (px, py), pixel (x, y): what a shadow keeps of it.
 pub fn sampleAlpha(src: *const Source, px: f64, py: f64, x: i32, y: i32) u8 {
-    return sampleU8(src, px, py, x, y)[3];
+    return switch (src.*) {
+        .solid => |*s| s.pm[3],
+        // (px, py) is the pixel's center, moved back for a shadow.
+        .image => |*img| blk: {
+            var moved = img.*;
+            const ox = px - 0.5 - @as(f64, @floatFromInt(x));
+            const oy = py - 0.5 - @as(f64, @floatFromInt(y));
+            const t = &moved.inverse;
+            t.* = t.multiply(.translate(ox, oy));
+            if (moved.smaller) |*s| s.inverse = s.inverse.multiply(.translate(ox, oy));
+            break :blk moved.sample(x, y, 0)[3];
+        },
+        .gradient => |g| storeUnorm(g.shader.at(@floatCast(px), @floatCast(py))[3] * g.alpha),
+    };
 }
 
 inline fn unorm(v: u8) f32 {
-    return @as(f32, @floatFromInt(v)) / 255;
+    return @as(f32, @floatFromInt(v)) * (1.0 / 255.0);
 }
 
 inline fn div255(v: u32) u32 {
     return (v + 255) >> 8;
 }
 
+/// What the simpler blend stages use instead: rounded to nearest.
+inline fn div255Accurate(v: u32) u32 {
+    const w = v + 128;
+    return (w + (w >> 8)) >> 8;
+}
+
+/// from_float in the 8-bit pipeline.
+fn lowpAlpha(a: f32) u32 {
+    return @intFromFloat(std.math.clamp(a, 0, 1) * 255 + 0.5);
+}
+
 fn lowpSpan(comptime op: Op, dst: []u8, y: i32, x0: i32, coverage: []const u8, src: *const Source, solid: ?[4]u8) void {
-    const py = @as(f64, @floatFromInt(y)) + 0.5;
+    const a: u32 = if (solid == null) src.image.alpha8() else 255;
     for (coverage, 0..) |c, i| {
-        if (c == 0 and !comptime op.isUnbounded()) continue;
-        const d = dst[i * 4 ..][0..4];
+        if (c == 0) continue;
         const s8 = solid orelse blk: {
-            const px = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
-            break :blk src.image.sample(px, py);
+            // SkBitmapProcState scales by the alpha itself.
+            if (src.image.filter == .legacy and !src.image.sprite) break :blk src.image.sample(x0, y, i);
+            var t = src.image.texels(x0, y, i);
+            if (a != 255) {
+                for (&t) |*v| v.* = @intCast(div255(v.* * a));
+            }
+            break :blk t;
         };
-        var s: [4]u32 = .{ s8[0], s8[1], s8[2], s8[3] };
-        const dv: [4]u32 = .{ d[0], d[1], d[2], d[3] };
-        if (comptime op.prescalesCoverage()) {
-            if (c != 255) {
-                for (&s) |*v| v.* = div255(v.* * c);
-            }
-            const r = lowpBlend(op, s, dv);
-            for (0..4) |k| d[k] = @intCast(@min(255, r[k]));
-        } else {
-            const r = lowpBlend(op, s, dv);
-            if (c == 255) {
-                for (0..4) |k| d[k] = @intCast(@min(255, r[k]));
-            } else {
-                const cu: u32 = c;
-                const ic: u32 = 255 - cu;
-                for (0..4) |k| d[k] = @intCast(@min(255, div255(dv[k] * ic + @as(u32, @min(255, r[k])) * cu)));
-            }
+        lowpPixel(op, dst[i * 4 ..][0..4], .{ s8[0], s8[1], s8[2], s8[3] }, c);
+    }
+}
+
+fn lowpPixel(comptime op: Op, d: *[4]u8, s_: [4]u32, c: u32) void {
+    var s = s_;
+    const dv: [4]u32 = .{ d[0], d[1], d[2], d[3] };
+    if (comptime op.prescalesCoverage()) {
+        if (c != 255) {
+            for (&s) |*v| v.* = div255(v.* * c);
+        }
+        const r = lowpBlend(op, s, dv);
+        for (0..4) |k| d[k] = @intCast(@min(255, r[k]));
+    } else {
+        const r = lowpBlend(op, s, dv);
+        for (0..4) |k| {
+            const rk = @min(255, r[k]);
+            d[k] = @intCast(if (c == 255) rk else @min(255, div255(dv[k] * (255 - c) + rk * c)));
         }
     }
 }
@@ -446,18 +804,18 @@ fn lowpBlend(comptime op: Op, s: [4]u32, d: [4]u32) [4]u32 {
         }
         out[k] = switch (op) {
             .copy => sc,
-            .@"source-over" => sc + div255(dc * (255 - sa)),
-            .@"destination-over" => dc + div255(sc * (255 - da)),
-            .@"source-in" => div255(sc * da),
-            .@"destination-in" => div255(dc * sa),
-            .@"source-out" => div255(sc * (255 - da)),
-            .@"destination-out" => div255(dc * (255 - sa)),
+            .@"source-over" => sc + div255Accurate(dc * (255 - sa)),
+            .@"destination-over" => dc + div255Accurate(sc * (255 - da)),
+            .@"source-in" => div255Accurate(sc * da),
+            .@"destination-in" => div255Accurate(dc * sa),
+            .@"source-out" => div255Accurate(sc * (255 - da)),
+            .@"destination-out" => div255Accurate(dc * (255 - sa)),
+            .screen => sc + dc - div255Accurate(sc * dc),
             .@"source-atop" => div255(sc * da + dc * (255 - sa)),
             .@"destination-atop" => div255(dc * sa + sc * (255 - da)),
             .xor => div255(sc * (255 - da) + dc * (255 - sa)),
             .lighter => @min(sc + dc, 255),
             .multiply => div255(sc * (255 - da) + dc * (255 - sa) + sc * dc),
-            .screen => sc + dc - div255(sc * dc),
             .darken => sc + dc - div255(@max(sc * da, dc * sa)),
             .lighten => sc + dc - div255(@min(sc * da, dc * sa)),
             .difference => sc + dc - 2 * div255(@min(sc * da, dc * sa)),
@@ -472,32 +830,31 @@ fn lowpBlend(comptime op: Op, s: [4]u32, d: [4]u32) [4]u32 {
     return out;
 }
 
-fn highpSpan(comptime op: Op, dst: []u8, y: i32, x0: i32, coverage: []const u8, src: *const Source) void {
-    const py = @as(f64, @floatFromInt(y)) + 0.5;
+fn highpSpan(comptime op: Op, dst: []u8, format: Format, y: i32, x0: i32, coverage: []const u8, src: *const Source) void {
+    const step = format.bytes();
     for (coverage, 0..) |c8, i| {
-        if (c8 == 0 and !comptime op.isUnbounded()) continue;
+        if (c8 == 0) continue;
         const x = x0 + @as(i32, @intCast(i));
-        const px = @as(f64, @floatFromInt(x)) + 0.5;
-        highpPixel(op, dst[i * 4 ..][0..4], shade(src, px, py, x, y), c8);
+        const px = dst[i * step ..][0..step];
+        format.store(px, highpPixel(op, format.load(px), shade(src, format, x, y), c8));
     }
 }
 
-/// One pixel of a highp span: `s` (premultiplied) under coverage `c8`.
-fn highpPixel(comptime op: Op, d8: *[4]u8, src: [4]f32, c8: u8) void {
+/// One pixel of a highp span: `src` (premultiplied) under coverage `c8`.
+fn highpPixel(comptime op: Op, d: [4]f32, src: [4]f32, c8: u8) [4]f32 {
     var s = src;
-    const d: [4]f32 = .{ unorm(d8[0]), unorm(d8[1]), unorm(d8[2]), unorm(d8[3]) };
     const c = unorm(c8);
-    var r: [4]f32 = undefined;
     if (comptime op.prescalesCoverage()) {
-        for (&s) |*v| v.* *= c;
-        r = highpBlend(op, s, d);
-    } else {
-        r = highpBlend(op, s, d);
         if (c8 != 255) {
-            for (0..4) |k| r[k] = d[k] + (r[k] - d[k]) * c;
+            for (&s) |*v| v.* *= c;
         }
+        return highpBlend(op, s, d);
     }
-    for (0..4) |k| d8[k] = storeUnorm(r[k]);
+    var r = highpBlend(op, s, d);
+    if (c8 != 255) {
+        for (0..4) |k| r[k] = mad(r[k] - d[k], c, d[k]);
+    }
+    return r;
 }
 
 /// A shadow span for a gradient, as Chrome's draw looper paints it: the
@@ -506,28 +863,27 @@ fn highpPixel(comptime op: Op, d8: *[4]u8, src: [4]f32, c8: u8) void {
 /// `color` is the shadow color, premultiplied; the gradient is sampled
 /// (`ox`, `oy`) back from each pixel, as the shadow pass moves the draw.
 /// The op must be bounded.
-pub fn gradientShadowSpan(dst: []u8, y: i32, x0: i32, coverage: []const u8, src: *const Source, color: [4]f32, ox: f64, oy: f64, op: Op) void {
+pub fn gradientShadowSpan(dst: []u8, format: Format, y: i32, x0: i32, coverage: []const u8, src: *const Source, color: [4]f32, ox: f32, oy: f32, op: Op) void {
+    const g = src.gradient;
+    const step = format.bytes();
     switch (op) {
         inline else => |o| {
             if (comptime o.isUnbounded()) unreachable;
-            const py = @as(f64, @floatFromInt(y)) + 0.5 - oy;
+            const py = @as(f32, @floatFromInt(y)) + 0.5 - oy;
             for (coverage, 0..) |c8, i| {
                 if (c8 == 0) continue;
                 const x = x0 + @as(i32, @intCast(i));
-                const px = @as(f64, @floatFromInt(x)) + 0.5 - ox;
-                // The dither leaves alpha alone, so shade's is the shader's.
-                const a = shade(src, px, py, x, y)[3];
-                var s: [4]f32 = .{ color[0] * a, color[1] * a, color[2] * a, color[3] * a };
-                const d = dither(x, y) / 255;
-                for (0..3) |k| s[k] = std.math.clamp(s[k] + d, 0, s[3]);
-                highpPixel(o, dst[i * 4 ..][0..4], s, c8);
+                const a = g.shader.at(@as(f32, @floatFromInt(x)) + 0.5 - ox, py)[3] * g.alpha;
+                const s = dithered(.{ color[0] * a, color[1] * a, color[2] * a, color[3] * a }, format, x, y);
+                const px = dst[i * step ..][0..step];
+                format.store(px, highpPixel(o, format.load(px), s, c8));
             }
         },
     }
 }
 
 /// Rounds the way Skia stores floats to 8 bits (round half to even).
-fn storeUnorm(v: f32) u8 {
+pub fn storeUnorm(v: f32) u8 {
     const x = std.math.clamp(v, 0, 1) * 255;
     return @intFromFloat(rint(x));
 }
@@ -540,35 +896,47 @@ fn rint(x: f32) f32 {
     return r;
 }
 
-/// The shader's premultiplied color at pixel center (px, py), with global
-/// alpha and (for gradients) dithering applied.
-fn shade(src: *const Source, px: f64, py: f64, dx: i32, dy: i32) [4]f32 {
+/// The shader's premultiplied color at a pixel, with the global alpha and
+/// (for gradients) the dither applied.
+fn shade(src: *const Source, format: Format, x: i32, y: i32) [4]f32 {
     switch (src.*) {
-        .solid => |s| return .{ unorm(s[0]), unorm(s[1]), unorm(s[2]), unorm(s[3]) },
+        .solid => |*s| return s.color,
         .gradient => |g| {
-            const p = g.inverse.apply(.{ .x = px, .y = py });
-            const t = g.gradient.position(p) orelse return .{ 0, 0, 0, 0 };
-            if (!std.math.isFinite(t)) return .{ 0, 0, 0, 0 };
-            var c = scale(g.gradient.colorAt(t), g.alpha);
-            const d = dither(dx, dy) / 255;
-            for (0..3) |k| c[k] = std.math.clamp(c[k] + d, 0, c[3]);
-            return c;
+            var c = g.shader.at(@as(f32, @floatFromInt(x)) + 0.5, @as(f32, @floatFromInt(y)) + 0.5);
+            if (g.alpha != 1) {
+                for (&c) |*v| v.* *= g.alpha;
+            }
+            return dithered(c, format, x - g.origin[0], y - g.origin[1]);
         },
         .image => |*img| {
-            const s = img.sample(px, py);
-            return .{ unorm(s[0]), unorm(s[1]), unorm(s[2]), unorm(s[3]) };
+            var c = if (img.smooth and img.filter.isFloat())
+                img.sampleFloat(@as(f64, @floatFromInt(x)) + 0.5, @as(f64, @floatFromInt(y)) + 0.5)
+            else blk: {
+                if (format == .rgba8 and img.filter == .legacy and !img.sprite) return Format.rgba8.load(&img.sample(x, y, 0));
+                break :blk Format.rgba8.load(&img.texels(x, y, 0));
+            };
+            if (img.alpha != 1) {
+                for (&c) |*v| v.* *= img.alpha;
+            }
+            return c;
         },
     }
 }
 
-/// Skia's 8x8 ordered dither, in (-0.5, 0.5).
-fn dither(dx: i32, dy: i32) f32 {
+/// Skia's 8x8 ordered dither, up to half a step of an 8-bit channel. Float
+/// pixels take none.
+fn dithered(c: [4]f32, format: Format, dx: i32, dy: i32) [4]f32 {
+    if (format != .rgba8) return c;
     const x: u32 = @bitCast(dx);
     const y: u32 = @as(u32, @bitCast(dy)) ^ x;
     const m = (y & 1) << 5 | (x & 1) << 4 | (y & 2) << 2 | (x & 2) << 1 | (y & 4) >> 1 | (x & 4) >> 2;
-    return @as(f32, @floatFromInt(m)) * (2.0 / 128.0) - 63.0 / 128.0;
+    const d = @as(f32, @floatFromInt(m)) * (2.0 / 128.0) - 63.0 / 128.0;
+    var out = c;
+    for (out[0..3]) |*v| v.* = @max(0, @min(mad(d, 1.0 / 255.0, v.*), c[3]));
+    return out;
 }
 
+/// Skia's blend stages, with the products the compiler fuses fused.
 fn highpBlend(comptime op: Op, s: [4]f32, d: [4]f32) [4]f32 {
     const sa = s[3];
     const da = d[3];
@@ -580,36 +948,34 @@ fn highpBlend(comptime op: Op, s: [4]f32, d: [4]f32) [4]f32 {
     inline for (0..4) |k| {
         const sc = s[k];
         const dc = d[k];
-        const is_alpha = k == 3;
-        if (is_alpha and comptime isSeparableBlend(op)) {
-            out[k] = sa + da - sa * da;
+        if (k == 3 and comptime isSeparableBlend(op)) {
+            out[k] = mad(da, 1 - sa, sa);
             continue;
         }
+        const both = mad(sc, 1 - da, dc * (1 - sa));
         out[k] = switch (op) {
             .copy => sc,
-            .@"source-over" => sc + dc * (1 - sa),
-            .@"destination-over" => dc + sc * (1 - da),
+            .@"source-over" => mad(dc, 1 - sa, sc),
+            .@"destination-over" => mad(sc, 1 - da, dc),
             .@"source-in" => sc * da,
             .@"destination-in" => dc * sa,
             .@"source-out" => sc * (1 - da),
             .@"destination-out" => dc * (1 - sa),
-            .@"source-atop" => sc * da + dc * (1 - sa),
-            .@"destination-atop" => dc * sa + sc * (1 - da),
-            .xor => sc * (1 - da) + dc * (1 - sa),
+            .@"source-atop" => mad(sc, da, dc * (1 - sa)),
+            .@"destination-atop" => mad(dc, sa, sc * (1 - da)),
+            .xor => both,
             .lighter => @min(sc + dc, 1),
-            .multiply => sc * (1 - da) + dc * (1 - sa) + sc * dc,
-            .screen => sc + dc - sc * dc,
+            .multiply => mad(sc, dc, both),
+            .screen => mad(-sc, dc, sc + dc),
             .darken => sc + dc - @max(sc * da, dc * sa),
             .lighten => sc + dc - @min(sc * da, dc * sa),
             .difference => sc + dc - 2 * @min(sc * da, dc * sa),
-            .exclusion => sc + dc - 2 * sc * dc,
-            .@"hard-light" => sc * (1 - da) + dc * (1 - sa) +
-                (if (2 * sc <= sa) 2 * sc * dc else sa * da - 2 * (da - dc) * (sa - sc)),
-            .overlay => sc * (1 - da) + dc * (1 - sa) +
-                (if (2 * dc <= da) 2 * sc * dc else sa * da - 2 * (da - dc) * (sa - sc)),
-            .@"color-burn" => if (is_alpha) sa + da - sa * da else colorBurn(sc, dc, sa, da),
-            .@"color-dodge" => if (is_alpha) sa + da - sa * da else colorDodge(sc, dc, sa, da),
-            .@"soft-light" => if (is_alpha) sa + da - sa * da else softLight(sc, dc, sa, da),
+            .exclusion => sc + dc - 2 * (sc * dc),
+            .@"hard-light" => both + (if (2 * sc <= sa) 2 * (sc * dc) else mad(sa, da, -2 * ((da - dc) * (sa - sc)))),
+            .overlay => both + (if (2 * dc <= da) 2 * (sc * dc) else mad(sa, da, -2 * ((da - dc) * (sa - sc)))),
+            .@"color-burn" => colorBurn(sc, dc, sa, da),
+            .@"color-dodge" => colorDodge(sc, dc, sa, da),
+            .@"soft-light" => softLight(sc, dc, sa, da),
             else => unreachable,
         };
     }
@@ -917,14 +1283,16 @@ test "canvas.paint: legacy blitter arithmetic" {
 
 test "canvas.paint: lowp source-over" {
     var px: [4]u8 = .{ 0, 0, 0, 0 };
-    const blue = premulColor(0, 0, 255, 128);
-    compositeSpan(&px, 0, 0, &.{255}, &.{ .solid = blue }, .@"source-over", false);
-    const red = premulColor(255, 0, 0, 128);
-    compositeSpan(&px, 0, 0, &.{255}, &.{ .solid = red }, .@"source-over", false);
+    const blue: Source = .{ .solid = .of(.{ 0, 0, 1 }, 128.0 / 255.0) };
+    compositeSpan(&px, .rgba8, 0, 0, &.{255}, &blue, .@"source-over", false);
+    const red: Source = .{ .solid = .of(.{ 1, 0, 0 }, 128.0 / 255.0) };
+    compositeSpan(&px, .rgba8, 0, 0, &.{255}, &red, .@"source-over", false);
     try testing.expectEqual([4]u8{ 128, 0, 64, 192 }, px);
 }
 
 test "canvas.paint: dither" {
-    try testing.expectApproxEqAbs(-63.0 / 128.0, dither(0, 0), 1e-6);
-    try testing.expectApproxEqAbs(33.0 / 128.0, dither(1, 0), 1e-6);
+    const half: [4]f32 = .{ 0.5, 0.5, 0.5, 1 };
+    try testing.expectApproxEqAbs(0.5 - 63.0 / 128.0 / 255.0, dithered(half, .rgba8, 0, 0)[0], 1e-6);
+    try testing.expectApproxEqAbs(0.5 + 33.0 / 128.0 / 255.0, dithered(half, .rgba8, 1, 0)[0], 1e-6);
+    try testing.expectEqual(half, dithered(half, .rgba16f, 0, 0));
 }

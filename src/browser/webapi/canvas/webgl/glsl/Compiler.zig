@@ -65,6 +65,7 @@ pub const Layout = struct {
     attribs: []const Named = &.{}, // location
     varyings: []const Named = &.{}, // first slot
     outputs: []const Named = &.{}, // location
+    blocks: []const Named = &.{}, // first word in the uniform storage
 
     pub fn find(list: []const Named, name: []const u8) ?u32 {
         for (list) |n| {
@@ -74,7 +75,20 @@ pub const Layout = struct {
     }
 };
 
-pub const IKind = enum { uniform, attribute, varying_out, varying_in, frag_out };
+pub const IKind = enum { uniform, attribute, varying_out, varying_in, frag_out, block };
+
+/// A uniform block. Its members are laid out in the uniform storage in
+/// declaration order, element after element for an array of blocks.
+pub const Block = struct {
+    // "" without one: the members are then global names.
+    instance: []const u8,
+    members: []const StructDef.Field,
+    // Per member.
+    row_major: []const bool,
+    words: u32,
+    // 0: not an array.
+    len: u32,
+};
 
 pub const IVar = struct {
     name: []const u8,
@@ -87,6 +101,8 @@ pub const IVar = struct {
     var_id: u32 = 0,
     line: u32 = 0,
     file: u32 = 0,
+    // A block's; its `name` is the block's, `ty` means nothing.
+    block: ?*const Block = null,
 };
 
 pub const Copy = struct { off: u32, slot: u32, len: u32 };
@@ -266,6 +282,8 @@ used_frag_data: ?Token = null,
 user_outputs: u32 = 0,
 active_counts: []u32 = &.{},
 nesting: u32 = 0,
+// `layout(row_major) uniform;`
+row_major: bool = false,
 // Struct definitions being parsed (one inside another is an error).
 struct_depth: u32 = 0,
 // Pointers interp.call keeps per argument, summed over the call sites: a
@@ -772,6 +790,7 @@ const Quals = struct {
     centroid: bool = false,
     location: i32 = -1,
     has_layout: bool = false,
+    row_major: ?bool = null,
     any: bool = false,
 };
 
@@ -791,6 +810,10 @@ fn parseQualifiers(self: *Compiler) Error!Quals {
                     const v = self.advance();
                     if (v.kind != .int_lit) return self.syntax(v);
                     if (std.mem.eql(u8, id.text, "location")) q.location = @intCast(Preprocessor.parseInt(v.text) orelse 0);
+                } else if (id.is("row_major") or id.is("column_major")) {
+                    q.row_major = id.is("row_major");
+                } else if (id.is("shared") or id.is("packed")) {
+                    try self.report(id, id.text, "Only std140 layout is allowed in WebGL");
                 }
                 if (!self.accept(",")) break;
             }
@@ -970,12 +993,13 @@ fn externalDeclaration(self: *Compiler) Error!void {
     }
     // A uniform block.
     if (q.storage == .uniform and self.version == 300 and self.peek().kind == .ident and self.peekAt(1).is("{") and !self.isTypeStart(self.peek())) {
-        return self.uniformBlock();
+        return self.uniformBlock(q);
     }
     const type_tok = self.peek();
     var ty = (try self.parseType()) orelse {
         if (q.has_layout and self.peek().is(";")) {
             self.pos += 1;
+            if (q.row_major) |r| self.row_major = r;
             return;
         }
         if (type_tok.kind == .ident and !self.isKeyword(type_tok.text)) {
@@ -1006,19 +1030,22 @@ fn externalDeclaration(self: *Compiler) Error!void {
     _ = node;
 }
 
-fn uniformBlock(self: *Compiler) Error!void {
+fn uniformBlock(self: *Compiler, q: Quals) Error!void {
     const block_name = self.advance();
-    _ = block_name;
     _ = try self.expect("{");
+    const row_major = q.row_major orelse self.row_major;
     var members: std.ArrayList(StructDef.Field) = .empty;
+    var majors: std.ArrayList(bool) = .empty;
     var words: u32 = 0;
     while (!self.peek().is("}")) {
         const mq = try self.parseQualifiers();
-        const mty = (try self.parseType()) orelse return self.syntax(self.peek());
+        var mty = (try self.parseType()) orelse return self.syntax(self.peek());
+        if (self.peek().is("[")) mty.len = try self.arraySize();
         while (true) {
             const mname = self.advance();
             if (mname.kind != .ident) return self.syntax(mname);
             var ty = mty;
+            try majors.append(self.arena, mq.row_major orelse row_major);
             if (self.peek().is("[")) ty.len = try self.arraySize();
             try members.append(self.arena, .{ .name = mname.text, .ty = ty, .offset = words, .prec = mq.prec orelse self.defaultPrecision(ty) });
             words += ty.words();
@@ -1027,7 +1054,9 @@ fn uniformBlock(self: *Compiler) Error!void {
         _ = try self.expect(";");
     }
     _ = try self.expect("}");
-    // Uniform buffers aren't backed: the members read as zeros.
+    const base = if (self.layout) |l| Layout.find(l.blocks, block_name.text) else null;
+    var id: u32 = 0;
+    var block: Block = .{ .instance = "", .members = members.items, .row_major = majors.items, .words = words, .len = 0 };
     if (self.peek().kind == .ident) {
         const inst = self.advance();
         const st = try self.arena.create(StructDef);
@@ -1035,15 +1064,33 @@ fn uniformBlock(self: *Compiler) Error!void {
         var ty: Ty = .{ .kind = .structure, .st = st };
         if (self.peek().is("[")) ty.len = try self.arraySize();
         const v = try self.newVar(.{ .id = 0, .name = inst.text, .ty = ty, .q = .uniform, .prec = .none });
-        v.off = try self.alloc(ty.words());
+        v.uni = base != null;
+        v.off = base orelse try self.alloc(ty.words());
         try self.addVarSym(v);
+        id = v.id;
+        block.instance = inst.text;
+        block.len = ty.len;
     } else {
         for (members.items) |mem| {
             const v = try self.newVar(.{ .id = 0, .name = mem.name, .ty = mem.ty, .q = .uniform, .prec = mem.prec });
-            v.off = try self.alloc(mem.ty.words());
+            v.uni = base != null;
+            v.off = if (base) |b| b + mem.offset else try self.alloc(mem.ty.words());
             try self.addVarSym(v);
+            id = v.id;
         }
     }
+    const kept = try self.arena.create(Block);
+    kept.* = block;
+    try self.iface.append(self.arena, .{
+        .name = block_name.text,
+        .ty = .void_,
+        .prec = .none,
+        .kind = .block,
+        .var_id = id,
+        .line = block_name.line,
+        .file = block_name.file,
+        .block = kept,
+    });
     _ = try self.expect(";");
 }
 
@@ -3040,7 +3087,8 @@ fn analyzeActive(self: *Compiler, reach: []const bool) Error!void {
             for (decl.refs) |r| counts[r] -= 1;
         }
     }
-    for (self.iface.items) |*iv| iv.active = counts[iv.var_id] > 0;
+    // A std140 block is active used or not.
+    for (self.iface.items) |*iv| iv.active = iv.kind == .block or counts[iv.var_id] > 0;
     self.active_counts = counts;
 }
 

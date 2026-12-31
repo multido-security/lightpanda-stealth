@@ -1156,7 +1156,7 @@ test "cdp.Fetch: response stage getResponseBody returns a binary body byte-exact
     // The bytes the test server sends for /images/small.png.
     var png: [1024]u8 = undefined;
     @memset(&png, 'x');
-    @memcpy(png[0..24], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x40\x00\x00\x00\xf0");
+    @memcpy(png[0..41], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x01\x40\x00\x00\x00\xf0\x08\x06\x00\x00\x00\x71\x2d\xbd\x6b\x00\x00\x00\x01IDAT");
     var encoded: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
     _ = std.base64.standard.Encoder.encode(&encoded, &png);
 

@@ -39,12 +39,16 @@ const C = impl.Common(WebGL2RenderingContext, 2);
 
 /// getContext's options (WebGLContextAttributes), before first use.
 pub const setAttributes = C.setAttributes;
-/// The drawing buffer as top-down, unpremultiplied RGBA8.
-pub const drawingBuffer = C.drawingBuffer;
+/// What the canvas shows, for whoever draws or encodes it.
+pub const bitmap = C.bitmap;
 
 pub const JsApi = gen.WebGL2RenderingContextApi(WebGL2RenderingContext, C);
 
 const testing = @import("../../../testing.zig");
 test "WebApi: WebGL2 rendering" {
     try testing.htmlRunner("canvas/webgl2_render.html", .{});
+}
+
+test "WebApi: WebGL 2 objects and multisampling" {
+    try testing.htmlRunner("canvas/webgl2_features.html", .{});
 }

@@ -1087,7 +1087,7 @@ fn applyTextTransform(text: []u8, transform: TextTransform) void {
 // Simple case mappings that keep the UTF-8 length: Latin-1, Latin
 // Extended-A, basic Greek and Cyrillic. Other scripts pass through, as do
 // mappings that change the length (ß -> SS, ı -> I, İ -> i̇).
-fn upperCodepoint(cp: u21) u21 {
+pub fn upperCodepoint(cp: u21) u21 {
     return switch (cp) {
         'a'...'z' => cp - 0x20,
         0xE0...0xF6, 0xF8...0xFE => cp - 0x20,

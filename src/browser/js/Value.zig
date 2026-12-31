@@ -554,6 +554,9 @@ const cloneable_types = .{
     @import("../webapi/webcodecs/AudioData.zig"),
     @import("../webapi/webcodecs/VideoFrame.zig"),
     @import("../webapi/CryptoKey.zig"),
+    @import("../webapi/canvas/ImageBitmap.zig"),
+    // Only when it's in the transfer list.
+    @import("../webapi/canvas/OffscreenCanvas.zig"),
 };
 
 const MessagePort = @import("../webapi/MessagePort.zig");

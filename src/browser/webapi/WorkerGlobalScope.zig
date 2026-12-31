@@ -363,7 +363,7 @@ fn atob(_: *const WorkerGlobalScope, input: JS.Value, exec: *JS.Execution) !JS.S
 
 fn createImageBitmap(
     _: *const WorkerGlobalScope,
-    source: ImageBitmap.Source,
+    source: JS.Value,
     sx_or_options: ?JS.Value,
     sy: ?JS.Value,
     sw: ?JS.Value,

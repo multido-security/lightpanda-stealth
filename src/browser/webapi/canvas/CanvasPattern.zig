@@ -37,6 +37,8 @@ _repetition: Repetition,
 _width: u32,
 _height: u32,
 _pixels: []const u8,
+/// Its pixels came from another origin: drawing with it taints the canvas.
+_tainted: bool = false,
 _transform: geom.Transform = .{},
 
 pub fn parseRepetition(value: []const u8) ?Repetition {

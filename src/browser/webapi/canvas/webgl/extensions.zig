@@ -29,6 +29,7 @@ const raster = @import("raster.zig");
 const texture = @import("texture.zig");
 const objects = @import("objects.zig");
 const State = @import("State.zig");
+const waits = @import("waits.zig");
 
 fn state(ext: anytype) ?*State {
     const ptr = ext._ctx orelse return null;
@@ -55,6 +56,16 @@ pub fn enable(s: *State, name: []const u8) void {
         .{ "EXT_sRGB", "srgb" },
         .{ "EXT_texture_norm16", "texture_norm16" },
         .{ "EXT_float_blend", "float_blend" },
+        .{ "WEBGL_debug_renderer_info", "debug_renderer_info" },
+        .{ "EXT_texture_filter_anisotropic", "texture_filter_anisotropic" },
+        .{ "EXT_clip_control", "clip_control" },
+        .{ "EXT_depth_clamp", "depth_clamp" },
+        .{ "EXT_polygon_offset_clamp", "polygon_offset_clamp" },
+        .{ "WEBGL_clip_cull_distance", "clip_cull_distance" },
+        .{ "OES_shader_multisample_interpolation", "multisample_interpolation" },
+        .{ "EXT_disjoint_timer_query", "disjoint_timer_query" },
+        .{ "EXT_disjoint_timer_query_webgl2", "disjoint_timer_query" },
+        .{ "WEBGL_blend_func_extended", "blend_func_extended" },
     };
     inline for (map) |entry| {
         if (std.mem.eql(u8, entry[0], name)) @field(s.ext, entry[1]) = true;
@@ -168,5 +179,142 @@ pub const WEBGL_draw_buffers = struct {
     pub fn drawBuffersWEBGL(ext: *Ext, buffers: []const u32) void {
         const s = state(ext) orelse return;
         texture.drawBuffers(s, buffers);
+    }
+};
+
+pub const EXT_clip_control = struct {
+    pub fn clipControlEXT(ext: *gen.EXT_clip_control, origin: u32, depth: u32) void {
+        const s = state(ext) orelse return;
+        if (origin != gl.LOWER_LEFT_EXT and origin != gl.UPPER_LEFT_EXT) return s.setError(gl.INVALID_ENUM);
+        if (depth != gl.NEGATIVE_ONE_TO_ONE_EXT and depth != gl.ZERO_TO_ONE_EXT) return s.setError(gl.INVALID_ENUM);
+        s.clip_origin = origin;
+        s.clip_depth_mode = depth;
+    }
+};
+
+pub const EXT_polygon_offset_clamp = struct {
+    pub fn polygonOffsetClampEXT(ext: *gen.EXT_polygon_offset_clamp, factor: f32, units: f32, clamp: f32) void {
+        const s = state(ext) orelse return;
+        s.polygon_offset_factor = factor;
+        s.polygon_offset_units = units;
+        s.polygon_offset_clamp = clamp;
+    }
+};
+
+pub const EXT_disjoint_timer_query = struct {
+    const Ext = gen.EXT_disjoint_timer_query;
+    const Query = objects.WebGLTimerQueryEXT;
+
+    pub fn createQueryEXT(ext: *Ext) !?*Query {
+        const s = state(ext) orelse return null;
+        return try s.factory.create(Query{ ._query = .{ ._owner = s } });
+    }
+
+    pub fn deleteQueryEXT(ext: *Ext, query: ?*Query) void {
+        const q = query orelse return;
+        waits.deleteQuery(state(ext) orelse return, &q._query);
+    }
+
+    pub fn isQueryEXT(ext: *Ext, query: ?*Query) bool {
+        const q = query orelse return false;
+        return waits.isQuery(state(ext) orelse return false, &q._query);
+    }
+
+    pub fn beginQueryEXT(ext: *Ext, target: u32, q: *Query) void {
+        const s = state(ext) orelse return;
+        if (target != gl.TIME_ELAPSED_EXT) return s.setError(gl.INVALID_ENUM);
+        waits.beginQuery(s, target, &q._query);
+    }
+
+    pub fn endQueryEXT(ext: *Ext, target: u32) void {
+        const s = state(ext) orelse return;
+        if (target != gl.TIME_ELAPSED_EXT) return s.setError(gl.INVALID_ENUM);
+        waits.endQuery(s, target);
+    }
+
+    pub fn queryCounterEXT(ext: *Ext, q: *Query, target: u32) void {
+        waits.queryCounter(state(ext) orelse return, &q._query, target);
+    }
+
+    pub const Result = union(enum) { query: *Query, int: i64 };
+
+    pub fn getQueryEXT(ext: *Ext, target: u32, pname: u32) ?Result {
+        const s = state(ext) orelse return null;
+        if (pname == gl.QUERY_COUNTER_BITS_EXT) return .{ .int = waits.counterBits(s, target) orelse return null };
+        if (target != gl.TIME_ELAPSED_EXT) {
+            s.setError(gl.INVALID_ENUM);
+            return null;
+        }
+        const q = waits.getQuery(s, target, pname) orelse return null;
+        return .{ .query = @fieldParentPtr("_query", q) };
+    }
+
+    pub const Value = union(enum) { int: i64, bool: bool };
+
+    pub fn getQueryObjectEXT(ext: *Ext, q: *Query, pname: u32) ?Value {
+        return switch (waits.getQueryParameter(state(ext) orelse return null, &q._query, pname) orelse return null) {
+            .int => |i| .{ .int = i },
+            .bool => |b| .{ .bool = b },
+        };
+    }
+};
+
+pub const EXT_disjoint_timer_query_webgl2 = struct {
+    pub fn queryCounterEXT(ext: *gen.EXT_disjoint_timer_query_webgl2, q: *objects.WebGLQuery, target: u32) void {
+        waits.queryCounter(state(ext) orelse return, q, target);
+    }
+};
+
+pub const WEBGL_multi_draw = struct {
+    const Ext = gen.WEBGL_multi_draw;
+
+    /// `n` values of a list from `offset` on, null (with an error) if it
+    /// hasn't got them.
+    fn part(s: *State, list: []const i32, offset: u32, n: i32) ?[]const i32 {
+        const count: usize = @intCast(n);
+        if (offset > list.len or list.len - offset < count) {
+            s.setError(gl.INVALID_OPERATION);
+            return null;
+        }
+        return list[offset..][0..count];
+    }
+
+    fn valid(s: *State, draws: i32) bool {
+        if (draws < 0) s.setError(gl.INVALID_VALUE);
+        return draws >= 0 and !s.lost;
+    }
+
+    pub fn multiDrawArraysWEBGL(ext: *Ext, mode: u32, firsts: []const i32, firsts_offset: u32, counts: []const i32, counts_offset: u32, draws: i32) !void {
+        const s = state(ext) orelse return;
+        if (!valid(s, draws)) return;
+        const f = part(s, firsts, firsts_offset, draws) orelse return;
+        const c = part(s, counts, counts_offset, draws) orelse return;
+        for (f, c) |first, count| try raster.drawArrays(s, mode, first, count, 1);
+    }
+
+    pub fn multiDrawArraysInstancedWEBGL(ext: *Ext, mode: u32, firsts: []const i32, firsts_offset: u32, counts: []const i32, counts_offset: u32, instances: []const i32, instances_offset: u32, draws: i32) !void {
+        const s = state(ext) orelse return;
+        if (!valid(s, draws)) return;
+        const f = part(s, firsts, firsts_offset, draws) orelse return;
+        const c = part(s, counts, counts_offset, draws) orelse return;
+        const n = part(s, instances, instances_offset, draws) orelse return;
+        for (f, c, n) |first, count, times| try raster.drawArrays(s, mode, first, count, times);
+    }
+
+    pub fn multiDrawElementsWEBGL(ext: *Ext, mode: u32, counts: []const i32, counts_offset: u32, type_: u32, offsets: []const i32, offsets_offset: u32, draws: i32) !void {
+        const s = state(ext) orelse return;
+        if (!valid(s, draws)) return;
+        const c = part(s, counts, counts_offset, draws) orelse return;
+        const o = part(s, offsets, offsets_offset, draws) orelse return;
+        for (c, o) |count, offset| try raster.drawElements(s, mode, count, type_, offset, 1);
+    }
+
+    pub fn multiDrawElementsInstancedWEBGL(ext: *Ext, mode: u32, counts: []const i32, counts_offset: u32, type_: u32, offsets: []const i32, offsets_offset: u32, instances: []const i32, instances_offset: u32, draws: i32) !void {
+        const s = state(ext) orelse return;
+        if (!valid(s, draws)) return;
+        const c = part(s, counts, counts_offset, draws) orelse return;
+        const o = part(s, offsets, offsets_offset, draws) orelse return;
+        const n = part(s, instances, instances_offset, draws) orelse return;
+        for (c, o, n) |count, offset, times| try raster.drawElements(s, mode, count, type_, offset, times);
     }
 };

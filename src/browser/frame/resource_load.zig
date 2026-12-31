@@ -16,9 +16,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-// Sub-resources fetched only for their outcome, gated on `--load-resources`:
-// nothing in the document consumes the body, we fetch so that the element's
-// load/error event reflects the real HTTP status.
+// Sub-resources gated on `--load-resources`: images, whose files are kept for
+// a canvas to draw (ImageResource), and beacons, whose response nobody reads.
 
 const std = @import("std");
 const lp = @import("lightpanda");
@@ -29,11 +28,73 @@ const Factory = @import("../Factory.zig");
 const Parser = @import("../parser/Parser.zig");
 const Element = @import("../webapi/Element.zig");
 const HTMLDocument = @import("../webapi/HTMLDocument.zig");
-const image_dimensions = @import("../image_dimensions.zig");
+const data_url = @import("../data_url.zig");
+const ImageResource = @import("../ImageResource.zig");
+const ScriptManager = @import("../ScriptManager.zig");
 const HttpClient = @import("../../network/HttpClient.zig");
 const CorsGate = @import("../../network/CorsGate.zig");
 
 const log = lp.log;
+
+// A data: image, or null when it doesn't load.
+pub const SettlingImage = struct {
+    image: *Element.Html.Image,
+    generation: u32,
+    resource: ?*ImageResource,
+};
+
+// An image whose file is in its URL. Blink's ImageLoader starts a load from a
+// microtask, and a data: one ends within it: the next line of script still
+// sees an incomplete image, but not a promise's reaction. One the page has
+// shown before is there at once. The event waits for a task either way.
+pub fn dataImage(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
+    const hash = std.hash.Wyhash.hash(0, src);
+    if (frame.page.image_cache.get(hash)) |resource| {
+        img.show(resource.acquire());
+        return frame.queueImageEvent(img, .load);
+    }
+
+    const resource = blk: {
+        const arena = try frame._session.getArena(.small, "resource_load.dataImage");
+        defer arena.release();
+        const parsed = data_url.parse(arena.allocator(), src) catch break :blk null;
+        const r = (try ImageResource.init(frame._factory.storageAllocator(), frame.page, parsed.body, .{ .mime = parsed.content_type })) orelse break :blk null;
+        errdefer r.release();
+        try frame.page.image_cache.put(frame.page.arena, hash, r);
+        break :blk r;
+    };
+    // The cache's reference is the first.
+    img._complete = false;
+    try frame._settling_images.append(frame.page_arena, .{
+        .image = img,
+        .generation = img._generation,
+        .resource = if (resource) |r| r.acquire() else null,
+    });
+    if (frame._settling_images.items.len == 1) try frame.js.queueImageSettling();
+    try frame.queueImageEvent(img, if (resource == null) .@"error" else .load);
+}
+
+pub fn settleImages(frame: *Frame) void {
+    for (frame._settling_images.items) |s| {
+        if (s.image._generation != s.generation) {
+            if (s.resource) |r| r.release();
+        } else if (s.resource) |r| {
+            s.image.show(r);
+        } else {
+            s.image.showBroken();
+        }
+    }
+    frame._settling_images.clearRetainingCapacity();
+}
+
+// Whether a response is one a canvas may not read back: fetched without CORS
+// from another origin.
+fn isCrossOrigin(frame: *Frame, transfer: *const HttpClient.Transfer) bool {
+    if (transfer.req.request_mode == .cors) return false;
+    const url = transfer.req.url;
+    if (!URL.isRemoteScheme(url)) return false;
+    return !frame.isSameOrigin(url);
+}
 
 // Asynchronous, unlike `Frame.loadExternalStylesheet`: nothing in the document
 // depends on the result, so there's no reason to block the parser on it. The
@@ -58,23 +119,31 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         break :blk null;
     };
 
+    // A blob: image the page has shown before is there at once.
+    if (resolved_) |resolved| {
+        if (std.mem.startsWith(u8, resolved, "blob:")) {
+            if (frame.page.image_cache.get(std.hash.Wyhash.hash(0, resolved))) |resource| {
+                img.show(resource.acquire());
+                return frame.queueImageEvent(img, .load);
+            }
+        }
+    }
+    const cors = ScriptManager.corsSettings(img.asElement(), false);
+
     // A <link rel=preload as=image> or the prescan already has the response: Blink takes it
     // from the memory cache at once (ImageLoader::ShouldLoadImmediately), so
     // the size is known to the next line of script. The event waits for a
     // task.
-    const preloaded = if (resolved_) |resolved| frame._image_preloads.get(resolved) else null;
+    // Only a no-cors image can use it.
+    const preloaded = if (cors.request_mode == .cors) null else if (resolved_) |resolved| frame._image_preloads.get(resolved) else null;
     if (preloaded) |p| {
         if (p.state != .pending) {
-            const kind = p.eventKind();
-            img._complete = true;
-            img._broken = kind == .@"error";
-            if (kind == .load) {
-                if (p.dimensions) |dimensions| {
-                    img._natural_width = dimensions.width;
-                    img._natural_height = dimensions.height;
-                }
-            }
-            return frame.queueImageEvent(img, kind);
+            const resource = p.resource orelse {
+                img.showBroken();
+                return frame.queueImageEvent(img, .@"error");
+            };
+            img.show(resource.acquire());
+            return frame.queueImageEvent(img, .load);
         }
     }
 
@@ -116,11 +185,10 @@ pub fn image(frame: *Frame, img: *Element.Html.Image, src: []const u8) !void {
         .url = resolved,
         .method = .GET,
         .origin = frame.origin,
-        .request_mode = .no_cors,
-        .credentials_mode = .include,
+        .request_mode = cors.request_mode,
+        .credentials_mode = cors.credentials_mode,
         .resource_type = .image,
         .h2_priority = priorityOf(frame, img),
-        .partial = 16 * 1024,
         .header_callback = ImageLoad.headerCallback,
         .data_callback = ImageLoad.dataCallback,
         .done_callback = ImageLoad.doneCallback,
@@ -407,7 +475,6 @@ pub fn preload(frame: *Frame, url: [:0]const u8, hint: ImagePreload.Hint) !bool 
             .link => null,
             .image => |opts| imagePriority(frame, opts),
         },
-        .partial = 16 * 1024,
         .header_callback = ImagePreload.headerCallback,
         .data_callback = ImagePreload.dataCallback,
         .done_callback = ImagePreload.doneCallback,
@@ -435,7 +502,8 @@ pub const ImagePreload = struct {
     // events.
     generation: u32,
     status: u16 = 0,
-    dimensions: ?image_dimensions.Dimensions = null,
+    // The preload's own reference: images take theirs from it.
+    resource: ?*ImageResource = null,
     state: enum { pending, loaded, failed } = .pending,
     // Images of this URL that asked while it was in flight.
     waiters: std.ArrayList(*ImageLoad) = .empty,
@@ -462,14 +530,14 @@ pub const ImagePreload = struct {
         return .proceed;
     }
 
-    fn dataCallback(transfer: *HttpClient.Transfer, prefix: []const u8) !void {
+    fn dataCallback(transfer: *HttpClient.Transfer, body: []const u8) !void {
         const self: *ImagePreload = @ptrCast(@alignCast(transfer.req.ctx));
-        self.dimensions = image_dimensions.parse(prefix);
+        self.resource = try receive(self.frame, transfer, body);
     }
 
     fn doneCallback(ctx: *anyopaque) !void {
         const self: *ImagePreload = @ptrCast(@alignCast(ctx));
-        const ok = self.status >= 200 and self.status < 300;
+        const ok = self.status >= 200 and self.status < 300 and self.resource != null;
         self.finish(if (ok) .loaded else .failed);
     }
 
@@ -502,7 +570,7 @@ pub const ImagePreload = struct {
         self.waiters = .empty;
         for (waiters) |load| {
             load.status = self.status;
-            load.dimensions = self.dimensions;
+            load.resource = if (self.resource) |r| r.acquire() else null;
             load.settle(if (state == .loaded) .load else .@"error");
         }
 
@@ -600,6 +668,14 @@ const BeaconLoad = struct {
     }
 };
 
+// The body of an image response, null when it isn't an image.
+fn receive(frame: *Frame, transfer: *HttpClient.Transfer, body: []const u8) !?*ImageResource {
+    return ImageResource.init(frame._factory.storageAllocator(), frame.page, body, .{
+        .mime = transfer.contentType() orelse "",
+        .cross_origin = isCrossOrigin(frame, transfer),
+    });
+}
+
 // One in-flight image fetch. Exactly one of done/error/shutdown runs, and each
 // releases the `_pending_loads` slot taken above.
 const ImageLoad = struct {
@@ -607,7 +683,7 @@ const ImageLoad = struct {
     image: *Element.Html.Image,
     generation: u32,
     status: u16 = 0,
-    dimensions: ?image_dimensions.Dimensions = null,
+    resource: ?*ImageResource = null,
 
     fn headerCallback(transfer: *HttpClient.Transfer) !HttpClient.Transfer.HeaderResult {
         const self: *ImageLoad = @ptrCast(@alignCast(transfer.req.ctx));
@@ -615,14 +691,21 @@ const ImageLoad = struct {
         return .proceed;
     }
 
-    fn dataCallback(transfer: *HttpClient.Transfer, prefix: []const u8) !void {
+    fn dataCallback(transfer: *HttpClient.Transfer, body: []const u8) !void {
         const self: *ImageLoad = @ptrCast(@alignCast(transfer.req.ctx));
-        self.dimensions = image_dimensions.parse(prefix);
+        const frame = self.frame;
+        const resource = (try receive(frame, transfer, body)) orelse return;
+        self.resource = resource;
+        const url = transfer.req.url;
+        if (std.mem.startsWith(u8, url, "blob:")) {
+            const entry = try frame.page.image_cache.getOrPut(frame.page.arena, std.hash.Wyhash.hash(0, url));
+            if (!entry.found_existing) entry.value_ptr.* = resource.acquire();
+        }
     }
 
     fn doneCallback(ctx: *anyopaque) !void {
         const self: *ImageLoad = @ptrCast(@alignCast(ctx));
-        const ok = self.status >= 200 and self.status < 300;
+        const ok = self.status >= 200 and self.status < 300 and self.resource != null;
         self.settle(if (ok) .load else .@"error");
     }
 
@@ -636,6 +719,7 @@ const ImageLoad = struct {
         const self: *ImageLoad = @ptrCast(@alignCast(ctx));
         const frame = self.frame;
         self.image._complete = true;
+        if (self.resource) |r| r.release();
         frame._factory.destroy(self);
 
         // Teardown or a superseding navigation. Release the slot directly:
@@ -664,15 +748,11 @@ const ImageLoad = struct {
         // A later src assignment owns the element's events now; this response
         // is only still here to give its pending-load slot back.
         const current = self.generation == img._generation;
-        if (current) {
-            img._complete = true;
-            img._broken = kind == .@"error";
-            if (kind == .load) {
-                if (self.dimensions) |dimensions| {
-                    img._natural_width = dimensions.width;
-                    img._natural_height = dimensions.height;
-                }
-            }
+        if (current and kind == .load) {
+            img.show(self.resource);
+        } else {
+            if (self.resource) |r| r.release();
+            if (current) img.showBroken();
         }
 
         // Released before anything below, because everything below can run JS

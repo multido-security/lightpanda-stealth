@@ -26,17 +26,21 @@ const lp = @import("lightpanda");
 
 const js = @import("../../js/js.zig");
 const geom = @import("geom.zig");
-const png = @import("png.zig");
 const text = @import("text.zig");
 const blur = @import("blur.zig");
 const bitmap_glyph = @import("bitmap_glyph.zig");
 const paint = @import("paint.zig");
 const raster = @import("raster.zig");
+const rectscan = @import("rectscan.zig");
 const stroker = @import("stroker.zig");
 const style_color = @import("style_color.zig");
+const image_codec = @import("image_codec.zig");
 
 const aaa = @import("aaa.zig");
+const skdash = @import("skdash.zig");
 const skgeom = @import("skgeom.zig");
+const filters = @import("filter.zig");
+const gradient = @import("gradient.zig");
 const hairline = @import("hairline.zig");
 const glyph_mask = @import("glyph_mask.zig");
 const skstroke = @import("skstroke.zig");
@@ -45,6 +49,7 @@ const Path = @import("Path.zig");
 const Path2D = @import("Path2D.zig");
 const BlinkPath = @import("blink_path.zig");
 const Surface = @import("Surface.zig");
+const SvgImage = @import("SvgImage.zig");
 const ImageData = @import("../ImageData.zig");
 const DOMMatrix = @import("../DOMMatrix.zig");
 const DOMMatrixReadOnly = @import("../DOMMatrixReadOnly.zig");
@@ -119,7 +124,7 @@ pub const TextAlign = enum { start, end, left, right, center };
 pub const TextBaseline = enum { top, hanging, middle, alphabetic, ideographic, bottom };
 pub const Direction = enum { ltr, rtl, inherit };
 pub const FontKerning = enum { auto, normal, none };
-pub const FontVariantCaps = enum { normal, @"small-caps", @"all-small-caps", @"petite-caps", @"all-petite-caps", unicase, @"titling-caps" };
+const FontVariantCaps = text.Caps;
 pub const TextRendering = enum { auto, optimizeSpeed, optimizeLegibility, geometricPrecision };
 pub const SmoothingQuality = enum { low, medium, high };
 
@@ -221,6 +226,8 @@ const Shape = union(enum) {
     /// A stroke Skia draws as a hairline: the path as Chrome built it,
     /// under the canvas matrix, each segment one pixel wide.
     hair: Hair,
+    /// A rectangle that stays one on the canvas.
+    rect: Box,
 
     const Polys = struct {
         polys: *const Polygons,
@@ -247,6 +254,15 @@ const Shape = union(enum) {
         }
     };
 
+    const Box = struct {
+        /// In device space, sorted.
+        rect: skgeom.Rect,
+        /// The width of its frame in device space, or null for a fill.
+        frame: ?skgeom.Point,
+        /// The same draw as a path, which a blurred one takes.
+        path: Sk,
+    };
+
     fn of(polys: *const Polygons, rule: FillRule, snap: bool) Shape {
         return .{ .polys = .{ .polys = polys, .rule = rule, .snap = snap } };
     }
@@ -268,6 +284,10 @@ const Shape = union(enum) {
                     b.y1 = @max(b.y1, pt.y);
                 }
                 return b;
+            },
+            .rect => |b| {
+                const o: skgeom.Point = b.frame orelse .{ .x = 0, .y = 0 };
+                return .{ .x0 = b.rect.left - o.x, .y0 = b.rect.top - o.y, .x1 = b.rect.right + o.x, .y1 = b.rect.bottom + o.y };
             },
             .hair => |h| {
                 var dev: skgeom.Builder = .{};
@@ -308,7 +328,7 @@ pub const State = struct {
     shadow_color: Color = .transparent,
     shadow_offset_x: f64 = 0,
     shadow_offset_y: f64 = 0,
-    filter: Inline(64) = .init("none"),
+    filter: Inline(255) = .init("none"),
 
     font: text.Font = .{},
     font_buf: [font_capacity]u8 = default_font.* ++ @as([font_capacity - default_font.len]u8, @splat(0)),
@@ -322,9 +342,9 @@ pub const State = struct {
     font_variant_caps: FontVariantCaps = .normal,
     text_rendering: TextRendering = .auto,
     letter_spacing: Inline(32) = .init("0px"),
-    letter_spacing_px: f64 = 0,
+    letter_gap: text.Spacing = .{},
     word_spacing: Inline(32) = .init("0px"),
-    word_spacing_px: f64 = 0,
+    word_gap: text.Spacing = .{},
     lang: Inline(32) = .init("inherit"),
     lang_overflow: ?[]const u8 = null,
 
@@ -332,6 +352,33 @@ pub const State = struct {
 
     pub fn fontString(self: *const State) []const u8 {
         return self.font_overflow orelse self.font_buf[0..self.font_len];
+    }
+
+    /// The line dash, or null for a solid line.
+    fn dashes(self: *const State) ?[]const f64 {
+        const segments = self.lineDash();
+        var total: f64 = 0;
+        for (segments) |d| total += d;
+        return if (total > 0) segments else null;
+    }
+
+    /// Skia's settings for a stroke drawn under `ctm` (null: text's own).
+    fn strokeStyle(self: *const State, ctm: ?skgeom.Matrix) skstroke.Style {
+        return .{
+            .width = @floatCast(self.line_width),
+            .miter_limit = @floatCast(self.miter_limit),
+            .cap = switch (self.line_cap) {
+                .butt => .butt,
+                .round => .round,
+                .square => .square,
+            },
+            .join = switch (self.line_join) {
+                .miter => .miter,
+                .round => .round,
+                .bevel => .bevel,
+            },
+            .res_scale = if (ctm) |m| m.strokeScale() else 1,
+        };
     }
 
     pub fn lineDash(self: *const State) []const f64 {
@@ -342,6 +389,7 @@ pub const State = struct {
 pub const Attributes = struct {
     alpha: bool = true,
     colorSpace: []const u8 = "srgb",
+    colorType: []const u8 = "unorm8",
     desynchronized: bool = false,
     willReadFrequently: bool = false,
 };
@@ -439,7 +487,7 @@ pub const PathBuilder = struct {
     pub fn arcTo(self: PathBuilder, x1: f64, y1: f64, x2: f64, y2: f64, r: f64) !void {
         if (!finite(.{ x1, y1, x2, y2, r })) return;
         if (r < 0) return error.IndexSizeError;
-        self.path.sk.markInexact();
+        if (self.sk()) |p| try p.arcTo(self.allocator, x1, y1, x2, y2, r);
         const p1: Point = .{ .x = x1, .y = y1 };
         const p2: Point = .{ .x = x2, .y = y2 };
         if (!self.path.has_subpath) {
@@ -461,7 +509,6 @@ pub const PathBuilder = struct {
 
     pub fn roundRect(self: PathBuilder, x: f64, y: f64, w: f64, h: f64, radii_: ?js.Value) !void {
         if (!finite(.{ x, y, w, h })) return;
-        self.path.sk.markInexact();
         var list: [4]Point = undefined;
         var n: usize = 1;
         list[0] = .{ .x = 0, .y = 0 };
@@ -484,6 +531,11 @@ pub const PathBuilder = struct {
             3 => .{ list[0], list[1], list[2], list[1] },
             else => .{ list[0], list[1], list[2], list[3] },
         };
+        if (self.sk()) |p| {
+            var radii: [4]skgeom.Point = undefined;
+            for (&radii, corners) |*o, c| o.* = .{ .x = BlinkPath.toFloat(c.x), .y = BlinkPath.toFloat(c.y) };
+            try p.roundRect(self.allocator, x, y, w, h, radii);
+        }
         // The path is mirrored for a negative size, so the radii follow.
         if (w < 0) {
             std.mem.swap(Point, &corners[0], &corners[1]);
@@ -524,14 +576,6 @@ pub const PathBuilder = struct {
     }
 };
 
-/// Pixels a drawImage, createPattern or createImageBitmap reads.
-pub const Snapshot = struct {
-    width: u32,
-    height: u32,
-    /// Premultiplied; empty when the source has no pixels (transparent).
-    pixels: []const u8,
-};
-
 /// The CanvasImageSource types. Pointer fields only: the bridge rejects
 /// anything else with a TypeError.
 pub const ImageSource = union(enum) {
@@ -542,40 +586,88 @@ pub const ImageSource = union(enum) {
     video: *Video,
 };
 
-/// The source's current pixels. Null when it has nothing to draw yet (an
-/// image we can't decode, a video), an error when it's unusable.
-pub fn snapshot(source: ImageSource, exec: *const Execution) !?Snapshot {
-    switch (source) {
-        .canvas => |c| {
-            const w = c.getWidth();
-            const h = c.getHeight();
-            if (w == 0 or h == 0) return error.InvalidStateError;
-            const pixels: []const u8 = if (c._cached) |cached| switch (cached) {
-                .@"2d" => |ctx| ctx._core.surface.pixels,
-                else => &.{},
-            } else &.{};
-            return .{ .width = w, .height = h, .pixels = pixels };
+/// The source's current pixels, premultiplied. Null when it has nothing to
+/// draw yet (an image still loading, a video), an error when it's unusable.
+pub fn snapshot(source: ImageSource, comptime operation: enum { drawImage, createPattern }, exec: *const Execution) !?Snapshot {
+    const arena = exec.local_arena;
+    var tainted = false;
+    var b: image_codec.Bitmap = switch (source) {
+        inline .canvas, .offscreen_canvas => |c| blk: {
+            if (c.getWidth() == 0 or c.getHeight() == 0) {
+                return exec.js.fail(error.InvalidStateError, "The image argument is " ++
+                    (if (@TypeOf(c) == *Canvas) "a canvas element" else "an OffscreenCanvas element") ++ " with a width or height of 0.", .{});
+            }
+            tainted = c.isTainted();
+            break :blk try c.contents(arena);
         },
-        .offscreen_canvas => |c| {
-            if (c._width == 0 or c._height == 0) return error.InvalidStateError;
-            const pixels: []const u8 = if (c._cached) |cached| switch (cached) {
-                .@"2d" => |ctx| ctx._core.surface.pixels,
-                .webgl, .webgl2 => &.{},
-            } else &.{};
-            return .{ .width = c._width, .height = c._height, .pixels = pixels };
+        .image_bitmap => |i| blk: {
+            if (i._closed) return exec.js.fail(error.InvalidStateError, "The image source is detached", .{});
+            tainted = i._tainted;
+            break :blk i.contents();
         },
-        .image_bitmap => |b| {
-            if (b._closed) return error.InvalidStateError;
-            return .{ .width = b._width, .height = b._height, .pixels = b._pixels };
-        },
-        .image => |img| {
-            if (img.getNaturalWidth() == 0) return null;
-            // We don't decode images: whatever the page draws stays blank.
-            exec.page.status.noteUnsupported(.canvas2d);
-            return null;
+        .image => |img| blk: {
+            if (img._broken) {
+                return exec.js.fail(error.InvalidStateError, if (operation == .drawImage)
+                    "The HTMLImageElement provided is in the 'broken' state."
+                else
+                    "Source image is in the 'broken' state.", .{});
+            }
+            if (img.getNaturalWidth() == 0 or img.getNaturalHeight() == 0) return null;
+            tainted = img.isTainted();
+            if (operation == .drawImage) if (img._resource) |r| if (r.kind == .svg) {
+                const svg = try arena.create(SvgImage);
+                svg.* = (try r.svg(arena)) orelse return null;
+                return .{ .bitmap = .{ .width = r.width, .height = r.height, .pixels = &.{} }, .tainted = tainted, .decoded = true, .svg = svg };
+            };
+            break :blk (try img.contents(exec)) orelse return null;
         },
         .video => return null,
+    };
+    if (b.width == 0 or b.height == 0) return null;
+    b.pixels = try b.as(arena, true);
+    b.premultiplied = true;
+    b.format = .rgba8;
+    return .{ .bitmap = b, .tainted = tainted, .decoded = source == .image };
+}
+
+/// Pixels a drawImage or createPattern reads.
+pub const Snapshot = struct {
+    /// Premultiplied; no pixels for a transparent source.
+    bitmap: image_codec.Bitmap,
+    tainted: bool,
+    /// An image's, opaque when none of its pixels has any transparency.
+    decoded: bool,
+    /// An SVG image, which is drawn rather than resampled.
+    svg: ?*SvgImage = null,
+
+    fn isOpaque(self: *const Snapshot) bool {
+        if (self.bitmap.is_opaque) return true;
+        if (!self.decoded or self.bitmap.pixels.len == 0) return false;
+        var i: usize = 3;
+        while (i < self.bitmap.pixels.len) : (i += 4) {
+            if (self.bitmap.pixels[i] != 255) return false;
+        }
+        return true;
     }
+
+    /// Its pixels in a canvas' color space.
+    fn pixelsIn(self: *const Snapshot, space: image_codec.ColorSpace, allocator: Allocator) ![]const u8 {
+        const b = &self.bitmap;
+        if (b.pixels.len == 0 or b.color_space == space) return b.pixels;
+        const out = try allocator.dupe(u8, b.pixels);
+        var i: usize = 0;
+        while (i < out.len) : (i += 4) out[i..][0..4].* = Surface.convertPixel(out[i..][0..4].*, b.color_space, space);
+        return out;
+    }
+};
+
+const not_an_image = "The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.";
+
+fn imageSource(value: js.Value, exec: *const Execution) !ImageSource {
+    if (value.isObject()) {
+        if (value.toZig(ImageSource)) |source| return source else |_| {}
+    }
+    return exec.js.fail(error.TypeError, not_an_image, .{});
 }
 
 pub const FillRule = raster.FillRule;
@@ -612,13 +704,28 @@ pub const Core = struct {
     attributes: Attributes = .{},
     /// Whose system colors a color string takes.
     system_colors: style_color.Scheme = .document,
+    /// See paint.Source.
+    origin: [2]i32 = .{ 0, 0 },
+    /// Pixels from another origin were drawn on it: they can't be read back.
+    tainted: bool = false,
+
+    /// The canvas' pixels, for whoever draws or encodes them.
+    pub fn bitmap(self: *const Core) image_codec.Bitmap {
+        return .{ .width = self.surface.width, .height = self.surface.height, .pixels = self.surface.pixels, .color_space = self.colorSpace(), .is_opaque = self.surface.opaque_, .format = self.surface.format };
+    }
+
+    fn colorSpace(self: *const Core) image_codec.ColorSpace {
+        return if (self.isP3()) .display_p3 else .srgb;
+    }
 
     pub fn init(allocator: Allocator, width: u32, height: u32, attributes_: Attributes) Core {
         var attributes = attributes_;
         // The string came from a JS call: keep a static copy.
         attributes.colorSpace = if (std.mem.eql(u8, attributes.colorSpace, "display-p3")) "display-p3" else "srgb";
+        attributes.colorType = if (std.mem.eql(u8, attributes.colorType, "float16")) "float16" else "unorm8";
         var surface: Surface = .{ .width = width, .height = height };
         surface.opaque_ = !attributes.alpha;
+        if (attributes.colorType[0] == 'f') surface.format = .rgba16f;
         return .{ .allocator = allocator, .surface = surface, .attributes = attributes };
     }
 
@@ -651,19 +758,20 @@ pub const Core = struct {
     }
 
     fn area(self: *const Core) raster.IntRect {
-        return .{ .x0 = 0, .y0 = 0, .x1 = @intCast(self.surface.width), .y1 = @intCast(self.surface.height) };
+        const s = &self.surface;
+        return .{ .x0 = s.x0, .y0 = s.y0, .x1 = s.x0 + @as(i32, @intCast(s.width)), .y1 = s.y0 + @as(i32, @intCast(s.height)) };
     }
 
     // State ----------------------------------------------------------------
 
-    fn save(self: *Core) !void {
+    pub fn save(self: *Core) !void {
         // Chrome caps the stack well above anything real; so do we.
         if (self.stack.items.len >= 1024 * 16) return;
         try self.stack.append(self.allocator, self.state);
         if (self.state.clip) |c| c.refs += 1;
     }
 
-    fn restore(self: *Core) !void {
+    pub fn restore(self: *Core) !void {
         const prev = self.stack.pop() orelse return;
         // Blink's PopStateStack: the path back to the canvas, then into
         // the restored transform's space.
@@ -726,7 +834,7 @@ pub const Core = struct {
         try self.followTransform(.{ .e = -@as(f64, ftx), .f = -@as(f64, fty) });
     }
 
-    fn transformBy(self: *Core, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) !void {
+    pub fn transformBy(self: *Core, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) !void {
         if (!PathBuilder.finite(.{ a, b, c, d, e, f })) return;
         const m: Transform = .{
             .a = BlinkPath.toFloat(a),
@@ -762,9 +870,13 @@ pub const Core = struct {
         try self.transformBy(a, b, c, d, e, f);
     }
 
-    fn setFont(self: *Core, value: []const u8, exec: *const Execution) !void {
+    pub fn setFont(self: *Core, value: []const u8, exec: *const Execution) !void {
+        const viewport: [2]f64 = blk: {
+            const v = exec.page.getViewport();
+            break :blk .{ @floatFromInt(v.width), @floatFromInt(v.height) };
+        };
         var w: std.Io.Writer.Allocating = .init(exec.local_arena);
-        const parsed = text.parseFont(value, 10, &w.writer) orelse return;
+        const parsed = text.parseFont(value, 10, viewport, &w.writer) orelse return;
         const serialized = w.written();
         const state = &self.state;
         if (serialized.len <= font_capacity) {
@@ -781,7 +893,7 @@ pub const Core = struct {
 
     /// Negative or non-finite segments leave the list unchanged; an odd count
     /// is repeated, per the spec.
-    fn setLineDash(self: *Core, segments: []const f64, exec: *const Execution) !void {
+    pub fn setLineDash(self: *Core, segments: []const f64, exec: *const Execution) !void {
         const state = &self.state;
         for (segments) |s| {
             if (!(s >= 0) or std.math.isInf(s)) return;
@@ -803,7 +915,11 @@ pub const Core = struct {
         const style: *Style = if (field == .fill) &self.state.fill_style else &self.state.stroke_style;
         switch (value) {
             .gradient => |g| style.* = .{ .gradient = g },
-            .pattern => |p| style.* = .{ .pattern = p },
+            .pattern => |p| {
+                style.* = .{ .pattern = p };
+                // As Blink: with the style, drawn with or not.
+                if (p._tainted) self.tainted = true;
+            },
             .color => |c| {
                 // An unparseable color keeps the current style, per the spec.
                 const parsed = style_color.parseIn(c, .black, self.system_colors) orelse return;
@@ -827,48 +943,53 @@ pub const Core = struct {
 
     // Painting -------------------------------------------------------------
 
-    fn alpha8(self: *const Core, a: f32) u8 {
-        return style_color.toByte(@floatCast(@as(f64, a) * self.state.global_alpha));
-    }
-
-    /// The paint for `style`, or null when it paints nothing (a gradient
-    /// with no stops, a degenerate one, a singular transform).
     /// Whether the bitmap holds Display P3 rather than sRGB.
     fn isP3(self: *const Core) bool {
         return std.mem.eql(u8, self.attributes.colorSpace, "display-p3");
     }
 
-    fn source(self: *const Core, style: *const Style, gradient_storage: *paint.Gradient) ?paint.Source {
+    /// A color's channels in the canvas' color space.
+    fn channels(self: *const Core, c: *const Color) [3]f32 {
+        return image_codec.ColorSpace.srgb.convert(self.colorSpace(), c.extended());
+    }
+
+    /// The paint for `style`, or null when it paints nothing (a gradient
+    /// with no stops, a degenerate one, a singular transform).
+    fn source(self: *const Core, scratch: Allocator, style: *const Style) !?paint.Source {
         const state = &self.state;
+        const alpha: f32 = @floatCast(state.global_alpha);
         switch (style.*) {
-            .color => |c| {
-                const rgb: [3]u8 = if (self.isP3()) style_color.displayP3Bytes(&c) else .{ c.r8(), c.g8(), c.b8() };
-                return .{ .solid = paint.premulColor(rgb[0], rgb[1], rgb[2], self.alpha8(c.a)) };
-            },
+            .color => |*c| return .{ .solid = .of(self.channels(c), c.a * alpha) },
             .gradient => |g| {
-                gradient_storage.* = g.gradient();
-                if (!gradient_storage.isPaintable()) return null;
-                const inverse = state.transform.invert() orelse return null;
-                return .{ .gradient = .{ .gradient = gradient_storage, .inverse = inverse, .alpha = @floatCast(state.global_alpha) } };
+                const shader = try scratch.create(gradient.Shader);
+                const ctm = if (g._local.isIdentity()) state.sk_ctm else state.sk_ctm.concat(g._local);
+                shader.* = (try gradient.Shader.init(scratch, g._kind, g.stops(), self.colorSpace(), ctm)) orelse return null;
+                shader.spread = g._spread;
+                return .{ .gradient = .{ .shader = shader, .alpha = alpha, .origin = &self.origin } };
             },
             .pattern => |p| {
                 const inverse = state.transform.multiply(p._transform).invert() orelse return null;
                 const x_repeats = p._repetition == .repeat or p._repetition == .@"repeat-x";
                 const y_repeats = p._repetition == .repeat or p._repetition == .@"repeat-y";
-                return .{ .image = .{
+                // Repeating a single row or column is clamping to it.
+                const img: paint.ImageSource = .{
                     .image = p.image(),
                     .inverse = inverse,
-                    .tile_x = if (x_repeats) .repeat else .decal,
-                    .tile_y = if (y_repeats) .repeat else .decal,
-                    .smooth = state.image_smoothing,
-                    .alpha = self.alpha8(1),
-                } };
+                    .tile_x = if (!x_repeats) .decal else if (p._width == 1) .clamp else .repeat,
+                    .tile_y = if (!y_repeats) .decal else if (p._height == 1) .clamp else .repeat,
+                    .smooth = true,
+                    .alpha = alpha,
+                };
+                // Never bicubic.
+                const q = self.quality();
+                return .{ .image = try img.withQuality(scratch, if (q == .high) .medium else q, .legacy) };
             },
         }
     }
 
     fn noteEffects(self: *const Core, exec: *const Execution) void {
-        if (parseFilter(self.state.filter.get()) == .unsupported) {
+        // Nothing resolves a url() filter.
+        if (std.ascii.findIgnoreCase(self.state.filter.get(), "url(") != null) {
             exec.page.status.noteUnsupported(.canvas2d);
         }
     }
@@ -879,24 +1000,190 @@ pub const Core = struct {
         return state.shadow_color.a > 0 and (state.shadow_blur > 0 or state.shadow_offset_x != 0 or state.shadow_offset_y != 0);
     }
 
-    /// Paints `src` through `polys`, after its shadow.
+    /// One draw call.
+    const Draw = union(enum) {
+        shape: struct {
+            shape: Shape,
+            src: ?paint.Source,
+            /// What the shadow is cast by, when not quite the same.
+            shadow: ?Shape = null,
+            /// An image that isn't opaque.
+            translucent: bool = false,
+        },
+        text: Text,
+
+        const Text = struct {
+            run: *const text.Run,
+            device: skgeom.Matrix,
+            origin: skgeom.Point,
+            frame: ?skstroke.Style,
+            src: ?paint.Source,
+            /// The gamma correction for the paint's luminance.
+            lut: *const [256]u8,
+        };
+    };
+
     fn paintPolygons(self: *Core, scratch: Allocator, shape: Shape, src: ?paint.Source) !void {
-        if (src) |*s| {
-            if (self.hasShadow()) try self.drawShadow(scratch, shape, s);
-            switch (parseFilter(self.state.filter.get())) {
-                .color => |*f| return self.drawFiltered(scratch, shape, s, f),
-                .none, .unsupported => {},
+        try self.paintDraw(scratch, &.{ .shape = .{ .shape = shape, .src = src } });
+    }
+
+    /// Draws, after the shadow, as Blink's DrawInternal does: straight onto
+    /// the bitmap, or, through a filter or with an operation that reaches
+    /// past the draw, each as a layer composited over the whole canvas
+    /// (CompositedDraw).
+    fn paintDraw(self: *Core, scratch: Allocator, draw: *const Draw) !void {
+        if (self.surface.ensure(self.allocator) == null) return;
+        const op = self.state.op;
+        const paints = switch (draw.*) {
+            inline else => |*d| d.src != null,
+        };
+        if (op == .copy) self.clearClip();
+        // A copy leaves only the shape.
+        const has_shadow = paints and op != .copy and self.hasShadow();
+        const stages = try self.filterStages(scratch);
+        // An image's shadow follows its alpha: a drop shadow filter.
+        const by_alpha = has_shadow and draw.* == .shape and draw.shape.translucent;
+        if (stages.len == 0 and !by_alpha) {
+            const passes = [2]bool{ true, false };
+            for (passes[if (has_shadow) 0 else 1..]) |is_shadow| {
+                // With a shadow, nearly any operation takes layers.
+                if (op.isUnbounded() or (has_shadow and op != .@"source-over" and op != .@"source-atop")) {
+                    try self.layerPass(scratch, draw, is_shadow, &.{});
+                } else {
+                    try self.paintPass(scratch, draw, is_shadow);
+                }
             }
+            return;
         }
-        try self.drawPolygons(scratch, shape, src);
+        if (has_shadow) try self.shadowPass(scratch, draw, stages);
+        try self.layerPass(scratch, draw, false, stages);
+    }
+
+    /// The shadow alone, as a filter after `stages`.
+    fn shadowPass(self: *Core, scratch: Allocator, draw: *const Draw, stages: []const filters.Stage) !void {
+        const state = &self.state;
+        const rgb = self.channels(&state.shadow_color);
+        const all = try scratch.alloc(filters.Stage, stages.len + 1);
+        @memcpy(all[0..stages.len], stages);
+        all[stages.len] = .{ .drop_shadow = .{
+            .dx = @floatCast(state.shadow_offset_x),
+            .dy = @floatCast(state.shadow_offset_y),
+            .sigma = @floatCast(state.shadow_blur * 0.5),
+            .color = .{ rgb[0], rgb[1], rgb[2], state.shadow_color.a },
+            .only = true,
+        } };
+        try self.layerPass(scratch, draw, false, all);
+    }
+
+    /// One of a draw's passes on a layer of its own, filtered, then
+    /// composited over the canvas through the clip.
+    fn layerPass(self: *Core, scratch: Allocator, draw: *const Draw, is_shadow: bool, stages: []const filters.Stage) !void {
+        const saved = self.surface;
+        const clip_ = self.state.clip;
+        const op = self.state.op;
+        const reach = filters.reach(stages);
+        const wide = @as(f64, @floatFromInt(saved.width)) + 2 * reach;
+        const high = @as(f64, @floatFromInt(saved.height)) + 2 * reach;
+        const margin: u32 = if (wide * high <= max_shadow_pixels) @intFromFloat(reach) else 0;
+        var layer: Surface = .{
+            .width = saved.width + 2 * margin,
+            .height = saved.height + 2 * margin,
+            .x0 = -@as(i32, @intCast(margin)),
+            .y0 = -@as(i32, @intCast(margin)),
+            .format = if (stages.len > 0) .rgba8 else saved.format,
+        };
+        layer.pixels = try scratch.alloc(u8, @as(usize, layer.width) * layer.height * layer.format.bytes());
+        @memset(layer.pixels, 0);
+        {
+            self.surface = layer;
+            self.origin = filters.layerOrigin(stages);
+            defer self.origin = .{ 0, 0 };
+            self.state.op = .@"source-over";
+            self.state.clip = null;
+            defer {
+                self.surface = saved;
+                self.state.op = op;
+                self.state.clip = clip_;
+            }
+            try self.paintPass(scratch, draw, is_shadow);
+        }
+        const filtered = try filters.run(scratch, stages, layer.pixels, layer.width, layer.height);
+        layer.pixels = filtered.pixels;
+        // A tint after other filters is left to the final composite.
+        const sprite = filtered.tint == null or stages.len == 1;
+        const floats = try scratch.alloc([4]f32, if (filtered.pending.len > 0) saved.width else 0);
+        for (0..saved.height) |y| {
+            const step = layer.format.bytes();
+            const row = layer.row(y + margin)[margin * step ..][0 .. saved.width * step];
+            if (filtered.pending.len > 0) {
+                for (floats, 0..) |*f, x| f.* = filtered.shade(row[x * 4 ..][0..4]);
+                paint.compositeFloats(self.surface.row(y), saved.format, floats, self.clipRow(y), op, saved.opaque_);
+                continue;
+            }
+            if (filtered.tint) |*color| {
+                for (0..saved.width) |x| color.tint(row[x * 4 ..][0..4]);
+            }
+            paint.compositeLayerSpan(self.surface.row(y), saved.format, row, layer.format, self.clipRow(y), op, sprite, saved.opaque_);
+        }
+    }
+
+    /// The current filter's stages, none when it has nothing to draw.
+    fn filterStages(self: *Core, scratch: Allocator) ![]const filters.Stage {
+        const value = self.state.filter.get();
+        if (std.mem.eql(u8, value, "none")) return &.{};
+        const stages = filters.parse(scratch, value, self.state.font.size) catch |err| switch (err) {
+            error.Invalid => return &.{},
+            else => |e| return e,
+        };
+        var draws = false;
+        for (stages) |s| switch (s) {
+            .reference => {},
+            // The current color could give a visited link away.
+            .drop_shadow => |d| {
+                if (d.current_color) self.tainted = true;
+                draws = true;
+            },
+            else => draws = true,
+        };
+        return if (draws) stages else &.{};
+    }
+
+    fn paintPass(self: *Core, scratch: Allocator, draw: *const Draw, is_shadow: bool) !void {
+        switch (draw.*) {
+            .shape => |*d| {
+                const src = &(d.src orelse return);
+                if (is_shadow) try self.drawShadow(scratch, d.shadow orelse d.shape, src) else try self.drawPolygons(scratch, d.shape, src);
+            },
+            .text => |*t| {
+                const src = &(t.src orelse return);
+                if (is_shadow) try self.glyphShadow(scratch, t, src) else {
+                    var sink = try self.sinkFor(scratch, src);
+                    try self.blitGlyphs(scratch, t, t.device, .{ .gamma = t.lut }, &sink);
+                }
+                try self.drawColorGlyphs(scratch, t, src, is_shadow);
+            },
+        }
+    }
+
+    fn clipRow(self: *const Core, y: usize) ?[]const u8 {
+        const c = self.state.clip orelse return null;
+        const width: usize = self.surface.width;
+        return c.mask[y * width ..][0..width];
+    }
+
+    /// SkCanvas::clear under the clip.
+    fn clearClip(self: *Core) void {
+        for (0..self.surface.height) |y| {
+            paint.clearSpan(self.surface.row(y), self.surface.format, self.clipRow(y), self.surface.opaque_);
+        }
     }
 
     /// Skia's legacy blitter for a draw, which Chrome's software canvas
     /// takes for a solid sRGB color under source-over.
     fn legacyBlitter(self: *const Core, op: paint.Op, src: *const paint.Source) ?paint.Legacy {
-        if (op != .@"source-over" or self.isP3()) return null;
+        if (op != .@"source-over" or self.isP3() or self.surface.format != .rgba8) return null;
         return switch (src.*) {
-            .solid => |c| paint.Legacy.init(c),
+            .solid => |*c| if (c.isInGamut()) paint.Legacy.init(c.pm) else null,
             else => null,
         };
     }
@@ -915,47 +1202,41 @@ pub const Core = struct {
             .hair => |h| {
                 var dev: skgeom.Builder = .{};
                 const path = (try h.device(scratch, h.ctm, &dev)) orelse return;
-                var bounds: hairline.IRect = .{ .left = within.x0, .top = within.y0, .right = within.x1, .bottom = within.y1 };
-                var is_rect = true;
-                if (clipped) {
-                    if (self.state.clip) |c| {
-                        const b = c.bounds;
-                        bounds = .{
-                            .left = @max(bounds.left, b.left),
-                            .top = @max(bounds.top, b.top),
-                            .right = @min(bounds.right, b.right),
-                            .bottom = @min(bounds.bottom, b.bottom),
-                        };
-                        is_rect = !c.soft;
-                    }
-                }
+                const b, const soft = self.clipBounds(within, clipped);
+                const bounds: hairline.IRect = .{ .left = b.left, .top = b.top, .right = b.right, .bottom = b.bottom };
                 const T = @typeInfo(@TypeOf(sink)).pointer.child;
                 if (comptime @hasDecl(T, "blitAntiV2")) {
-                    hairline.drawPath(path, h.cap, bounds, is_rect, sink);
+                    hairline.drawPath(path, h.cap, bounds, !soft, sink);
                 } else {
                     var cov = aaa.coverage(sink);
-                    hairline.drawPath(path, h.cap, bounds, is_rect, &cov);
+                    hairline.drawPath(path, h.cap, bounds, !soft, &cov);
+                }
+            },
+            .rect => |r| {
+                const bounds = self.clipBounds(within, clipped)[0];
+                if (bounds.isEmpty()) return;
+                const T = @typeInfo(@TypeOf(sink)).pointer.child;
+                if (comptime @hasDecl(T, "blitAntiV2")) {
+                    if (r.frame) |f| rectscan.frame(r.rect, f, bounds, sink) else rectscan.fill(r.rect, bounds, sink);
+                } else {
+                    var cov = aaa.coverage(sink);
+                    if (r.frame) |f| rectscan.frame(r.rect, f, bounds, &cov) else rectscan.fill(r.rect, bounds, &cov);
                 }
             },
         }
     }
 
+    /// What a draw's blits are kept within, and whether an anti-aliased
+    /// clip is behind that.
+    fn clipBounds(self: *const Core, within: raster.IntRect, clipped: bool) struct { aaa.IRect, bool } {
+        const area_: aaa.IRect = .{ .left = within.x0, .top = within.y0, .right = within.x1, .bottom = within.y1 };
+        const c = (if (clipped) self.state.clip else null) orelse return .{ area_, false };
+        return .{ area_.intersect(c.bounds) orelse .{ .left = 0, .top = 0, .right = 0, .bottom = 0 }, c.soft };
+    }
+
     fn fillDevice(self: *const Core, scratch: Allocator, dev: skgeom.Path, convex: bool, s: Shape.Sk, within: raster.IntRect, clipped: bool, sink: anytype) !void {
-        var bounds: aaa.IRect = .{ .left = within.x0, .top = within.y0, .right = within.x1, .bottom = within.y1 };
-        var force_rle = false;
-        if (clipped) {
-            if (self.state.clip) |c| {
-                const b = c.bounds;
-                bounds = .{
-                    .left = @max(bounds.left, b.left),
-                    .top = @max(bounds.top, b.top),
-                    .right = @min(bounds.right, b.right),
-                    .bottom = @min(bounds.bottom, b.bottom),
-                };
-                if (bounds.left >= bounds.right or bounds.top >= bounds.bottom) return;
-                force_rle = c.soft;
-            }
-        }
+        const bounds, const force_rle = self.clipBounds(within, clipped);
+        if (bounds.isEmpty()) return;
         // A lone arc is drawn with drawArc or drawOval, which take no fill
         // rule.
         const fill_type: aaa.FillType = if (s.path.lone_arc != null or s.rule == .nonzero) .winding else .even_odd;
@@ -968,87 +1249,6 @@ pub const Core = struct {
         }
     }
 
-    /// A draw through a color filter, the way Skia applies one: the draw
-    /// into a transparent layer (8 bits), the filter run on the layer's
-    /// pixels, then the layer composited with the operation and clip.
-    fn drawFiltered(self: *Core, scratch: Allocator, shape: Shape, src: *const paint.Source, filter: *const ColorFilter) !void {
-        if (self.surface.ensure(self.allocator) == null) return;
-        const width: usize = self.surface.width;
-        const height: usize = self.surface.height;
-        const op = self.state.op;
-        const clip_state = self.state.clip;
-        // The layer covers the draw's bounds (the whole canvas for an
-        // operation that reaches past them).
-        var rect = self.area();
-        if (!op.isUnbounded()) {
-            const b = (try shape.bounds(scratch)) orelse return;
-            if (!(b.x1 > 0 and b.y1 > 0 and b.x0 < @as(f64, @floatFromInt(width)) and b.y0 < @as(f64, @floatFromInt(height)))) return;
-            rect = .{
-                .x0 = @intFromFloat(@max(0, @floor(b.x0))),
-                .y0 = @intFromFloat(@max(0, @floor(b.y0))),
-                .x1 = @intFromFloat(@min(@as(f64, @floatFromInt(width)), @ceil(b.x1))),
-                .y1 = @intFromFloat(@min(@as(f64, @floatFromInt(height)), @ceil(b.y1))),
-            };
-            if (rect.x1 <= rect.x0 or rect.y1 <= rect.y0) return;
-        }
-        const lw: usize = @intCast(rect.x1 - rect.x0);
-        const lh: usize = @intCast(rect.y1 - rect.y0);
-        const coverage = try scratch.alloc(u8, lw * lh);
-        @memset(coverage, 0);
-        var sink: OffsetMaskSink = .{ .mask = coverage, .width = lw, .x0 = rect.x0, .y0 = rect.y0 };
-        try self.rasterize(scratch, shape, rect, false, &sink);
-
-        // The layer, in canvas coordinates (rows outside it stay empty).
-        const layer = try scratch.alloc(u8, width * height * 4);
-        for (0..lh) |ly| {
-            const y = @as(usize, @intCast(rect.y0)) + ly;
-            const row = layer[(y * width + @as(usize, @intCast(rect.x0))) * 4 ..][0 .. lw * 4];
-            for (coverage[ly * lw ..][0..lw], 0..) |c, lx| {
-                const px = row[lx * 4 ..][0..4];
-                if (c == 0) {
-                    px.* = .{ 0, 0, 0, 0 };
-                    continue;
-                }
-                const x: i32 = rect.x0 + @as(i32, @intCast(lx));
-                px.* = filter.apply(paint.layerPixel(src, x, @intCast(y), c));
-            }
-        }
-        const layer_src: paint.Source = .{ .image = .{
-            .image = .{ .width = @intCast(width), .height = @intCast(height), .pixels = layer },
-            .inverse = .{},
-            .tile_x = .decal,
-            .tile_y = .decal,
-            .smooth = false,
-            .alpha = 255,
-        } };
-        const row_cov = try scratch.alloc(u8, width);
-        for (0..height) |y| {
-            const yi: i32 = @intCast(y);
-            const clip_row: ?[]const u8 = if (clip_state) |cl| cl.mask[y * width ..][0..width] else null;
-            const in_layer = yi >= rect.y0 and yi < rect.y1;
-            if (op.isUnbounded()) {
-                // Outside the layer it is transparent.
-                if (!in_layer) {
-                    @memset(row_cov, 0);
-                    paint.compositeLayerSpan(self.surface.row(y), yi, 0, row_cov, clip_row, null, op, self.surface.opaque_);
-                    continue;
-                }
-                const lrow = coverage[@as(usize, @intCast(yi - rect.y0)) * lw ..][0..lw];
-                for (row_cov, lrow) |*cv, c| cv.* = if (c != 0) 255 else 0;
-                paint.compositeLayerSpan(self.surface.row(y), yi, 0, row_cov, clip_row, &layer_src, op, self.surface.opaque_);
-                continue;
-            }
-            if (!in_layer) continue;
-            const x0: usize = @intCast(rect.x0);
-            const lrow = coverage[@as(usize, @intCast(yi - rect.y0)) * lw ..][0..lw];
-            const span = row_cov[x0..][0..lw];
-            for (span, lrow, 0..) |*cv, c, i| {
-                cv.* = if (c == 0) 0 else if (clip_row) |cl| cl[x0 + i] else 255;
-            }
-            paint.compositeSpan(self.surface.row(y)[x0 * 4 ..][0 .. lw * 4], yi, @intCast(x0), span, &layer_src, op, self.surface.opaque_);
-        }
-    }
-
     /// The shadow as Chrome's software canvas draws it (a draw looper): the
     /// same draw moved by the offset (in device space, whatever the
     /// transform), its coverage blurred with sigma = blur / 2 (Skia's mask
@@ -1056,11 +1256,16 @@ pub const Core = struct {
     /// current operation and clip.
     fn drawShadow(self: *Core, scratch: Allocator, shape: Shape, src: *const paint.Source) !void {
         const state = &self.state;
-        if (self.surface.ensure(self.allocator) == null) return;
         const width: usize = self.surface.width;
         const height: usize = self.surface.height;
         // Skia's sigma is a float.
         const sigma: f32 = @floatCast(state.shadow_blur * 0.5);
+        if (sigma == 0 and src.* == .solid) {
+            if (moved(shape, @floatCast(state.shadow_offset_x), @floatCast(state.shadow_offset_y))) |s| {
+                return self.drawPolygons(scratch, s, &self.shadowPaint(src).src);
+            }
+        }
+        if (try self.rectShadow(scratch, shape, src, sigma)) return;
         const plan = blur.Plan.init(sigma);
         // What lies within the blur's reach of the canvas counts.
         const margin: usize = plan.border();
@@ -1074,84 +1279,179 @@ pub const Core = struct {
         const mask_area: raster.IntRect = .{ .x0 = -m, .y0 = -m, .x1 = @intCast(width + margin), .y1 = @intCast(height + margin) };
         switch (shape) {
             .polys => |p| {
-                var moved: Polygons = .{};
-                try moved.points.appendSlice(scratch, p.polys.points.items);
-                try moved.contours.appendSlice(scratch, p.polys.contours.items);
-                moved.transform(.translate(state.shadow_offset_x, state.shadow_offset_y));
+                var shifted: Polygons = .{};
+                try shifted.points.appendSlice(scratch, p.polys.points.items);
+                try shifted.contours.appendSlice(scratch, p.polys.contours.items);
+                shifted.transform(.translate(state.shadow_offset_x, state.shadow_offset_y));
                 var sink: OffsetMaskSink = .{ .mask = mask, .width = mw, .x0 = -m, .y0 = -m };
-                try raster.fill(scratch, &moved, p.rule, mask_area, p.snap, &sink);
+                try raster.fill(scratch, &shifted, p.rule, mask_area, p.snap, &sink);
             },
             .sk => |s| try self.shadowMask(scratch, s, margin, mask_area, mask, mw),
+            .rect => |r| try self.shadowMask(scratch, r.path, margin, mask_area, mask, mw),
             .hair => |h| try self.hairShadowMask(scratch, h, margin, mask_area, mask, mw),
         }
         try plan.blur(scratch, mask, mw, mh);
 
-        // The shadow's color: the shadow color filtered by the source's
-        // alpha (a solid one's folded in, the others' per pixel).
-        const c = &state.shadow_color;
-        const rgb: [3]u8 = if (self.isP3()) style_color.displayP3Bytes(c) else .{ c.r8(), c.g8(), c.b8() };
-        const solid_alpha: ?u8 = switch (src.*) {
-            .solid => |v| v[3],
-            else => null,
-        };
-        const alpha: f32 = c.a * (if (solid_alpha) |a| @as(f32, @floatFromInt(a)) / 255 else 1);
-        const shadow_src: paint.Source = .{ .solid = paint.premulColor(rgb[0], rgb[1], rgb[2], style_color.toByte(alpha)) };
-
         const op = state.op;
-        const clip_state = state.clip;
-        // A solid color's shadow (the color filter folded into the paint's
-        // color) goes through Skia's legacy blitter, as an A8 mask.
-        const legacy: ?paint.Legacy = if (solid_alpha != null) self.legacyBlitter(op, &shadow_src) else null;
-        // A gradient's shadow stays in the raster pipeline, dithered.
-        const gradient_color: ?[4]f32 = if (src.* == .gradient and !op.isUnbounded() and !self.isP3()) .{
-            @as(f32, @floatFromInt(rgb[0])) / 255 * c.a,
-            @as(f32, @floatFromInt(rgb[1])) / 255 * c.a,
-            @as(f32, @floatFromInt(rgb[2])) / 255 * c.a,
-            c.a,
-        } else null;
+        const shadow = self.shadowPaint(src);
         const row_cov = try scratch.alloc(u8, width);
+        const format = self.surface.format;
         for (0..height) |y| {
             const yi: i32 = @intCast(y);
             @memcpy(row_cov, mask[(y + margin) * mw + margin ..][0..width]);
-            if (gradient_color) |gc| {
-                if (clip_state) |cl| {
-                    for (row_cov, cl.mask[y * width ..][0..width]) |*cv, mv| cv.* = paint.mulDiv255Round(cv.*, mv);
-                }
-                const row = self.surface.row(y);
-                paint.gradientShadowSpan(row, yi, 0, row_cov, src, gc, state.shadow_offset_x, state.shadow_offset_y, op);
-                if (self.surface.opaque_) {
-                    var i: usize = 3;
-                    while (i < row.len) : (i += 4) row[i] = 255;
-                }
-                continue;
-            }
-            if (solid_alpha == null) {
-                const py = @as(f64, @floatFromInt(y)) + 0.5 - state.shadow_offset_y;
-                for (row_cov, 0..) |*cv, x| {
-                    if (cv.* == 0) continue;
-                    const px = @as(f64, @floatFromInt(x)) + 0.5 - state.shadow_offset_x;
-                    cv.* = paint.mulDiv255Round(cv.*, paint.sampleAlpha(src, px, py, @intCast(x), yi));
-                }
-            }
-            const clip_row: ?[]const u8 = if (clip_state) |cl| cl.mask[y * width ..][0..width] else null;
-            if (op.isUnbounded()) {
-                paint.compositeLayerSpan(self.surface.row(y), yi, 0, row_cov, clip_row, &shadow_src, op, self.surface.opaque_);
-                continue;
-            }
-            if (clip_row) |cl| {
-                for (row_cov, cl) |*cv, mv| cv.* = paint.mulDiv255Round(cv.*, mv);
-            }
-            if (legacy) |l| {
-                const row = self.surface.row(y);
-                l.maskRow(row, row_cov);
-                if (self.surface.opaque_) {
-                    var i: usize = 3;
-                    while (i < row.len) : (i += 4) row[i] = 255;
-                }
-                continue;
-            }
-            paint.compositeSpan(self.surface.row(y), yi, 0, row_cov, &shadow_src, op, self.surface.opaque_);
+            shadow.blend(self, src, self.surface.row(y), format, 0, yi, row_cov, op, .mask);
         }
+    }
+
+    /// A Skia-built shape, under the canvas matrix moved by a shadow's
+    /// offset.
+    fn moved(shape: Shape, dx: f32, dy: f32) ?Shape {
+        const move = BlinkPath.CanvasMatrix.postTranslate;
+        switch (shape) {
+            .polys => return null,
+            .sk => |s| return .{ .sk = .{ .path = s.path, .ctm = move(s.ctm, dx, dy), .rule = s.rule } },
+            .hair => |h| return .{ .hair = .{ .path = h.path, .ctm = move(h.ctm, dx, dy), .cap = h.cap } },
+            .rect => |r| {
+                const path: Shape.Sk = .{ .path = r.path.path, .ctm = move(r.path.ctm, dx, dy), .rule = r.path.rule };
+                const b = r.rect;
+                return .{ .rect = .{ .rect = .{ .left = b.left + dx, .top = b.top + dy, .right = b.right + dx, .bottom = b.bottom + dy }, .frame = r.frame, .path = path } };
+            },
+        }
+    }
+
+    /// The shadow of a rectangle with room for its blurred edges, which Skia
+    /// works out from the blur's profile and stretches (filterRectsToNine):
+    /// corners and sides are blitted as masks, the rest as runs. False for
+    /// any other shape.
+    fn rectShadow(self: *Core, scratch: Allocator, shape: Shape, src: *const paint.Source, sigma: f32) !bool {
+        const profile = blur.Rect.init(sigma) orelse return false;
+        const sk = switch (shape) {
+            .sk => |s| s,
+            .rect => |r| r.path,
+            else => return false,
+        };
+        const state = &self.state;
+        var dev: skgeom.Builder = .{};
+        _ = (try sk.path.devicePath(scratch, BlinkPath.CanvasMatrix.postTranslate(sk.ctm, @floatCast(state.shadow_offset_x), @floatCast(state.shadow_offset_y)), &dev)) orelse return false;
+        const rect = dev.path().asRect() orelse return false;
+        inline for (.{ rect.left, rect.top, rect.right, rect.bottom }) |v| {
+            if (!(@abs(v) <= 32767)) return false;
+        }
+        const pad: f32 = @floatFromInt(profile.pad());
+        const left = floorToInt(rect.left - pad + 0.5);
+        const top = floorToInt(rect.top - pad + 0.5);
+        const w = floorToInt(rect.right + pad + 0.5) - left;
+        const h = floorToInt(rect.bottom + pad + 0.5) - top;
+        const sw = ceilToInt(rect.right) - floorToInt(rect.left);
+        const sh = ceilToInt(rect.bottom) - floorToInt(rect.top);
+        // The corners' sizes: this and two more left and above.
+        const gx = w - sw;
+        const gy = h - sh;
+        if (sw < gx + 3 or sh < gy + 3) return false;
+        // What the smallest such rectangle leaves out of the middle.
+        const cut_x = sw - (gx + 3);
+        const cut_y = sh - (gy + 3);
+        if (rect.width() - @as(f32, @floatFromInt(cut_x)) < 2 or rect.height() - @as(f32, @floatFromInt(cut_y)) < 2) return false;
+        const squeezed = struct {
+            fn f(at: i32, center: i32, cut: i32) i32 {
+                return if (at <= center) at else @max(center, at - cut);
+            }
+        }.f;
+
+        const width: i32 = @intCast(self.surface.width);
+        const height: i32 = @intCast(self.surface.height);
+        const shadow = self.shadowPaint(src);
+        const cov = try scratch.alloc(u8, self.surface.width);
+        const format = self.surface.format;
+        const step = format.bytes();
+        var y = @max(top, 0);
+        while (y < @min(top + h, height)) : (y += 1) {
+            const vertical = profile.at(squeezed(y - top, gy + 2, cut_y), h - cut_y);
+            const inner = y - top >= gy + 2 and y - top < h - gy;
+            const spans = [3]struct { i32, i32, ShadowPaint.Blit }{
+                .{ left, left + gx + 2, .mask },
+                .{ left + gx + 2, left + w - gx, if (inner) .full else .run },
+                .{ left + w - gx, left + w, .mask },
+            };
+            for (spans) |span| {
+                const x0 = @max(span[0], 0);
+                const x1 = @min(span[1], width);
+                if (x0 >= x1) continue;
+                const ux: usize = @intCast(x0);
+                const out = cov[0..@intCast(x1 - x0)];
+                for (out, 0..) |*c, i| c.* = paint.mulDiv255Round(profile.at(squeezed(x0 - left + @as(i32, @intCast(i)), gx + 2, cut_x), w - cut_x), vertical);
+                const px = self.surface.row(@intCast(y))[ux * step ..][0 .. out.len * step];
+                shadow.blend(self, src, px, format, ux, y, out, state.op, span[2]);
+            }
+        }
+        return true;
+    }
+
+    /// What a shadow is painted with: the shadow color filtered by the
+    /// source's alpha (a solid one's folded in, the others' per pixel).
+    const ShadowPaint = struct {
+        src: paint.Source,
+        /// A solid color's shadow (the color filter folded into the paint's
+        /// color) goes through Skia's legacy blitter, as an A8 mask.
+        legacy: ?paint.Legacy,
+        /// A gradient's shadow stays in the raster pipeline, dithered: the
+        /// shadow color, premultiplied.
+        gradient_color: ?[4]f32,
+
+        /// The blitter call a row stands for.
+        const Blit = enum { mask, run, full };
+
+        /// A row of the shadow's coverage onto `px`, whose first pixel is
+        /// (x, y).
+        fn blend(self: *const ShadowPaint, core: *const Core, of: *const paint.Source, px: []u8, format: paint.Format, x: usize, y: i32, cov: []u8, op: paint.Op, blit: Blit) void {
+            const state = &core.state;
+            const x0: i32 = @intCast(x);
+            const clip_row = if (core.clipRow(@intCast(y))) |cl| cl[x..][0..cov.len] else null;
+            if (clip_row) |cl| {
+                for (cov, cl) |*cv, mv| cv.* = paint.mulDiv255Round(cv.*, mv);
+            }
+            if (self.gradient_color) |gc| {
+                paint.gradientShadowSpan(px, format, y, x0, cov, of, gc, @floatCast(state.shadow_offset_x), @floatCast(state.shadow_offset_y), op);
+                if (core.surface.opaque_) format.makeOpaque(px);
+                return;
+            }
+            if (of.* == .image) {
+                const py = @as(f64, @floatFromInt(y)) + 0.5 - state.shadow_offset_y;
+                const step = format.bytes();
+                for (cov, 0..) |*cv, i| {
+                    if (cv.* == 0) continue;
+                    const xi = x0 + @as(i32, @intCast(i));
+                    const sx = @as(f64, @floatFromInt(xi)) + 0.5 - state.shadow_offset_x;
+                    var s: [4]u8 = .{ 0, 0, 0, paint.sampleAlpha(of, sx, py, xi, y) };
+                    self.src.solid.tint(&s);
+                    paint.compositeLayerSpan(px[i * step ..][0..step], format, &s, .rgba8, cv[0..1], op, false, core.surface.opaque_);
+                }
+                return;
+            }
+            if (self.legacy) |l| {
+                if (blit == .full and clip_row == null) {
+                    l.full(px);
+                } else if (blit == .mask) {
+                    l.maskRow(px, cov);
+                } else {
+                    for (cov, 0..) |a, i| l.antiRun(px[i * 4 ..][0..4], a);
+                }
+                if (core.surface.opaque_) format.makeOpaque(px);
+                return;
+            }
+            paint.compositeSpan(px, format, y, x0, cov, &self.src, op, core.surface.opaque_);
+        }
+    };
+
+    fn shadowPaint(self: *const Core, src: *const paint.Source) ShadowPaint {
+        const c = &self.state.shadow_color;
+        const rgb = self.channels(c);
+        const solid = src.* == .solid;
+        const alpha: f32 = c.a * (if (solid) @as(f32, @floatFromInt(src.solid.pm[3])) / 255 else 1);
+        var out: ShadowPaint = .{ .src = .{ .solid = .of(rgb, alpha) }, .legacy = null, .gradient_color = null };
+        if (solid) out.legacy = self.legacyBlitter(self.state.op, &out.src);
+        if (src.* == .gradient) out.gradient_color = .{ rgb[0] * c.a, rgb[1] * c.a, rgb[2] * c.a, c.a };
+        return out;
     }
 
     /// A shadow's coverage for a Skia-built path, made as Skia makes it
@@ -1241,43 +1541,30 @@ pub const Core = struct {
         hairline.drawPath(dev.path(), h.cap, .{ .left = 0, .top = 0, .right = mb.right - mb.left, .bottom = mb.bottom - mb.top }, true, &cov);
     }
 
-    /// Composites `src` (null: transparent) through the coverage of
-    /// `polys` (device space) onto the bitmap.
-    fn drawPolygons(self: *Core, scratch: Allocator, shape: Shape, src: ?paint.Source) !void {
-        const pixels = self.surface.ensure(self.allocator) orelse return;
-        _ = pixels;
-        const op = self.state.op;
-        const width = self.surface.width;
+    /// The blitter for `src` with the current operation and clip.
+    fn sinkFor(self: *Core, scratch: Allocator, src: *const paint.Source) !BoundedSink {
         const clip_state = self.state.clip;
-        if (!op.isUnbounded()) {
-            const s = src orelse return;
-            var sink: BoundedSink = .{
-                .surface = &self.surface,
-                .src = &s,
-                .op = op,
-                .clip = if (clip_state) |c| c.mask else null,
-                .buf = try scratch.alloc(u8, width),
-                .legacy = self.legacyBlitter(op, &s),
-                .soft = if (clip_state) |c| c.soft else false,
-            };
-            return self.rasterize(scratch, shape, self.area(), true, &sink);
-        }
-        const coverage = try scratch.alloc(u8, @as(usize, width) * self.surface.height);
-        @memset(coverage, 0);
-        var sink: MaskSink = .{ .mask = coverage, .width = width };
-        try self.rasterize(scratch, shape, self.area(), false, &sink);
-        const src_ptr: ?*const paint.Source = if (src) |*s| s else null;
-        for (0..self.surface.height) |y| {
-            const row = coverage[y * width ..][0..width];
-            const clip_row: ?[]const u8 = if (clip_state) |c| c.mask[y * width ..][0..width] else null;
-            paint.compositeLayerSpan(self.surface.row(y), @intCast(y), 0, row, clip_row, src_ptr, op, self.surface.opaque_);
-        }
+        const op = self.state.op;
+        return .{
+            .surface = &self.surface,
+            .src = src,
+            .op = op,
+            .clip = if (clip_state) |c| c.mask else null,
+            .buf = try scratch.alloc(u8, self.surface.width),
+            .legacy = self.legacyBlitter(op, src),
+            .soft = if (clip_state) |c| c.soft else false,
+        };
+    }
+
+    /// Composites `src` through a shape's coverage onto the bitmap.
+    fn drawPolygons(self: *Core, scratch: Allocator, shape: Shape, src: *const paint.Source) !void {
+        var sink = try self.sinkFor(scratch, src);
+        try self.rasterize(scratch, shape, self.area(), true, &sink);
     }
 
     fn fillWith(self: *Core, scratch: Allocator, shape: Shape, style: *const Style, exec: *const Execution) !void {
         self.noteEffects(exec);
-        var storage: paint.Gradient = undefined;
-        try self.paintPolygons(scratch, shape, self.source(style, &storage));
+        try self.paintPolygons(scratch, shape, try self.source(scratch, style));
     }
 
     /// Strokes polygons in user space with the current line style, then
@@ -1338,53 +1625,128 @@ pub const Core = struct {
         return polys;
     }
 
-    fn rectPolygons(self: *const Core, scratch: Allocator, x: f64, y: f64, w: f64, h: f64) !Polygons {
-        var path: Path = .{};
-        try path.rect(scratch, self.state.transform, x, y, w, h);
-        var polys: Polygons = .{};
-        try path.flatten(scratch, .{}, tolerance, &polys);
-        return polys;
+    /// A rectangle's fill, as skcpu::Draw::drawRect takes it: from its
+    /// edges when the matrix keeps it a rectangle, else as a path.
+    fn rectShape(self: *const Core, scratch: Allocator, x: f64, y: f64, w: f64, h: f64) !Shape {
+        const ctm = self.state.sk_ctm;
+        const path = try scratch.create(BlinkPath);
+        path.* = .{};
+        const l = BlinkPath.toFloat(@min(x, x + w));
+        const t = BlinkPath.toFloat(@min(y, y + h));
+        const r = l + BlinkPath.toFloat(@abs(w));
+        const b = t + BlinkPath.toFloat(@abs(h));
+        const rect: skgeom.Rect = .{ .left = l, .top = t, .right = r, .bottom = b };
+        try path.builder.addRect(scratch, rect, .cw, 0);
+        const sk: Shape.Sk = .{ .path = path, .ctm = ctm, .rule = .nonzero };
+        if (!ctm.keepsRects()) return .{ .sk = sk };
+        return .{ .rect = .{ .rect = ctm.mapRect(rect), .frame = null, .path = sk } };
     }
 
-    fn fillRect(self: *Core, scratch: Allocator, x: f64, y: f64, w: f64, h: f64, exec: *const Execution) !void {
+    pub fn fillRect(self: *Core, scratch: Allocator, x: f64, y: f64, w: f64, h: f64, exec: *const Execution) !void {
         if (!PathBuilder.finite(.{ x, y, w, h }) or w == 0 or h == 0) return;
-        var polys = try self.rectPolygons(scratch, x, y, w, h);
-        // Skia draws a rectangle that stays one exactly; others as paths.
-        try self.fillWith(scratch, .of(&polys, .nonzero, !self.state.transform.isAxisAligned()), &self.state.fill_style, exec);
+        try self.fillWith(scratch, try self.rectShape(scratch, x, y, w, h), &self.state.fill_style, exec);
     }
 
     fn clearRect(self: *Core, scratch: Allocator, x: f64, y: f64, w: f64, h: f64) !void {
         if (!PathBuilder.finite(.{ x, y, w, h }) or w == 0 or h == 0) return;
         if (self.surface.pixels.len == 0) return;
-        var polys = try self.rectPolygons(scratch, x, y, w, h);
-        const op = self.state.op;
-        const alpha = self.state.global_alpha;
-        defer {
-            self.state.op = op;
-            self.state.global_alpha = alpha;
+        // Not anti-aliased: the pixels whose centers it covers.
+        const shape = try self.rectShape(scratch, x, y, w, h);
+        const surface = &self.surface;
+        const bounds = self.clipBounds(self.area(), true)[0];
+        const box: aaa.IRect, const corners: ?[4]skgeom.Point = switch (shape) {
+            .rect => |b| .{ roundedRect(b.rect), null },
+            .sk => |sk| blk: {
+                var pts = sk.path.builder.points.items[0..4].*;
+                for (&pts) |*p| p.* = sk.ctm.mapPoint(p.*);
+                break :blk .{ roundedRect(skgeom.Rect.bounds(&pts)), pts };
+            },
+            else => unreachable,
+        };
+        const within = box.intersect(bounds) orelse return;
+        var row = within.top;
+        while (row < within.bottom) : (row += 1) {
+            var left = within.left;
+            var right = within.right;
+            if (corners) |pts| {
+                // SkEdge::setLine's arithmetic, in 26.6 then 16.16.
+                var lo: i64 = std.math.maxInt(i64);
+                var hi: i64 = std.math.minInt(i64);
+                for (0..4) |i| {
+                    var a = fdot6(pts[i]);
+                    var b = fdot6(pts[(i + 1) % 4]);
+                    if (a[1] > b[1]) std.mem.swap([2]i64, &a, &b);
+                    const top = (a[1] + 32) >> 6;
+                    if (row < top or row >= (b[1] + 32) >> 6) continue;
+                    const slope = @divTrunc((b[0] - a[0]) << 16, b[1] - a[1]);
+                    const dy = ((top << 6) + 32) - a[1];
+                    const x0 = ((a[0] + ((slope * dy) >> 16)) << 10) + slope * (row - top);
+                    lo = @min(lo, x0);
+                    hi = @max(hi, x0);
+                }
+                if (lo >= hi) continue;
+                left = @intCast(@max(left, (lo + 0x8000) >> 16));
+                right = @intCast(@min(right, (hi + 0x8000) >> 16));
+            }
+            if (left >= right) continue;
+            const ux: usize = @intCast(left);
+            const n: usize = @intCast(right - left);
+            const step = surface.format.bytes();
+            const mask = if (self.clipRow(@intCast(row))) |m| m[ux..][0..n] else null;
+            paint.clearSpan(surface.row(@intCast(row))[ux * step ..][0 .. n * step], surface.format, mask, surface.opaque_);
         }
-        self.state.op = .@"destination-out";
-        try self.drawPolygons(scratch, .of(&polys, .nonzero, !self.state.transform.isAxisAligned()), .{ .solid = .{ 0, 0, 0, 255 } });
     }
 
-    fn strokeRect(self: *Core, scratch: Allocator, x: f64, y: f64, w: f64, h: f64, exec: *const Execution) !void {
-        if (!PathBuilder.finite(.{ x, y, w, h })) return;
-        if (w == 0 and h == 0) return;
-        var path: Path = .{};
+    fn fdot6(p: skgeom.Point) [2]i64 {
+        const f = struct {
+            fn f(v: f32) i64 {
+                return @intFromFloat(std.math.clamp(v, -32767, 32767) * 64);
+            }
+        }.f;
+        return .{ f(p.x), f(p.y) };
+    }
+
+    /// SkRect::round.
+    fn roundedRect(r: skgeom.Rect) aaa.IRect {
+        return .{
+            .left = floorToInt(r.left + 0.5),
+            .top = floorToInt(r.top + 0.5),
+            .right = floorToInt(r.right + 0.5),
+            .bottom = floorToInt(r.bottom + 0.5),
+        };
+    }
+
+    pub fn strokeRect(self: *Core, scratch: Allocator, x_: f64, y_: f64, w_: f64, h_: f64, exec: *const Execution) !void {
+        if (!PathBuilder.finite(.{ x_, y_, w_, h_ })) return;
+        if (w_ == 0 and h_ == 0) return;
+        const x = BlinkPath.toFloat(@min(x_, x_ + w_));
+        const y = BlinkPath.toFloat(@min(y_, y_ + h_));
+        const w = BlinkPath.toFloat(@abs(w_));
+        const h = BlinkPath.toFloat(@abs(h_));
+        var path: BlinkPath = .{};
         if (w == 0 or h == 0) {
-            // A zero-size side is a line.
-            try path.moveTo(scratch, .{ .x = x, .y = y });
-            try path.lineTo(scratch, .{ .x = x + w, .y = y + h });
-        } else {
-            try path.rect(scratch, .{}, x, y, w, h);
+            // A zero-size side is a line there and back.
+            try path.builder.moveTo(scratch, .{ .x = x, .y = y });
+            try path.builder.lineTo(scratch, .{ .x = x + w, .y = y + h });
+            try path.builder.close(scratch);
+            return self.strokePath(scratch, &path, null, exec);
         }
-        var user: Polygons = .{};
-        const scale = self.state.transform.maxScale();
-        try path.flatten(scratch, .{}, if (scale > 0) tolerance / scale else tolerance, &user);
-        try self.strokeUser(scratch, &user, exec);
+        const rect: skgeom.Rect = .{ .left = x, .top = y, .right = x + w, .bottom = y + h };
+        try path.builder.addRect(scratch, rect, .cw, 0);
+        const state = &self.state;
+        const ctm = state.sk_ctm;
+        const framed = ctm.keepsRects() and state.line_join == .miter and
+            @as(f32, @floatCast(state.miter_limit)) >= @as(f32, std.math.sqrt2) and state.dashes() == null;
+        if (!framed) return self.strokePath(scratch, &path, null, exec);
+        // skcpu::Draw::drawRect's stroke: the rectangle's edges, wide.
+        const width: f32 = @floatCast(state.line_width);
+        try self.strokePath(scratch, &path, .{ .rect = ctm.mapRect(rect), .size = .{
+            .x = @abs(width * ctm.sx + width * ctm.kx),
+            .y = @abs(width * ctm.ky + width * ctm.sy),
+        } }, exec);
     }
 
-    fn fill(self: *Core, scratch: Allocator, path2d: ?*const Path2D, rule: FillRule, exec: *const Execution) !void {
+    pub fn fill(self: *Core, scratch: Allocator, path2d: ?*const Path2D, rule: FillRule, exec: *const Execution) !void {
         // The path as Chrome built it, when every step of it was modeled.
         const sk = if (path2d) |p| &p.path().sk else &self.path.sk;
         if (!sk.inexact) {
@@ -1394,65 +1756,96 @@ pub const Core = struct {
         try self.fillWith(scratch, .of(&polys, rule, true), &self.state.fill_style, exec);
     }
 
-    fn stroke(self: *Core, scratch: Allocator, path2d: ?*const Path2D, exec: *const Execution) !void {
+    pub fn stroke(self: *Core, scratch: Allocator, path2d: ?*const Path2D, exec: *const Execution) !void {
         const sk = if (path2d) |p| &p.path().sk else &self.path.sk;
-        if (try self.strokeHairline(scratch, sk, exec)) return;
+        if (!sk.inexact) {
+            // Blink draws nothing for a stroke whose points all coincide.
+            if (sk.isPoint()) return;
+            return self.strokePath(scratch, sk, null, exec);
+        }
         const user = (try self.userPolygons(scratch, path2d)) orelse return;
         try self.strokeUser(scratch, &user, exec);
     }
 
-    /// A stroke Chrome draws as a hairline (skcpu::Draw::drawPath): at
-    /// most a device pixel wide, drawn one pixel wide with its paint's
-    /// alpha scaled by its width. Returns whether the stroke was one.
-    fn strokeHairline(self: *Core, scratch: Allocator, sk: *const BlinkPath, exec: *const Execution) !bool {
+    const Frame = struct { rect: skgeom.Rect, size: skgeom.Point };
+
+    /// Strokes a path as skcpu::Draw::drawPath does: dashed first, then
+    /// outlined and filled, or, when it is at most a device pixel wide,
+    /// drawn as a hairline with its paint's alpha scaled by its width.
+    /// `frame` is set for a rectangle Skia strokes by its edges.
+    fn strokePath(self: *Core, scratch: Allocator, path: *const BlinkPath, frame: ?Frame, exec: *const Execution) !void {
         const state = &self.state;
-        if (sk.inexact) return false;
-        // A dash is a path effect, applied before the hairline.
-        if (state.lineDash().len > 0) {
-            var total: f64 = 0;
-            for (state.lineDash()) |d| total += d;
-            if (total > 0) return false;
-        }
-        const cov = hairline.coverage(@floatCast(state.line_width), state.sk_ctm) orelse return false;
+        const ctm = state.sk_ctm;
+        const width: f32 = @floatCast(state.line_width);
         // An operation that can't take coverage as alpha strokes it as
         // wide as it is.
-        if (cov != 1 and !hairline.coverageAsAlpha(state.op)) return false;
-        // Blink draws nothing for a stroke whose points all coincide.
-        if (sk.isPoint()) return true;
+        const hair: ?f32 = if (frame != null) null else if (hairline.coverage(width, ctm)) |c|
+            (if (c != 1 and !hairline.coverageAsAlpha(state.op)) null else c)
+        else
+            null;
         self.noteEffects(exec);
-        var storage: paint.Gradient = undefined;
-        const src = self.hairSource(&state.stroke_style, &storage, cov);
-        const cap: hairline.Cap = switch (state.line_cap) {
-            .butt => .butt,
-            .round => .round,
-            .square => .square,
-        };
-        try self.paintPolygons(scratch, .{ .hair = .{ .path = sk, .ctm = state.sk_ctm, .cap = cap } }, src);
-        return true;
+        const src = if (hair) |c|
+            try self.hairSource(scratch, &state.stroke_style, c)
+        else
+            try self.source(scratch, &state.stroke_style);
+
+        const style = state.strokeStyle(ctm);
+        var input = path;
+        var dashed: BlinkPath = .{};
+        if (state.dashes()) |dash| {
+            const intervals = try scratch.alloc(f32, dash.len);
+            for (intervals, dash) |*o, d| o.* = BlinkPath.toFloat(d);
+            var user: skgeom.Builder = .{};
+            if (!try path.strokeDevicePath(scratch, .{}, &user)) return;
+            const result = try skdash.dash(scratch, user.path(), intervals, BlinkPath.toFloat(state.dash_offset), .{
+                .width = if (hair != null) null else width,
+                .cap = style.cap,
+                .res_scale = style.res_scale,
+            }, &dashed.builder);
+            if (dashed.builder.points.items.len == 0) return;
+            if (result == .outline) {
+                return self.paintPolygons(scratch, .{ .sk = .{ .path = &dashed, .ctm = ctm, .rule = .nonzero } }, src);
+            }
+            input = &dashed;
+        }
+        if (hair != null) {
+            const cap: hairline.Cap = switch (state.line_cap) {
+                .butt => .butt,
+                .round => .round,
+                .square => .square,
+            };
+            return self.paintPolygons(scratch, .{ .hair = .{ .path = input, .ctm = ctm, .cap = cap } }, src);
+        }
+        var user: skgeom.Builder = .{};
+        if (!try input.strokeDevicePath(scratch, .{}, &user)) return;
+        var outline: BlinkPath = .{};
+        try skstroke.strokePath(scratch, user.path(), style, &outline.builder);
+        const sk: Shape.Sk = .{ .path = &outline, .ctm = ctm, .rule = .nonzero };
+        if (frame) |f| {
+            return self.paintPolygons(scratch, .{ .rect = .{ .rect = f.rect, .frame = f.size, .path = sk } }, src);
+        }
+        if (outline.builder.points.items.len == 0) return;
+        try self.paintPolygons(scratch, .{ .sk = sk }, src);
     }
 
     /// The paint for a hairline of `style`: its alpha scaled by the
     /// hairline's coverage (modifyPaintForHairlines).
-    fn hairSource(self: *const Core, style: *const Style, gradient_storage: *paint.Gradient, cov: f32) ?paint.Source {
-        var src = self.source(style, gradient_storage) orelse return null;
+    fn hairSource(self: *const Core, scratch: Allocator, style: *const Style, cov: f32) !?paint.Source {
+        var src = (try self.source(scratch, style)) orelse return null;
         if (cov == 1) return src;
+        const scaled = struct {
+            fn f(a: f32, by: f32) f32 {
+                return @as(f32, @floatFromInt(hairline.scaleAlpha(style_color.toByte(a), by))) * (1.0 / 255.0);
+            }
+        }.f;
         switch (src) {
-            .solid => |*px| {
-                const c = style.color;
-                const rgb: [3]u8 = if (self.isP3()) style_color.displayP3Bytes(&c) else .{ c.r8(), c.g8(), c.b8() };
-                px.* = paint.premulColor(rgb[0], rgb[1], rgb[2], hairline.scaleAlpha(px[3], cov));
-            },
-            .gradient => |*g| {
-                // The paint's color is black at the global alpha.
-                const a8 = style_color.toByte(@floatCast(self.state.global_alpha));
-                g.alpha = @as(f32, @floatFromInt(hairline.scaleAlpha(a8, cov))) * (1.0 / 255.0);
-            },
-            .image => |*img| img.alpha = hairline.scaleAlpha(img.alpha, cov),
+            .solid => |*c| c.* = .of(self.channels(&style.color), scaled(c.color[3], cov)),
+            inline else => |*o| o.alpha = scaled(o.alpha, cov),
         }
         return src;
     }
 
-    fn clip(self: *Core, scratch: Allocator, path2d: ?*const Path2D, rule: FillRule) !void {
+    pub fn clip(self: *Core, scratch: Allocator, path2d: ?*const Path2D, rule: FillRule) !void {
         const width = self.surface.width;
         const height = self.surface.height;
         if (!Surface.hasBitmap(width, height)) return;
@@ -1460,9 +1853,32 @@ pub const Core = struct {
         const mask = try self.allocator.alloc(u8, len);
         errdefer self.allocator.free(mask);
         @memset(mask, 0);
-        var polys = try self.devicePolygons(scratch, path2d);
         var sink: MaskSink = .{ .mask = mask, .width = width };
+        const sk = if (path2d) |p| &p.path().sk else &self.path.sk;
+        if (!sk.inexact) {
+            self.allocator.free(mask);
+            // Only an element's context clips with anti-aliasing.
+            return self.clipTo(scratch, sk, rule, self.system_colors == .offscreen);
+        }
+        var polys = try self.devicePolygons(scratch, path2d);
         try raster.fill(scratch, &polys, rule, self.area(), true, &sink);
+        try self.narrowClip(mask);
+    }
+
+    fn clipTo(self: *Core, scratch: Allocator, sk: *const BlinkPath, rule: FillRule, hard: bool) !void {
+        if (!Surface.hasBitmap(self.surface.width, self.surface.height)) return;
+        const mask = try self.allocator.alloc(u8, @as(usize, self.surface.width) * self.surface.height);
+        errdefer self.allocator.free(mask);
+        @memset(mask, 0);
+        var sink: MaskSink = .{ .mask = mask, .width = self.surface.width };
+        try self.clipMask(scratch, sk, rule, hard, &sink);
+        try self.narrowClip(mask);
+    }
+
+    /// Clips to `mask` as well, which the clip takes over.
+    fn narrowClip(self: *Core, mask: []u8) !void {
+        const width = self.surface.width;
+        const height = self.surface.height;
         if (self.state.clip) |old| {
             for (mask, old.mask) |*m, o| m.* = paint.mulDiv255Round(m.*, o);
         }
@@ -1471,6 +1887,36 @@ pub const Core = struct {
         c.measure(width, height);
         releaseClip(self.allocator, self.state.clip);
         self.state.clip = c;
+    }
+
+    /// SkRasterClip::op(path): a rectangle close to whole pixels is one;
+    /// others are filled in run-length mode within the clip's bounds.
+    fn clipMask(self: *const Core, scratch: Allocator, sk: *const BlinkPath, rule: FillRule, hard: bool, sink: *MaskSink) !void {
+        var dev: skgeom.Builder = .{};
+        const convex = (try sk.devicePath(scratch, self.state.sk_ctm, &dev)) orelse return;
+        const clip_bounds = self.clipBounds(self.area(), true)[0];
+        if (skstroke.closedRect(dev.path())) |r| {
+            const near = struct {
+                fn near(v: f32) bool {
+                    const x = v + 0.125;
+                    return x - @floor(x) < 0.25;
+                }
+            }.near;
+            const b = r.rect;
+            if (hard or near(b.left) and near(b.top) and near(b.right) and near(b.bottom)) {
+                const h = roundedRect(b).intersect(clip_bounds) orelse return;
+                var y = h.top;
+                while (y < h.bottom) : (y += 1) sink.blitRun(h.left, y, h.width(), 255);
+                return;
+            }
+        }
+        const pb = skgeom.Rect.bounds(dev.points.items);
+        const ir: aaa.IRect = .{ .left = floorToInt(pb.left), .top = floorToInt(pb.top), .right = ceilToInt(pb.right), .bottom = ceilToInt(pb.bottom) };
+        if (ir.isEmpty()) return;
+        const snug = ir.intersect(clip_bounds) orelse return;
+        const fill_type: aaa.FillType = if (rule == .nonzero) .winding else .even_odd;
+        if (hard) return aaa.fillPathCenters(scratch, dev.path(), fill_type, snug, sink);
+        try aaa.fillPath(scratch, dev.path(), .{ .fill = fill_type, .convex = convex, .clip = snug, .force_rle = true }, aaa.coverage(sink));
     }
 
     fn isPointInPath(self: *const Core, scratch: Allocator, path2d: ?*const Path2D, x: f64, y: f64, rule: FillRule) !bool {
@@ -1507,7 +1953,45 @@ pub const Core = struct {
 
     // Images ---------------------------------------------------------------
 
-    fn drawImage(self: *Core, scratch: Allocator, snap: Snapshot, sx_: f64, sy_: f64, sw_: f64, sh_: f64, dx_: f64, dy_: f64, dw_: f64, dh_: f64, exec: *const Execution) !void {
+    fn quality(self: *const Core) paint.Quality {
+        if (!self.state.image_smoothing) return .pixelated;
+        return switch (self.state.smoothing_quality) {
+            .low => .low,
+            .medium => .medium,
+            .high => .high,
+        };
+    }
+
+    fn f32From(v: f64) f32 {
+        return BlinkPath.toFloat(v);
+    }
+
+    /// SkMatrix::invert for an affine matrix.
+    fn invertedMatrix(m: skgeom.Matrix) ?Transform {
+        if (m.kx == 0 and m.ky == 0) {
+            if (m.sx == 0 or m.sy == 0) return null;
+            const ix = 1 / m.sx;
+            const iy = 1 / m.sy;
+            return .{ .a = ix, .b = 0, .c = 0, .d = iy, .e = -m.tx * ix, .f = -m.ty * iy };
+        }
+        const sx: f64 = m.sx;
+        const sy: f64 = m.sy;
+        const kx: f64 = m.kx;
+        const ky: f64 = m.ky;
+        const det = sx * sy - kx * ky;
+        if (det == 0 or !std.math.isFinite(det)) return null;
+        const k = 1 / det;
+        return .{
+            .a = f32From(sy * k),
+            .b = f32From(-ky * k),
+            .c = f32From(-kx * k),
+            .d = f32From(sx * k),
+            .e = f32From((kx * m.ty - sy * m.tx) * k),
+            .f = f32From((ky * m.tx - sx * m.ty) * k),
+        };
+    }
+
+    pub fn drawImage(self: *Core, scratch: Allocator, snap: Snapshot, sx_: f64, sy_: f64, sw_: f64, sh_: f64, dx_: f64, dy_: f64, dw_: f64, dh_: f64, exec: *const Execution) !void {
         if (!PathBuilder.finite(.{ sx_, sy_, sw_, sh_, dx_, dy_, dw_, dh_ })) return;
         if (sw_ == 0 or sh_ == 0 or dw_ == 0 or dh_ == 0) return;
         var sx = sx_;
@@ -1535,8 +2019,9 @@ pub const Core = struct {
             dh = -dh;
         }
         // Clip the source rectangle to the image, and the destination with it.
-        const iw: f64 = @floatFromInt(snap.width);
-        const ih: f64 = @floatFromInt(snap.height);
+        const image = &snap.bitmap;
+        const iw: f64 = @floatFromInt(image.width);
+        const ih: f64 = @floatFromInt(image.height);
         const kx = dw / sw;
         const ky = dh / sh;
         if (sx < 0) {
@@ -1561,16 +2046,21 @@ pub const Core = struct {
         }
         if (!(sw > 0 and sh > 0 and dw > 0 and dh > 0)) return;
 
-        var pixels = snap.pixels;
+        if (snap.tainted) self.tainted = true;
+        if (snap.svg) |svg| return self.drawPicture(scratch, svg, .{ sx, sy, sw, sh }, .{ dx, dy, dw, dh }, exec);
+        var pixels = try snap.pixelsIn(self.colorSpace(), scratch);
         if (pixels.len > 0 and pixels.ptr == self.surface.pixels.ptr) {
             // Drawing the canvas onto itself reads the pixels from before.
             pixels = try scratch.dupe(u8, pixels);
         }
         const state = &self.state;
         const t = state.transform;
-        const inverse = t.invert() orelse return;
-        // Device -> user -> image.
-        const to_image: Transform = (Transform{ .a = sw / dw, .b = 0, .c = 0, .d = sh / dh, .e = sx - dx * sw / dw, .f = sy - dy * sh / dh }).multiply(inverse);
+        // Device -> user -> image, the way Skia gets it: the inverse of the
+        // float matrix from the image's rectangle to the canvas.
+        const kw = f32From(dw) / f32From(sw);
+        const kh = f32From(dh) / f32From(sh);
+        const placed: skgeom.Matrix = .{ .sx = kw, .sy = kh, .tx = f32From(dx) - f32From(sx) * kw, .ty = f32From(dy) - f32From(sy) * kh };
+        const to_image = invertedMatrix(BlinkPath.CanvasMatrix.preConcat(state.sk_ctm, placed)) orelse return;
         var device_rect: ?[4]f64 = null;
         // Chrome draws images without antialiasing unless the transform
         // rotates or skews, or the image covers less than a device pixel.
@@ -1588,20 +2078,19 @@ pub const Core = struct {
             const y1 = t.d * (dy + dh) + t.f;
             device_rect = .{ round(@min(x0, x1)), round(@min(y0, y1)), round(@max(x0, x1)), round(@max(y0, y1)) };
         }
-        const src: paint.Source = .{ .image = .{
-            .image = .{ .width = snap.width, .height = snap.height, .pixels = pixels },
-            .inverse = to_image,
-            .tile_x = .clamp,
-            .tile_y = .clamp,
-            .smooth = state.image_smoothing,
-            .alpha = self.alpha8(1),
-            .bounds = .{
-                .x0 = @intFromFloat(@floor(sx)),
-                .y0 = @intFromFloat(@floor(sy)),
-                .x1 = @intFromFloat(@ceil(sx + sw)),
-                .y1 = @intFromFloat(@ceil(sy + sh)),
-            },
-        } };
+        const hard = if (state.clip) |c| !c.soft else true;
+        const src: paint.Source = .{
+            .image = try (paint.ImageSource{
+                .image = .{ .width = image.width, .height = image.height, .pixels = pixels },
+                .inverse = to_image,
+                .tile_x = .clamp,
+                .tile_y = .clamp,
+                .smooth = state.image_smoothing,
+                // An image's paint has its alpha in 8 bits.
+                .alpha = @as(f32, @floatFromInt(style_color.toByte(@floatCast(state.global_alpha)))) * (1.0 / 255.0),
+                .sprite = hard and to_image.isWholeMove(),
+            }).withQuality(scratch, self.quality(), .legacy),
+        };
         self.noteEffects(exec);
         if (device_rect) |r| {
             if (!(r[2] > r[0] and r[3] > r[1])) return;
@@ -1609,17 +2098,111 @@ pub const Core = struct {
             try path.rect(scratch, .{}, r[0], r[1], r[2] - r[0], r[3] - r[1]);
             var polys: Polygons = .{};
             try path.flatten(scratch, .{}, tolerance, &polys);
-            return self.paintPolygons(scratch, .of(&polys, .nonzero, false), src);
+            return self.paintDraw(scratch, &.{ .shape = .{ .shape = .of(&polys, .nonzero, false), .shadow = try self.rectShape(scratch, dx, dy, dw, dh), .src = src, .translucent = self.hasShadow() and !snap.isOpaque() } });
         }
-        var polys = try self.rectPolygons(scratch, dx, dy, dw, dh);
-        try self.paintPolygons(scratch, .of(&polys, .nonzero, true), src);
+        try self.paintDraw(scratch, &.{ .shape = .{ .shape = try self.rectShape(scratch, dx, dy, dw, dh), .src = src, .translucent = self.hasShadow() and !snap.isOpaque() } });
+    }
+
+    /// Plays an SVG image back onto the canvas (SVGImage::DrawInternal):
+    /// clipped to whole pixels around `d`, the transform taking `s` to it.
+    /// Anything but a plain draw takes a layer first.
+    fn drawPicture(self: *Core, scratch: Allocator, svg: *const SvgImage, s: [4]f64, d: [4]f64, exec: *const Execution) !void {
+        if (self.surface.ensure(self.allocator) == null) return;
+        const state = &self.state;
+        const alpha = style_color.toByte(@floatCast(state.global_alpha));
+        const direct = state.op == .@"source-over" and alpha == 255 and std.mem.eql(u8, state.filter.get(), "none");
+        if (direct and self.hasShadow()) try self.playPicture(scratch, svg, s, d, .shadow, exec);
+        try self.playPicture(scratch, svg, s, d, if (direct) .straight else .layer, exec);
+    }
+
+    fn playPicture(self: *Core, scratch: Allocator, svg: *const SvgImage, s: [4]f64, d: [4]f64, how: enum { straight, layer, shadow }, exec: *const Execution) !void {
+        const state = &self.state;
+        const plain = how == .straight;
+        var inner = try self.beginGroup(scratch);
+        inner.state = .{ .transform = state.transform, .sk_ctm = state.sk_ctm };
+        inner.system_colors = .document;
+        if (plain) {
+            inner.surface = self.surface;
+            if (state.clip) |c| {
+                // One for the state, one so that it isn't freed from there.
+                c.refs += 2;
+                inner.state.clip = c;
+            }
+        }
+        defer if (plain) if (state.clip) |c| {
+            releaseClip(scratch, inner.state.clip);
+            c.refs -= 1;
+        };
+        var bounds: BlinkPath = .{};
+        const left = @floor(f32From(d[0]));
+        const top = @floor(f32From(d[1]));
+        try bounds.rect(scratch, left, top, @ceil(f32From(d[0]) + f32From(d[2])) - left, @ceil(f32From(d[1]) + f32From(d[3])) - top);
+        try inner.clipTo(scratch, &bounds, .nonzero, true);
+        // SkMatrix::RectToRect, of edges.
+        const kw = (f32From(d[0]) + f32From(d[2]) - f32From(d[0])) / (f32From(s[0]) + f32From(s[2]) - f32From(s[0]));
+        const kh = (f32From(d[1]) + f32From(d[3]) - f32From(d[1])) / (f32From(s[1]) + f32From(s[3]) - f32From(s[1]));
+        try inner.transformBy(kw, 0, 0, kh, f32From(d[0]) - f32From(s[0]) * kw, f32From(d[1]) - f32From(s[1]) * kh);
+        try svg.paint(&inner, exec);
+        if (plain) return;
+
+        self.noteEffects(exec);
+        const layer = &inner.surface;
+        var path: Path = .{};
+        try path.rect(scratch, .{}, 0, 0, @floatFromInt(layer.width), @floatFromInt(layer.height));
+        var polys: Polygons = .{};
+        try path.flatten(scratch, .{}, tolerance, &polys);
+        const draw: Draw = .{ .shape = .{ .shape = .of(&polys, .nonzero, false), .src = .{ .image = .{
+            .image = .{ .width = layer.width, .height = layer.height, .pixels = layer.pixels },
+            .inverse = .{},
+            .tile_x = .decal,
+            .tile_y = .decal,
+            .smooth = false,
+            .alpha = @as(f32, @floatFromInt(style_color.toByte(@floatCast(state.global_alpha)))) * (1.0 / 255.0),
+            .sprite = true,
+        } }, .translucent = self.hasShadow() } };
+        try if (how == .shadow) self.shadowPass(scratch, &draw, &.{}) else self.paintDraw(scratch, &draw);
+    }
+
+    /// A core that draws on a clear layer the size of the canvas, everything
+    /// it allocates in `arena`.
+    pub fn beginGroup(self: *const Core, arena: Allocator) !Core {
+        var group = self.*;
+        group.allocator = arena;
+        group.stack = .empty;
+        group.path = .{};
+        group.state.clip = null;
+        group.state.global_alpha = 1;
+        const layer = &group.surface;
+        layer.format = .rgba8;
+        layer.opaque_ = false;
+        layer.pixels = try arena.alloc(u8, @as(usize, layer.width) * layer.height * 4);
+        @memset(layer.pixels, 0);
+        return group;
+    }
+
+    /// Puts the layer on the canvas through the clip, `opacity` strong.
+    pub fn endGroup(self: *Core, group: *const Core, opacity: f64) !void {
+        const alpha = style_color.toByte(@floatCast(opacity));
+        const mask = try group.allocator.alloc(u8, self.surface.width);
+        for (0..self.surface.height) |y| {
+            if (self.clipRow(y)) |row| {
+                for (mask, row) |*m, c| m.* = paint.mulDiv255Round(c, alpha);
+            } else @memset(mask, alpha);
+            paint.compositeLayerSpan(self.surface.row(y), self.surface.format, group.surface.row(y), .rgba8, mask, .@"source-over", true, self.surface.opaque_);
+        }
+    }
+
+    /// The space of image data asked for without one.
+    fn dataSpace(self: *const Core) ImageData.ColorSpace {
+        return if (self.isP3()) .@"display-p3" else .srgb;
     }
 
     fn getImageData(self: *const Core, sx_: i32, sy_: i32, sw_: i32, sh_: i32, settings_: ?ImageData.ConstructorSettings, exec: *Execution) !*ImageData {
         // Web IDL converts the settings before the body runs.
-        var settings = try ImageData.checkSettings(settings_, exec);
+        const settings = try ImageData.checkSettings(settings_, self.dataSpace(), exec);
         if (sw_ == 0) return exec.js.fail(error.IndexSizeError, "The source width is 0.", .{});
         if (sh_ == 0) return exec.js.fail(error.IndexSizeError, "The source height is 0.", .{});
+        if (self.tainted) return exec.js.fail(error.SecurityError, "The canvas has been tainted by cross-origin data.", .{});
         var sx: i64 = sx_;
         var sy: i64 = sy_;
         var sw: i64 = sw_;
@@ -1632,33 +2215,25 @@ pub const Core = struct {
             sy += sh;
             sh = -sh;
         }
-        // Without a color space, the data is in the canvas's.
-        const p3 = self.isP3();
-        if (settings_ == null and p3) settings.color_space = .@"display-p3";
         const image_data = try ImageData.create(@intCast(sw), @intCast(sh), settings, exec) orelse {
             return exec.js.fail(error.RangeError, "Out of memory at ImageData creation", .{});
         };
-        const local = exec.js.local.?;
-        const data = try image_data.bytes(local, exec.local_arena);
-        defer image_data.storeBytes(local, data);
-        self.surface.read(sx, sy, @intCast(sw), @intCast(sh), data);
-        const want_p3 = image_data._color_space == .@"display-p3";
-        if (want_p3 != p3) {
-            var i: usize = 0;
-            while (i < data.len) : (i += 4) {
-                if (data[i + 3] == 0) continue;
-                const rgb: [3]u8 = .{ data[i], data[i + 1], data[i + 2] };
-                data[i..][0..3].* = if (want_p3) style_color.srgbToDisplayP3(rgb) else style_color.displayP3ToSrgb(rgb);
-            }
+        const to: image_codec.ColorSpace = if (image_data._color_space == .@"display-p3") .display_p3 else .srgb;
+        switch (image_data._data) {
+            .@"rgba-unorm8" => |d| self.surface.read(u8, sx, sy, @intCast(sw), @intCast(sh), self.colorSpace(), to, d.local(exec.js.local.?).slice()),
+            .@"rgba-float16" => |d| self.surface.read(f16, sx, sy, @intCast(sw), @intCast(sh), self.colorSpace(), to, d.local(exec.js.local.?).slice()),
         }
         return image_data;
     }
 
     fn putImageData(self: *Core, image_data: *ImageData, dx: i32, dy: i32, dirty: ?[4]i32, exec: *const Execution) !void {
-        const data = try image_data.bytes(exec.js.local.?, exec.local_arena);
         const iw: i64 = image_data._width;
         const ih: i64 = image_data._height;
-        if (data.len < iw * ih * 4) return error.InvalidStateError;
+        const local = exec.js.local.?;
+        const len = switch (image_data._data) {
+            inline else => |d| d.local(local).slice().len,
+        };
+        if (len < iw * ih * 4) return error.InvalidStateError;
         var x: i64 = 0;
         var y: i64 = 0;
         var w: i64 = iw;
@@ -1688,28 +2263,27 @@ pub const Core = struct {
             if (y + h > ih) h = ih - y;
             if (w <= 0 or h <= 0) return;
         }
-        var src = data;
-        const from_p3 = image_data._color_space == .@"display-p3";
-        if (from_p3 != self.isP3()) {
-            const copy = try exec.local_arena.dupe(u8, data);
-            var i: usize = 0;
-            while (i < copy.len) : (i += 4) {
-                const rgb = copy[i..][0..3].*;
-                copy[i..][0..3].* = if (from_p3) style_color.displayP3ToSrgb(rgb) else style_color.srgbToDisplayP3(rgb);
-            }
-            src = copy;
+        const from: image_codec.ColorSpace = if (image_data._color_space == .@"display-p3") .display_p3 else .srgb;
+        const to_x = @as(i64, dx) + x;
+        const to_y = @as(i64, dy) + y;
+        switch (image_data._data) {
+            .@"rgba-unorm8" => |d| self.surface.write(self.allocator, u8, d.local(local).slice(), @intCast(iw), from, self.colorSpace(), @intCast(x), @intCast(y), @intCast(w), @intCast(h), to_x, to_y),
+            .@"rgba-float16" => |d| self.surface.write(self.allocator, f16, d.local(local).slice(), @intCast(iw), from, self.colorSpace(), @intCast(x), @intCast(y), @intCast(w), @intCast(h), to_x, to_y),
         }
-        self.surface.write(self.allocator, src, @intCast(iw), @intCast(x), @intCast(y), @intCast(w), @intCast(h), @as(i64, dx) + x, @as(i64, dy) + y);
     }
 
     // Text -----------------------------------------------------------------
 
-    fn layoutText(self: *const Core, scratch: Allocator, value: []const u8) !text.Run {
+    pub fn layoutText(self: *const Core, scratch: Allocator, value: []const u8) !text.Run {
         const state = &self.state;
-        return text.layout(scratch, lp.io, value, state.font, text.familiesOf(state.fontString()), .{
-            .letter_spacing = state.letter_spacing_px,
-            .word_spacing = state.word_spacing_px,
+        const families = text.familiesOf(state.fontString());
+        return text.layout(scratch, lp.io, value, state.font, families, .{
+            .letter_spacing = state.letter_gap.px(lp.io, state.font, families),
+            .word_spacing = state.word_gap.px(lp.io, state.font, families),
             .kerning = state.font_kerning != .none,
+            .kern_spaces = state.font_kerning == .normal or state.text_rendering == .geometricPrecision or state.text_rendering == .optimizeLegibility,
+            .caps = state.font_variant_caps,
+            .rtl = self.isRtl(),
         });
     }
 
@@ -1760,7 +2334,7 @@ pub const Core = struct {
         };
     }
 
-    fn drawText(self: *Core, scratch: Allocator, value: []const u8, x: f64, y: f64, max_width: ?f64, comptime mode: enum { fill, stroke }, exec: *const Execution) !void {
+    pub fn drawText(self: *Core, scratch: Allocator, value: []const u8, x: f64, y: f64, max_width: ?f64, comptime mode: enum { fill, stroke }, exec: *const Execution) !void {
         if (!PathBuilder.finite(.{ x, y })) return;
         if (max_width) |mw| {
             if (!(mw > 0)) return;
@@ -1780,14 +2354,12 @@ pub const Core = struct {
         var path: Path = .{};
         switch (mode) {
             .fill => {
-                if (!try self.drawGlyphMasks(scratch, &run, ox, oy, x_scale, &self.state.fill_style, null, exec)) {
-                    const t = self.state.transform.multiply(.translate(ox, oy));
-                    try text.appendOutlines(&run, scratch, &path, t, x_scale);
-                    var polys: Polygons = .{};
-                    try path.flatten(scratch, .{}, tolerance, &polys);
-                    try self.fillWith(scratch, .of(&polys, .nonzero, false), &self.state.fill_style, exec);
-                }
-                try self.drawColorGlyphs(scratch, &run, ox, oy, x_scale);
+                if (try self.drawGlyphMasks(scratch, &run, ox, oy, x_scale, &self.state.fill_style, null, exec)) return;
+                const t = self.state.transform.multiply(.translate(ox, oy));
+                try text.appendOutlines(&run, scratch, &path, t, x_scale);
+                var polys: Polygons = .{};
+                try path.flatten(scratch, .{}, tolerance, &polys);
+                try self.fillWith(scratch, .of(&polys, .nonzero, false), &self.state.fill_style, exec);
             },
             .stroke => {
                 if (self.state.transform.invert() == null) return;
@@ -1806,13 +2378,10 @@ pub const Core = struct {
     /// Text as Chrome's software canvas draws it: each glyph's mask
     /// (glyph_mask.zig) blitted at its whole-pixel position, after the
     /// shadow's masks. False where Chrome draws text some other way, which
-    /// the polygon fill stands in for: as paths (past 256px), through a
-    /// filter or an operation that reaches past the glyphs, onto a Display
-    /// P3 bitmap, or in a font skrifa has no outlines for.
+    /// the polygon fill stands in for: as paths (past 256px), or in a font
+    /// skrifa has no outlines for.
     fn drawGlyphMasks(self: *Core, scratch: Allocator, run: *const text.Run, ox: f64, oy: f64, x_scale: f64, style: *const Style, frame: ?skstroke.Style, exec: *const Execution) !bool {
         const state = &self.state;
-        if (state.op.isUnbounded() or self.isP3()) return false;
-        if (parseFilter(state.filter.get()) != .none) return false;
         // Blink draws a squeezed run (maxWidth) at its origin, the canvas
         // moved there and scaled.
         var device = state.sk_ctm;
@@ -1824,14 +2393,9 @@ pub const Core = struct {
         for (run.glyphs.items) |g| {
             if (text.isBitmapOnly(g.font)) continue;
             if (g.font.hinted == null) return false;
-            if (glyph_mask.Strike.drawsAsPath(device, run.font_size, glyphSkew(g))) return false;
+            if (glyph_mask.Strike.drawsAsPath(device, g.size, glyphSkew(g))) return false;
         }
         self.noteEffects(exec);
-        var storage: paint.Gradient = undefined;
-        const src = self.source(style, &storage) orelse return true;
-        if (self.surface.ensure(self.allocator) == null) return true;
-        if (self.hasShadow()) try self.glyphShadow(scratch, run, device, origin, frame, &src);
-
         // The gamma correction for the paint's luminance (mid gray for
         // anything but a color).
         const class: u3 = switch (style.*) {
@@ -1839,17 +2403,14 @@ pub const Core = struct {
             else => glyph_mask.gray_class,
         };
         const lut = glyph_mask.gammaTable(class);
-        const op = state.op;
-        var sink: BoundedSink = .{
-            .surface = &self.surface,
-            .src = &src,
-            .op = op,
-            .clip = if (state.clip) |c| c.mask else null,
-            .buf = try scratch.alloc(u8, self.surface.width),
-            .legacy = self.legacyBlitter(op, &src),
-            .soft = if (state.clip) |c| c.soft else false,
-        };
-        try self.blitGlyphs(scratch, run, device, origin, frame, .{ .gamma = &lut }, &sink);
+        try self.paintDraw(scratch, &.{ .text = .{
+            .run = run,
+            .device = device,
+            .origin = origin,
+            .frame = frame,
+            .src = try self.source(scratch, style),
+            .lut = &lut,
+        } });
         return true;
     }
 
@@ -1857,88 +2418,52 @@ pub const Core = struct {
     /// (its frame). Null under a line dash, a path effect the polygon
     /// stroke stands in for.
     fn textFrame(self: *const Core) ?skstroke.Style {
-        const state = &self.state;
-        const dash = state.lineDash();
-        if (dash.len > 0) {
-            var total: f64 = 0;
-            for (dash) |d| total += d;
-            if (total > 0) return null;
-        }
-        return .{
-            .width = @floatCast(state.line_width),
-            .miter_limit = @floatCast(state.miter_limit),
-            .cap = switch (state.line_cap) {
-                .butt => .butt,
-                .round => .round,
-                .square => .square,
-            },
-            .join = switch (state.line_join) {
-                .miter => .miter,
-                .round => .round,
-                .bevel => .bevel,
-            },
-        };
+        if (self.state.dashes() != null) return null;
+        return self.state.strokeStyle(null);
     }
 
     /// The text's shadow, as the draw looper paints it: the run drawn
     /// with the canvas matrix moved by the offset, each glyph's mask
     /// blurred on its own (or, unblurred, corrected for the shadow's
     /// color), in the shadow color times the source's alpha.
-    fn glyphShadow(self: *Core, scratch: Allocator, run: *const text.Run, device: skgeom.Matrix, origin: skgeom.Point, frame: ?skstroke.Style, src: *const paint.Source) !void {
+    fn glyphShadow(self: *Core, scratch: Allocator, t: *const Draw.Text, src: *const paint.Source) !void {
         const state = &self.state;
-        const moved = BlinkPath.CanvasMatrix.postTranslate(device, @floatCast(state.shadow_offset_x), @floatCast(state.shadow_offset_y));
+        const device = BlinkPath.CanvasMatrix.postTranslate(t.device, @floatCast(state.shadow_offset_x), @floatCast(state.shadow_offset_y));
         const c = &state.shadow_color;
-        const rgb: [3]u8 = .{ c.r8(), c.g8(), c.b8() };
         var lut: [256]u8 = undefined;
         const finish: glyph_mask.Finish = if (state.shadow_blur > 0) .{
             .blur = blur.Plan.init(@as(f32, @floatCast(state.shadow_blur * 0.5))),
         } else blk: {
-            lut = glyph_mask.gammaTable(if (src.* == .solid) glyph_mask.luminanceClass(rgb[0], rgb[1], rgb[2]) else glyph_mask.gray_class);
+            lut = glyph_mask.gammaTable(if (src.* == .solid) glyph_mask.luminanceClass(c.r8(), c.g8(), c.b8()) else glyph_mask.gray_class);
             break :blk .{ .gamma = &lut };
         };
-        const solid_alpha: ?u8 = switch (src.*) {
-            .solid => |v| v[3],
-            else => null,
-        };
-        const alpha: f32 = c.a * (if (solid_alpha) |a| @as(f32, @floatFromInt(a)) / 255 else 1);
         var sink: GlyphShadowSink = .{
             .core = self,
             .src = src,
-            .shadow_src = .{ .solid = paint.premulColor(rgb[0], rgb[1], rgb[2], style_color.toByte(alpha)) },
-            .solid = solid_alpha != null,
+            .shadow = self.shadowPaint(src),
             .buf = try scratch.alloc(u8, self.surface.width),
         };
-        if (solid_alpha != null) sink.legacy = self.legacyBlitter(state.op, &sink.shadow_src);
-        if (src.* == .gradient) sink.gradient_color = .{
-            @as(f32, @floatFromInt(rgb[0])) / 255 * c.a,
-            @as(f32, @floatFromInt(rgb[1])) / 255 * c.a,
-            @as(f32, @floatFromInt(rgb[2])) / 255 * c.a,
-            c.a,
-        };
-        try self.blitGlyphs(scratch, run, moved, origin, frame, finish, &sink);
+        try self.blitGlyphs(scratch, t, device, finish, &sink);
     }
 
-    /// Each glyph's mask under `device`, the run starting at `origin`, cut
+    /// Each glyph's mask under `device`, the run starting at its origin, cut
     /// to the clip's bounds and blitted into `sink` row by row
     /// (SkDraw::paintMasks).
-    fn blitGlyphs(self: *const Core, scratch: Allocator, run: *const text.Run, device: skgeom.Matrix, origin: skgeom.Point, frame: ?skstroke.Style, finish: glyph_mask.Finish, sink: anytype) !void {
+    fn blitGlyphs(self: *const Core, scratch: Allocator, t: *const Draw.Text, device: skgeom.Matrix, finish: glyph_mask.Finish, sink: anytype) !void {
+        const run = t.run;
+        const origin = t.origin;
         // SkMatrix::preTranslate (positionMatrix in drawForBitmapDevice).
         var position = device;
         position.tx += device.sx * origin.x + device.kx * origin.y;
         position.ty += device.ky * origin.x + device.sy * origin.y;
-        var bounds: aaa.IRect = .{ .left = 0, .top = 0, .right = @intCast(self.surface.width), .bottom = @intCast(self.surface.height) };
-        if (self.state.clip) |c| {
-            bounds.left = @max(bounds.left, c.bounds.left);
-            bounds.top = @max(bounds.top, c.bounds.top);
-            bounds.right = @min(bounds.right, c.bounds.right);
-            bounds.bottom = @min(bounds.bottom, c.bounds.bottom);
-        }
+        const bounds = self.clipBounds(self.area(), true)[0];
         for (run.glyphs.items) |g| {
             if (text.isBitmapOnly(g.font)) continue;
             const face = g.font.hinted orelse continue;
-            const strike = glyph_mask.Strike.init(device, run.font_size, glyphSkew(g)) orelse continue;
-            const placed = strike.place(position, .{ .x = @floatCast(g.x), .y = 0 }) orelse continue;
-            const glyph = (try glyph_mask.make(scratch, &strike, face, g.id, placed.sub, frame, finish)) orelse continue;
+            var strike = glyph_mask.Strike.init(device, g.size, glyphSkew(g)) orelse continue;
+            if (g.unhinted) strike.hinted = false;
+            const placed = strike.place(position, .{ .x = @floatCast(g.x), .y = @floatCast(g.y) }) orelse continue;
+            const glyph = (try glyph_mask.make(scratch, &strike, face, g.id, placed.sub, frameOf(g, t.frame), finish)) orelse continue;
             defer scratch.free(glyph.alpha);
             const gx = placed.x + glyph.left;
             const gy = placed.y + glyph.top;
@@ -1959,35 +2484,35 @@ pub const Core = struct {
 
     /// Color bitmap glyphs (emoji): each one's image as Chrome's glyph cache
     /// makes it, drawn as a sprite with the fill's alpha.
-    fn drawColorGlyphs(self: *Core, scratch: Allocator, run: *const text.Run, ox: f64, oy: f64, x_scale: f64) !void {
-        const t = self.state.transform;
-        var storage: paint.Gradient = undefined;
-        const alpha: u8 = if (self.source(&self.state.fill_style, &storage)) |src| switch (src) {
-            .solid => |v| v[3],
-            else => self.alpha8(1),
-        } else return;
+    fn drawColorGlyphs(self: *Core, scratch: Allocator, d: *const Draw.Text, src_: *const paint.Source, is_shadow: bool) !void {
+        const run = d.run;
+        const m2 = d.device;
+        const t: Transform = .{ .a = m2.sx, .b = m2.ky, .c = m2.kx, .d = m2.sy, .e = m2.tx, .f = m2.ty };
+        const alpha: f32 = switch (src_.*) {
+            .solid => |*c| @as(f32, @floatFromInt(c.pm[3])) / 255,
+            else => @floatCast(self.state.global_alpha),
+        };
         for (run.glyphs.items) |g| {
             if (!text.isBitmapOnly(g.font)) continue;
             const size = g.scale * @as(f64, @floatFromInt(g.font.units_per_em));
-            const bitmap = g.font.colorBitmap(g.id, size) orelse continue;
-            if (bitmap.ppem == 0) continue;
-            const k = size / @as(f64, @floatFromInt(bitmap.ppem));
-            const origin = t.apply(.{ .x = ox + g.x * x_scale, .y = oy });
+            const glyph_bitmap = g.font.colorBitmap(g.id, size) orelse continue;
+            if (glyph_bitmap.ppem == 0) continue;
+            const k = f32From(size / @as(f64, @floatFromInt(glyph_bitmap.ppem)));
+            const origin = t.apply(.{ .x = d.origin.x + g.x, .y = d.origin.y });
             if (!(@abs(origin.x) < 1e7 and @abs(origin.y) < 1e7)) continue;
             // Skia positions axis-aligned text to a quarter pixel across
             // (rounded with an eighth's bias), to whole pixels otherwise.
-            var whole_x: f64 = undefined;
+            var whole_x = @floor(origin.x + 0.5);
             var sub_x: f64 = 0;
-            if (t.b == 0 and t.c == 0) {
+            if (!g.whole and t.b == 0 and t.c == 0) {
                 const px = origin.x + 0.125;
                 whole_x = @floor(px);
                 sub_x = @floor((px - whole_x) * 4) / 4;
-            } else {
-                whole_x = @floor(origin.x + 0.5);
             }
             const whole_y = @floor(origin.y + 0.5);
-            const m: [4]f64 = .{ t.a * x_scale * k, t.b * x_scale * k, t.c * k, t.d * k };
-            const img = try bitmap_glyph.render(scratch, bitmap, m, sub_x) orelse continue;
+            const skew = glyphSkew(g);
+            const m: [4]f64 = .{ t.a * k, t.b * k, (t.c + t.a * skew) * k, (t.d + t.b * skew) * k };
+            const img = try bitmap_glyph.render(scratch, scratch, glyph_bitmap, m, sub_x) orelse continue;
             const gx = whole_x + @as(f64, @floatFromInt(img.left));
             const gy = whole_y + @as(f64, @floatFromInt(img.top));
             const src: paint.Source = .{ .image = .{
@@ -2002,45 +2527,11 @@ pub const Core = struct {
             try path.rect(scratch, .{}, gx, gy, @floatFromInt(img.width), @floatFromInt(img.height));
             var polys: Polygons = .{};
             try path.flatten(scratch, .{}, tolerance, &polys);
-            try self.paintPolygons(scratch, .of(&polys, .nonzero, false), src);
+            const shape: Shape = .of(&polys, .nonzero, false);
+            if (is_shadow) try self.drawShadow(scratch, shape, &src) else try self.drawPolygons(scratch, shape, &src);
         }
     }
-
-    // Serialization --------------------------------------------------------
-
-    /// The bitmap as a PNG, unpremultiplied. Null when the canvas has no
-    /// bitmap at all (zero or too large a size).
-    pub fn encodePng(self: *const Core, allocator: Allocator) !?[]u8 {
-        return encodeSurface(allocator, &self.surface);
-    }
 };
-
-/// A bitmap as a PNG. Null when there is no bitmap (zero or too large a
-/// size).
-pub fn encodeSurface(allocator: Allocator, surface: *const Surface) !?[]u8 {
-    const width = surface.width;
-    const height = surface.height;
-    if (!Surface.hasBitmap(width, height)) return null;
-    const len = @as(u64, width) * height * 4;
-    if (len > 256 * 1024 * 1024) return null;
-    const rgba = try allocator.alloc(u8, @intCast(len));
-    defer allocator.free(rgba);
-    surface.read(0, 0, width, height, rgba);
-    return try png.encode(allocator, width, height, rgba);
-}
-
-/// A `data:image/png;base64,...` URL for the bitmap, or "data:," when
-/// there is none.
-pub fn dataUrl(allocator: Allocator, surface: *const Surface) ![]const u8 {
-    const bytes = (try encodeSurface(allocator, surface)) orelse return "data:,";
-    defer allocator.free(bytes);
-    const prefix = "data:image/png;base64,";
-    const encoder = std.base64.standard.Encoder;
-    const out = try allocator.alloc(u8, prefix.len + encoder.calcSize(bytes.len));
-    @memcpy(out[0..prefix.len], prefix);
-    _ = encoder.encode(out[prefix.len..], bytes);
-    return out;
-}
 
 const BoundedSink = struct {
     surface: *Surface,
@@ -2057,14 +2548,9 @@ const BoundedSink = struct {
         const n = coverage.len;
         const out = self.buf[0..n];
         for (coverage, out) |c, *o| o.* = raster.coverageAlpha(c);
-        const ux: usize = @intCast(x0);
-        const uy: usize = @intCast(y);
-        if (self.clip) |mask| {
-            const m = mask[uy * self.surface.width + ux ..][0..n];
-            for (out, m) |*o, mv| o.* = paint.mulDiv255Round(o.*, mv);
-        }
-        const pixels = self.surface.row(uy)[ux * 4 ..][0 .. n * 4];
-        paint.compositeSpan(pixels, y, x0, out, self.src, self.op, self.surface.opaque_);
+        self.clipRow(x0, y, out);
+        const pixels = self.span(x0, y, @intCast(n));
+        paint.compositeSpan(pixels, self.surface.format, y, x0, out, self.src, self.op, self.surface.opaque_);
     }
 
     // Skia's blits (aaa.fillPath), each blended as Chrome's blitter
@@ -2154,8 +2640,9 @@ const BoundedSink = struct {
     }
 
     fn span(self: *BoundedSink, x: i32, y: i32, w: i32) []u8 {
-        const ux: usize = @intCast(x);
-        return self.surface.row(@intCast(y))[ux * 4 ..][0 .. @as(usize, @intCast(w)) * 4];
+        const ux: usize = @intCast(x - self.surface.x0);
+        const step = self.surface.format.bytes();
+        return self.surface.row(@intCast(y - self.surface.y0))[ux * step ..][0 .. @as(usize, @intCast(w)) * step];
     }
 
     fn keepOpaque(self: *BoundedSink, px: []u8) void {
@@ -2200,7 +2687,7 @@ const BoundedSink = struct {
             self.keepOpaque(px);
             return;
         }
-        paint.compositeSpan(px, y, x0, out, self.src, self.op, self.surface.opaque_);
+        paint.compositeSpan(px, self.surface.format, y, x0, out, self.src, self.op, self.surface.opaque_);
     }
 };
 
@@ -2233,6 +2720,12 @@ const OffsetMaskSink = struct {
     }
 };
 
+/// How a glyph is thickened: strokeText's stroke, and the fake bold.
+fn frameOf(g: text.Glyph, stroke: ?skstroke.Style) ?skstroke.Style {
+    if (g.synthetic_bold) return glyph_mask.boldFrame(stroke, g.size);
+    return stroke;
+}
+
 /// Skia's fake italic for a glyph (SkFont::setSkewX(-1/4)).
 fn glyphSkew(g: text.Glyph) f32 {
     return if (g.synthetic_italic) -0.25 else 0;
@@ -2245,49 +2738,17 @@ const GlyphShadowSink = struct {
     core: *Core,
     /// The draw's own source.
     src: *const paint.Source,
-    /// The shadow color times a solid source's alpha.
-    shadow_src: paint.Source,
-    solid: bool,
+    shadow: Core.ShadowPaint,
     buf: []u8,
-    legacy: ?paint.Legacy = null,
-    /// For a gradient: the shadow color, premultiplied.
-    gradient_color: ?[4]f32 = null,
 
     pub fn blitMaskRow(self: *GlyphShadowSink, x: i32, y: i32, alphas: []const u8) void {
-        const core = self.core;
-        const state = &core.state;
+        const surface = &self.core.surface;
         const out = self.buf[0..alphas.len];
         @memcpy(out, alphas);
         const ux: usize = @intCast(x);
-        const uy: usize = @intCast(y);
-        const width = core.surface.width;
-        const clip_row: ?[]const u8 = if (state.clip) |cl| cl.mask[uy * width + ux ..][0..out.len] else null;
-        const px = core.surface.row(uy)[ux * 4 ..][0 .. out.len * 4];
-        defer if (core.surface.opaque_) {
-            var i: usize = 3;
-            while (i < px.len) : (i += 4) px[i] = 255;
-        };
-        if (clip_row) |cr| {
-            for (out, cr) |*o, m| o.* = paint.mulDiv255Round(o.*, m);
-        }
-        if (self.gradient_color) |gc| {
-            paint.gradientShadowSpan(px, y, x, out, self.src, gc, state.shadow_offset_x, state.shadow_offset_y, state.op);
-            return;
-        }
-        if (!self.solid) {
-            const py = @as(f64, @floatFromInt(y)) + 0.5 - state.shadow_offset_y;
-            for (out, 0..) |*cv, i| {
-                if (cv.* == 0) continue;
-                const xi = x + @as(i32, @intCast(i));
-                const sx = @as(f64, @floatFromInt(xi)) + 0.5 - state.shadow_offset_x;
-                cv.* = paint.mulDiv255Round(cv.*, paint.sampleAlpha(self.src, sx, py, xi, y));
-            }
-        }
-        if (self.legacy) |l| {
-            l.maskRow(px, out);
-            return;
-        }
-        paint.compositeSpan(px, y, x, out, &self.shadow_src, state.op, false);
+        const step = surface.format.bytes();
+        const px = surface.row(@intCast(y))[ux * step ..][0 .. out.len * step];
+        self.shadow.blend(self.core, self.src, px, surface.format, ux, y, out, self.core.state.op, .mask);
     }
 };
 
@@ -2434,13 +2895,19 @@ pub fn Methods(comptime Ctx: type) type {
         pub fn getFilter(self: *const Ctx) []const u8 {
             return self._core.state.filter.get();
         }
-        pub fn setFilter(self: *Ctx, value: []const u8) void {
-            if (!isFilter(value)) return;
+        pub fn setFilter(self: *Ctx, value: []const u8, exec: *const Execution) void {
+            _ = filters.parse(exec.local_arena, value, self._core.state.font.size) catch return;
             _ = self._core.state.filter.set(value);
         }
 
-        pub fn getFont(self: *const Ctx) []const u8 {
-            return self._core.state.fontString();
+        pub fn getFont(self: *const Ctx, exec: *const Execution) ![]const u8 {
+            const state = &self._core.state;
+            const font = state.fontString();
+            if (state.font_variant_caps != .@"small-caps") return font;
+            // After the style and weight, before the size.
+            const px = std.mem.indexOf(u8, font, "px ") orelse return font;
+            const at = if (std.mem.lastIndexOfScalar(u8, font[0..px], ' ')) |i| i + 1 else 0;
+            return std.mem.concat(exec.local_arena, u8, &.{ font[0..at], "small-caps ", font[at..] });
         }
         pub fn setFont(self: *Ctx, value: []const u8, exec: *const Execution) !void {
             return self._core.setFont(value, exec);
@@ -2506,6 +2973,7 @@ pub fn Methods(comptime Ctx: type) type {
         }
         pub fn setLang(self: *Ctx, value: []const u8, exec: *const Execution) !void {
             const state = &self._core.state;
+            state.font_stretch = .normal;
             if (state.lang.set(value)) {
                 state.lang_overflow = null;
             } else {
@@ -2533,6 +3001,7 @@ pub fn Methods(comptime Ctx: type) type {
             return .{
                 .alpha = a.alpha,
                 .colorSpace = if (std.mem.eql(u8, a.colorSpace, "display-p3")) "display-p3" else "srgb",
+                .colorType = if (std.mem.eql(u8, a.colorType, "float16")) "float16" else "unorm8",
                 .desynchronized = a.desynchronized,
                 .willReadFrequently = a.willReadFrequently,
             };
@@ -2588,12 +3057,18 @@ pub fn Methods(comptime Ctx: type) type {
             if (!PathBuilder.finite(.{ angle, x, y })) return error.TypeError;
             return CanvasGradient.init(.{ .conic = .{ .angle = angle, .x = x, .y = y } }, exec);
         }
-        pub fn createPattern(_: *const Ctx, image: ImageSource, repetition_: js.Value, exec: *const Execution) !?*CanvasPattern {
+        pub fn createPattern(self: *const Ctx, image: js.Value, repetition_: js.Value, exec: *const Execution) !?*CanvasPattern {
             // [LegacyNullToEmptyString]
             const value: []const u8 = if (repetition_.isNull()) "" else try repetition_.toStringSlice();
-            const repetition = CanvasPattern.parseRepetition(value) orelse return error.SyntaxError;
-            const snap = (try snapshot(image, exec)) orelse return null;
-            return try CanvasPattern.init(repetition, snap.width, snap.height, snap.pixels, exec);
+            const source = try imageSource(image, exec);
+            const repetition = CanvasPattern.parseRepetition(value) orelse {
+                return exec.js.fail(error.SyntaxError, "The provided type ('{s}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.", .{value});
+            };
+            const snap = (try snapshot(source, .createPattern, exec)) orelse return null;
+            const pixels = try snap.pixelsIn(self._core.colorSpace(), exec.local_arena);
+            const pattern = try CanvasPattern.init(repetition, snap.bitmap.width, snap.bitmap.height, pixels, exec);
+            pattern._tainted = snap.tainted;
+            return pattern;
         }
 
         // Rectangles --------------------------------------------------------
@@ -2712,7 +3187,7 @@ pub fn Methods(comptime Ctx: type) type {
 
         pub fn drawImage(
             self: *Ctx,
-            image: ImageSource,
+            image: js.Value,
             a: f64,
             b: f64,
             c: ?f64,
@@ -2728,11 +3203,21 @@ pub fn Methods(comptime Ctx: type) type {
             for (optional) |o| {
                 if (o != null) count += 1;
             }
-            if (count != 0 and count != 2 and count != 6) return error.TypeError;
-            const snap = (try snapshot(image, exec)) orelse return;
-            const iw: f64 = @floatFromInt(snap.width);
-            const ih: f64 = @floatFromInt(snap.height);
+            if (count != 0 and count != 2 and count != 6) {
+                return exec.js.fail(error.TypeError, "Valid arities are: [3, 5, 9], but {d} arguments provided.", .{count + 3});
+            }
+            var snap = (try snapshot(try imageSource(image, exec), .drawImage, exec)) orelse return;
             const core = &self._core;
+            if (snap.svg) |svg| {
+                // An SVG image without a size of its own goes by the canvas'.
+                const size = svg.sizeIn(core.surface.width, core.surface.height);
+                svg.width = @floatFromInt(size.width);
+                svg.height = @floatFromInt(size.height);
+                snap.bitmap.width = size.width;
+                snap.bitmap.height = size.height;
+            }
+            const iw: f64 = @floatFromInt(snap.bitmap.width);
+            const ih: f64 = @floatFromInt(snap.bitmap.height);
             const scratch = exec.local_arena;
             switch (count) {
                 0 => try core.drawImage(scratch, snap, 0, 0, iw, ih, a, b, iw, ih, exec),
@@ -2746,12 +3231,12 @@ pub fn Methods(comptime Ctx: type) type {
             width: i32,
         };
 
-        pub fn createImageData(_: *const Ctx, first: WidthOrImageData, height_: ?i32, settings: ?ImageData.ConstructorSettings, exec: *Execution) !*ImageData {
+        pub fn createImageData(self: *const Ctx, first: WidthOrImageData, height_: ?i32, settings: ?ImageData.ConstructorSettings, exec: *Execution) !*ImageData {
             switch (first) {
                 .width => |width| {
                     const height = height_ orelse return error.TypeError;
                     if (width == 0 or height == 0) return error.IndexSizeError;
-                    return ImageData.init(@abs(width), @abs(height), settings, exec);
+                    return ImageData.initIn(@abs(width), @abs(height), settings, self._core.dataSpace(), exec);
                 },
                 .image_data => |image_data| {
                     return try ImageData.create(image_data._width, image_data._height, .{ .color_space = image_data._color_space }, exec) orelse error.IndexSizeError;
@@ -2785,151 +3270,15 @@ pub fn Methods(comptime Ctx: type) type {
 fn setSpacing(state: *State, value: []const u8, comptime which: enum { letter, word }) void {
     var buf: [32]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    const px = text.parseSpacing(value, state.font.size, &w) orelse return;
+    const gap = text.parseSpacing(value, &w) orelse return;
     switch (which) {
         .letter => {
             if (!state.letter_spacing.set(w.buffered())) return;
-            state.letter_spacing_px = px;
+            state.letter_gap = gap;
         },
         .word => {
             if (!state.word_spacing.set(w.buffered())) return;
-            state.word_spacing_px = px;
+            state.word_gap = gap;
         },
     }
-}
-
-/// A plausible CSS filter value: "none" or a list of filter functions.
-fn isFilter(value: []const u8) bool {
-    const v = std.mem.trim(u8, value, " \t\n\r");
-    if (std.mem.eql(u8, v, "none")) return true;
-    if (v.len == 0 or v.len > 64) return false;
-    const functions = [_][]const u8{ "url(", "blur(", "brightness(", "contrast(", "drop-shadow(", "grayscale(", "hue-rotate(", "invert(", "opacity(", "saturate(", "sepia(" };
-    var rest = v;
-    while (rest.len > 0) {
-        var matched = false;
-        for (functions) |f| {
-            if (std.mem.startsWith(u8, rest, f)) {
-                const close = std.mem.indexOfScalar(u8, rest, ')') orelse return false;
-                rest = std.mem.trimStart(u8, rest[close + 1 ..], " ");
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) return false;
-    }
-    return true;
-}
-
-/// A filter as drawing sees it: none, a chain of color matrices (the ones
-/// drawn), or one with a function that isn't drawn (ignored).
-const Filter = union(enum) {
-    none,
-    color: ColorFilter,
-    unsupported,
-};
-
-/// Color matrices (row-major 4x5, colors in 0-1) applied in turn.
-const ColorFilter = struct {
-    const max = 8;
-    matrices: [max][20]f32 = undefined,
-    len: usize = 0,
-
-    /// A premultiplied pixel through the matrices, as Skia's raster
-    /// pipeline runs them: unpremultiplied, the matrix (fused
-    /// multiply-adds), clamped, premultiplied again, then stored rounded.
-    fn apply(self: *const ColorFilter, p: [4]u8) [4]u8 {
-        var c: [4]f32 = .{
-            @as(f32, @floatFromInt(p[0])) * (1.0 / 255.0),
-            @as(f32, @floatFromInt(p[1])) * (1.0 / 255.0),
-            @as(f32, @floatFromInt(p[2])) * (1.0 / 255.0),
-            @as(f32, @floatFromInt(p[3])) * (1.0 / 255.0),
-        };
-        for (self.matrices[0..self.len]) |*m| {
-            const inv: f32 = if (1.0 / c[3] < std.math.inf(f32)) 1.0 / c[3] else 0;
-            const u: [4]f32 = .{ c[0] * inv, c[1] * inv, c[2] * inv, c[3] };
-            var out: [4]f32 = undefined;
-            for (0..4) |row| {
-                const r = m[row * 5 ..][0..5];
-                const v = @mulAdd(f32, u[0], r[0], @mulAdd(f32, u[1], r[1], @mulAdd(f32, u[2], r[2], @mulAdd(f32, u[3], r[3], r[4]))));
-                out[row] = std.math.clamp(v, 0, 1);
-            }
-            c = .{ out[0] * out[3], out[1] * out[3], out[2] * out[3], out[3] };
-        }
-        var result: [4]u8 = undefined;
-        for (c, 0..) |v, k| result[k] = @intFromFloat(@round(v * 255));
-        return result;
-    }
-};
-
-fn parseFilter(value: []const u8) Filter {
-    const whitespace = " \t\n\r";
-    var rest = std.mem.trim(u8, value, whitespace);
-    if (std.mem.eql(u8, rest, "none")) return .none;
-    var filter: ColorFilter = .{};
-    while (rest.len > 0) {
-        const name = "grayscale(";
-        if (!std.ascii.startsWithIgnoreCase(rest, name)) return .unsupported;
-        const close = std.mem.indexOfScalar(u8, rest, ')') orelse return .unsupported;
-        const amount = filterAmount(std.mem.trim(u8, rest[name.len..close], whitespace)) orelse return .unsupported;
-        if (filter.len == ColorFilter.max) return .unsupported;
-        filter.matrices[filter.len] = grayscaleMatrix(amount);
-        filter.len += 1;
-        rest = std.mem.trimStart(u8, rest[close + 1 ..], whitespace);
-    }
-    return .{ .color = filter };
-}
-
-/// A filter function's amount: a number or a percentage, 1 when left out,
-/// at most 1. Null when negative or not a number.
-fn filterAmount(arg: []const u8) ?f64 {
-    if (arg.len == 0) return 1;
-    const percent = arg[arg.len - 1] == '%';
-    const digits = if (percent) arg[0 .. arg.len - 1] else arg;
-    if (digits.len == 0) return null;
-    // Only CSS number characters (no "inf" or "nan").
-    for (digits) |ch| {
-        if (!(std.ascii.isDigit(ch) or ch == '.' or ch == '+' or ch == '-' or ch == 'e' or ch == 'E')) return null;
-    }
-    var v = std.fmt.parseFloat(f64, digits) catch return null;
-    if (percent) v /= 100;
-    if (!(v >= 0) or !std.math.isFinite(v)) return null;
-    return @min(v, 1);
-}
-
-/// Blink's grayscale() matrix: the Filter Effects spec's, with float
-/// coefficients and the amount in double.
-fn grayscaleMatrix(amount: f64) [20]f32 {
-    const k = std.math.clamp(1 - amount, 0, 1);
-    const f = struct {
-        fn c(a: f32, b: f32, x: f64) f32 {
-            return @floatCast(@as(f64, a) + @as(f64, b) * x);
-        }
-    }.c;
-    return .{
-        f(0.2126, 0.7874, k),  f(0.7152, -0.7152, k), f(0.0722, -0.0722, k), 0, 0,
-        f(0.2126, -0.2126, k), f(0.7152, 0.2848, k),  f(0.0722, -0.0722, k), 0, 0,
-        f(0.2126, -0.2126, k), f(0.7152, -0.7152, k), f(0.0722, 0.9278, k),  0, 0,
-        0,                     0,                     0,                     1, 0,
-    };
-}
-
-const testing = std.testing;
-test "context2d: filter values" {
-    try testing.expect(isFilter("none"));
-    try testing.expect(isFilter("blur(2px)"));
-    try testing.expect(isFilter("grayscale(50%) blur(1px)"));
-    try testing.expect(!isFilter("bogus"));
-}
-
-test "context2d: drawn filters" {
-    try testing.expect(parseFilter(" none ") == .none);
-    try testing.expectEqual(2, parseFilter("grayscale(1) GRAYSCALE(50%)").color.len);
-    try testing.expectEqual(1, parseFilter("grayscale()").color.len);
-    // Not drawn: other functions, negative or non-numeric amounts.
-    try testing.expect(parseFilter("blur(2px)") == .unsupported);
-    try testing.expect(parseFilter("grayscale(1) blur(1px)") == .unsupported);
-    try testing.expect(parseFilter("grayscale(-1)") == .unsupported);
-    try testing.expect(parseFilter("grayscale(inf)") == .unsupported);
-    // Amounts over 1 are 1.
-    try testing.expectEqual(grayscaleMatrix(1), parseFilter("grayscale(300%)").color.matrices[0]);
 }

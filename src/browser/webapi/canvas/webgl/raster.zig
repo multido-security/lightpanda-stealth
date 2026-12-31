@@ -19,11 +19,12 @@
 //! drawArrays / drawElements: vertex fetch, the vertex shader, primitive
 //! assembly, clipping, rasterization and the per-fragment operations.
 //!
-//! One sample per pixel, at its center (no multisampling: an antialiased
-//! context's edges are aliased). Triangles follow a top-left fill rule on a
-//! 1/256 pixel grid; varyings are perspective-correct. Lines are 1 pixel wide
-//! (diamond-exit approximated by a DDA, interpolated by the pixel center's
-//! projection on the line), points are squares of gl_PointSize. Where
+//! Triangles follow a top-left fill rule on a 1/256 pixel grid; varyings are
+//! perspective-correct. On a multisampled target (an antialiased context's
+//! drawing buffer) coverage, depth and stencil are per sample and the shader
+//! runs once per pixel, at its center. Lines there are rectangles; without
+//! samples a DDA (approximating diamond-exit), interpolated by the pixel
+//! center's projection on the line. Points are squares of gl_PointSize. Where
 //! Chrome's pixels depend on its GPU, they follow Chrome on Intel (Mesa,
 //! ANGLE's GL backend), checked by tests/canvas/webgl_render.html.
 //!
@@ -40,6 +41,8 @@ const State = @import("State.zig");
 const objects = @import("objects.zig");
 const texture = @import("texture.zig");
 const sampler = @import("sampler.zig");
+const multisample = @import("multisample.zig");
+const feedback = @import("feedback.zig");
 
 const Allocator = std.mem.Allocator;
 const VertexAttrib = objects.VertexAttrib;
@@ -104,6 +107,13 @@ fn validate(s: *State, mode: u32, count: i32, instances: i32) ?*objects.WebGLPro
         s.setGlError(gl.INVALID_OPERATION);
         return null;
     }
+    // A uniform block's buffer must hold all of it.
+    for (prog.blocks, p._block_bindings) |*block, binding| {
+        if (s.uniform_bindings[binding].bytes().len < block.size) {
+            s.setError(gl.INVALID_OPERATION);
+            return null;
+        }
+    }
     return p;
 }
 
@@ -160,8 +170,9 @@ pub fn drawArrays(s: *State, mode: u32, first: i32, count: i32, instances: i32) 
     const p = validate(s, mode, count, instances) orelse return;
     if (first < 0) return s.setError(gl.INVALID_VALUE);
     if (!checkDivisors(s, p)) return;
-    const target = s.drawTarget() orelse return;
-    if (count == 0 or instances == 0 or s.rasterizer_discard) return;
+    const captures = feedback.validate(s, mode, false, @intCast(count), @intCast(instances)) orelse return;
+    const target = (try s.rasterTarget()) orelse return;
+    if (count == 0 or instances == 0 or (s.rasterizer_discard and !captures)) return;
     try draw(s, p, target, mode, .{ .arrays = .{ .first = @intCast(first), .count = @intCast(count) } }, @intCast(instances));
 }
 
@@ -178,7 +189,8 @@ pub fn drawElements(s: *State, mode: u32, count: i32, type_: u32, offset: i64, i
     if (@mod(offset, size) != 0) return s.setError(gl.INVALID_OPERATION);
     const buffer = s.vao().element_buffer orelse return s.setError(gl.INVALID_OPERATION);
     if (!checkDivisors(s, p)) return;
-    const target = s.drawTarget() orelse return;
+    _ = feedback.validate(s, mode, true, 0, 0) orelse return;
+    const target = (try s.rasterTarget()) orelse return;
     if (count == 0 or instances == 0 or s.rasterizer_discard) return;
     // Out of range indices are dropped (robust buffer access, no error).
     const data = buffer._data;
@@ -226,7 +238,7 @@ const Source = union(enum) {
 };
 
 /// A processed vertex: clip-space position and the vertex shader's varyings.
-const Vert = struct {
+pub const Vert = struct {
     pos: [4]f32,
     point_size: f32,
     vary: []u32,
@@ -252,6 +264,10 @@ const Raster = struct {
     uniforms: []const u32,
     exec: *glsl.Exec,
     target: State.Target,
+    // The target's samples: where they are in a pixel, in subpixels.
+    positions: []const [2]u8,
+    // Each sample's depth in the current pixel.
+    sample_z: [multisample.max_samples]f32 = undefined,
     // Where fragments may land: viewport ∩ scissor ∩ target.
     x0: i32,
     y0: i32,
@@ -274,6 +290,10 @@ const Raster = struct {
     // Set when implicit texture lookups need a level of detail: triangles
     // are then shaded by 2x2 quads.
     lod: ?*sampler.Lod = null,
+    // EXT_clip_control: -1 for an upper left origin, and clip-space depth
+    // from 0.
+    flip: f32,
+    zero_to_one: bool,
 
     fn varyingSlots(self: *const Raster) usize {
         return self.prog.varying_slots;
@@ -282,12 +302,13 @@ const Raster = struct {
     fn toWindow(self: *const Raster, v: Vert) WinVert {
         const inv_w = 1.0 / v.pos[3];
         const nx = v.pos[0] * inv_w;
-        const ny = v.pos[1] * inv_w;
+        const ny = v.pos[1] * inv_w * self.flip;
         const nz = v.pos[2] * inv_w;
+        const range = self.depth_far - self.depth_near;
         return .{
             .x = nx * self.vp_hw + (self.vp_x + self.vp_hw),
             .y = ny * self.vp_hh + (self.vp_y + self.vp_hh),
-            .z = nz * ((self.depth_far - self.depth_near) / 2) + (self.depth_near + self.depth_far) / 2,
+            .z = if (self.zero_to_one) nz * range + self.depth_near else nz * (range / 2) + (self.depth_near + self.depth_far) / 2,
             .inv_w = inv_w,
             .vary = v.vary,
         };
@@ -333,6 +354,9 @@ fn draw(s: *State, p: *objects.WebGLProgram, target: State.Target, mode: u32, so
         .uniforms = p._uniforms,
         .exec = &exec,
         .target = target,
+        .positions = multisample.positions(target.samples),
+        .flip = if (s.clip_origin == gl.UPPER_LEFT_EXT) -1 else 1,
+        .zero_to_one = s.clip_depth_mode == gl.ZERO_TO_ONE_EXT,
         .x0 = 0,
         .y0 = 0,
         .x1 = @intCast(target.width),
@@ -361,7 +385,12 @@ fn draw(s: *State, p: *objects.WebGLProgram, target: State.Target, mode: u32, so
         r.x1 = @min(r.x1, b[0] +| b[2]);
         r.y1 = @min(r.y1, b[1] +| b[3]);
     }
-    if (r.x0 >= r.x1 or r.y0 >= r.y1) return;
+    const f = s.feedback();
+    const captures = f._active and !f._paused;
+    const rasterizes = r.x0 < r.x1 and r.y0 < r.y1 and !s.rasterizer_discard;
+    if (!rasterizes and !captures) return;
+
+    for (prog.blocks, p._block_bindings) |*b, binding| b.read(s.uniform_bindings[binding].bytes(), p._uniforms);
 
     for (prog.outputs) |o| {
         const len = @max(o.array_len, 1);
@@ -412,6 +441,9 @@ fn draw(s: *State, p: *objects.WebGLProgram, target: State.Target, mode: u32, so
             verts[i].pos = out.position;
             verts[i].point_size = out.point_size;
         }
+
+        if (captures) feedback.capture(s, verts);
+        if (!rasterizes) continue;
 
         // Primitive assembly, run by run (split at restart indices).
         var start: usize = 0;
@@ -547,11 +579,12 @@ const Poly = struct {
 };
 
 /// Distance to the clip plane `plane` (>= 0 inside).
-fn planeDist(p: [4]f32, plane: usize) f32 {
+fn planeDist(r: *const Raster, p: [4]f32, plane: usize) f32 {
     const w = p[3];
     return switch (plane) {
-        0 => w + p[2], // near: z >= -w
-        1 => w - p[2], // far: z <= w
+        // EXT_depth_clamp: none of the depth planes.
+        0 => if (r.s.depth_clamp) 0 else if (r.zero_to_one) p[2] else w + p[2], // near: z >= -w
+        1 => if (r.s.depth_clamp) 0 else w - p[2], // far: z <= w
         2 => guard_band * w + p[0],
         3 => guard_band * w - p[0],
         4 => guard_band * w + p[1],
@@ -576,9 +609,9 @@ fn lerpVert(r: *Raster, a: Vert, b: Vert, t: f32) ?Vert {
     return .{ .pos = pos, .point_size = a.point_size, .vary = vary };
 }
 
-fn insideAll(p: [4]f32) bool {
+fn insideAll(r: *const Raster, p: [4]f32) bool {
     for (0..6) |plane| {
-        if (!(planeDist(p, plane) >= 0)) return false;
+        if (!(planeDist(r, p, plane) >= 0)) return false;
     }
     return true;
 }
@@ -590,8 +623,8 @@ fn clipPoly(r: *Raster, poly: *Poly) void {
         for (0..poly.n) |i| {
             const a = poly.v[i];
             const b = poly.v[(i + 1) % poly.n];
-            const da = planeDist(a.pos, plane);
-            const db = planeDist(b.pos, plane);
+            const da = planeDist(r, a.pos, plane);
+            const db = planeDist(r, b.pos, plane);
             if (da >= 0) {
                 if (out.n < max_poly) {
                     out.v[out.n] = a;
@@ -625,7 +658,7 @@ fn triangle(r: *Raster, a: Vert, b: Vert, c: Vert) void {
     poly.v[1] = b;
     poly.v[2] = c;
     poly.n = 3;
-    if (!(insideAll(a.pos) and insideAll(b.pos) and insideAll(c.pos))) clipPoly(r, &poly);
+    if (!(insideAll(r, a.pos) and insideAll(r, b.pos) and insideAll(r, c.pos))) clipPoly(r, &poly);
     if (poly.n < 3) return;
 
     var win: [max_poly]WinVert = undefined;
@@ -639,7 +672,8 @@ fn triangle(r: *Raster, a: Vert, b: Vert, c: Vert) void {
         area += @as(f64, p.x) * q.y - @as(f64, q.x) * p.y;
     }
     if (area == 0 or std.math.isNan(area)) return;
-    const ccw = area > 0;
+    // Facing doesn't follow the clip origin.
+    const ccw = (area > 0) == (r.flip > 0);
     const front = ccw == (r.s.front_face == gl.CCW);
     if (r.s.cull_face) {
         switch (r.s.cull_face_mode) {
@@ -650,7 +684,8 @@ fn triangle(r: *Raster, a: Vert, b: Vert, c: Vert) void {
     }
     // The provoking vertex (flat varyings) is the triangle's last.
     const provoking = c.vary;
-    for (1..poly.n - 1) |i| fill(r, win[0], win[i], win[i + 1], front, provoking);
+    const offset = r.s.polygon_offset_fill;
+    for (1..poly.n - 1) |i| fill(r, win[0], win[i], win[i + 1], front, provoking, offset);
 }
 
 const Fixed = struct { x: i64, y: i64 };
@@ -669,7 +704,7 @@ fn topLeft(dx: i64, dy: i64) bool {
     return dy < 0 or (dy == 0 and dx > 0);
 }
 
-fn fill(r: *Raster, v0: WinVert, v1_: WinVert, v2_: WinVert, front: bool, provoking: []const u32) void {
+fn fill(r: *Raster, v0: WinVert, v1_: WinVert, v2_: WinVert, front: bool, provoking: []const u32, polygon_offset: bool) void {
     if (!(std.math.isFinite(v0.x) and std.math.isFinite(v1_.x) and std.math.isFinite(v2_.x) and std.math.isFinite(v0.y) and std.math.isFinite(v1_.y) and std.math.isFinite(v2_.y))) return;
     var v1 = v1_;
     var v2 = v2_;
@@ -691,11 +726,12 @@ fn fill(r: *Raster, v0: WinVert, v1_: WinVert, v2_: WinVert, front: bool, provok
     const min_y = @min(p0.y, p1.y, p2.y);
     const max_y = @max(p0.y, p1.y, p2.y);
     const half = @as(i64, 1) << (subpixel_bits - 1);
-    // Pixels whose centers are in the bounding box.
-    var bx0: i64 = @divFloor(min_x - half + (@as(i64, 1) << subpixel_bits) - 1, @as(i64, 1) << subpixel_bits);
-    var by0: i64 = @divFloor(min_y - half + (@as(i64, 1) << subpixel_bits) - 1, @as(i64, 1) << subpixel_bits);
-    var bx1: i64 = @divFloor(max_x - half, @as(i64, 1) << subpixel_bits) + 1;
-    var by1: i64 = @divFloor(max_y - half, @as(i64, 1) << subpixel_bits) + 1;
+    // Pixels whose centers are in the bounding box, or any of it with samples.
+    const reach = if (r.target.samples > 1) half else 0;
+    var bx0: i64 = @divFloor(min_x - half - reach + (@as(i64, 1) << subpixel_bits) - 1, @as(i64, 1) << subpixel_bits);
+    var by0: i64 = @divFloor(min_y - half - reach + (@as(i64, 1) << subpixel_bits) - 1, @as(i64, 1) << subpixel_bits);
+    var bx1: i64 = @divFloor(max_x - half + reach, @as(i64, 1) << subpixel_bits) + 1;
+    var by1: i64 = @divFloor(max_y - half + reach, @as(i64, 1) << subpixel_bits) + 1;
     bx0 = @max(bx0, r.x0);
     by0 = @max(by0, r.y0);
     bx1 = @min(bx1, r.x1);
@@ -725,7 +761,7 @@ fn fill(r: *Raster, v0: WinVert, v1_: WinVert, v2_: WinVert, front: bool, provok
 
     // Depth slope, for polygon offset.
     var offset: f32 = 0;
-    if (r.s.polygon_offset_fill) {
+    if (polygon_offset) {
         const ax = v1.x - v0.x;
         const ay = v1.y - v0.y;
         const bx = v2.x - v0.x;
@@ -741,24 +777,28 @@ fn fill(r: *Raster, v0: WinVert, v1_: WinVert, v2_: WinVert, front: bool, provok
         } else {
             offset = r.s.polygon_offset_units * depthUnit(r);
         }
+        const limit = r.s.polygon_offset_clamp;
+        if (limit > 0) offset = @min(offset, limit) else if (limit < 0) offset = @max(offset, limit);
     }
 
-    const tri: Tri = .{
+    var tri: Tri = .{
         .v = .{ v0, v1, v2 },
         .e = .{ .{ .a = e0.a, .b = e0.b, .c = e0.c, .bias = e0.bias }, .{ .a = e1.a, .b = e1.b, .c = e1.c, .bias = e1.bias }, .{ .a = e2.a, .b = e2.b, .c = e2.c, .bias = e2.bias } },
         .area = area_f,
         .offset = offset,
         .provoking = provoking,
     };
+    tri.setSamples(r);
     if (r.lod) |lod| return fillQuads(r, &tri, lod, .{ bx0, by0, bx1, by1 }, front);
     var py: i64 = by0;
     while (py < by1) : (py += 1) {
         var px: i64 = bx0;
         while (px < bx1) : (px += 1) {
             const w = tri.weights(px, py);
-            if (!tri.covers(w)) continue;
+            const mask = tri.coverage(r, w);
+            if (mask == 0) continue;
             const at = interpolate(r, &tri, w);
-            fragment(r, @intCast(px), @intCast(py), at.z, at.inv_w, front, .{ 0.5, 0.5 });
+            fragment(r, @intCast(px), @intCast(py), mask, at.z, at.inv_w, front, .{ 0.5, 0.5 });
         }
     }
 }
@@ -778,6 +818,48 @@ const Tri = struct {
     // Polygon offset.
     offset: f32,
     provoking: []const u32,
+    // From a pixel center's weights to each sample's, and the largest of
+    // these steps by edge.
+    steps: [multisample.max_samples][3]i64 = undefined,
+    reach: [3]i64 = @splat(0),
+
+    fn setSamples(self: *Tri, r: *const Raster) void {
+        if (r.target.samples <= 1) return;
+        for (r.positions, 0..) |p, k| {
+            for (&self.steps[k], &self.reach, self.e) |*step, *reach, e| {
+                step.* = (e.a * (@as(i64, p[0]) - 8) + e.b * (@as(i64, p[1]) - 8)) * (1 << (subpixel_bits - 4));
+                reach.* = @max(reach.*, @as(i64, @intCast(@abs(step.*))));
+            }
+        }
+    }
+
+    /// The samples covered in the pixel with these weights at its center, a
+    /// bit each. Sets their depths too.
+    fn coverage(self: *const Tri, r: *Raster, w: [3]i64) u32 {
+        if (r.target.samples <= 1) return @intFromBool(self.covers(w));
+        var all = true;
+        for (w, self.e, self.reach) |v, e, reach| {
+            if (v + e.bias + reach < 0) return 0;
+            all = all and v + e.bias - reach >= 0;
+        }
+        const wants_depth = r.s.depth_test and r.target.depth != null;
+        var mask: u32 = 0;
+        for (0..r.positions.len) |k| {
+            var at = w;
+            for (&at, self.steps[k]) |*v, step| v.* += step;
+            if (!all and !self.covers(at)) continue;
+            mask |= @as(u32, 1) << @intCast(k);
+            if (wants_depth) r.sample_z[k] = self.depthAt(at);
+        }
+        return mask;
+    }
+
+    fn depthAt(self: *const Tri, w: [3]i64) f32 {
+        const l0 = @as(f32, @floatFromInt(w[0])) / self.area;
+        const l1 = @as(f32, @floatFromInt(w[1])) / self.area;
+        const l2 = @as(f32, @floatFromInt(w[2])) / self.area;
+        return l0 * self.v[0].z + l1 * self.v[1].z + l2 * self.v[2].z + self.offset;
+    }
 
     fn weights(self: *const Tri, px: i64, py: i64) [3]i64 {
         const step: i64 = @as(i64, 1) << subpixel_bits;
@@ -806,7 +888,7 @@ fn interpolate(r: *Raster, t: *const Tri, w: [3]i64) Interpolated {
     const l0 = @as(f32, @floatFromInt(w[0])) / t.area;
     const l1 = @as(f32, @floatFromInt(w[1])) / t.area;
     const l2 = @as(f32, @floatFromInt(w[2])) / t.area;
-    const z = l0 * v0.z + l1 * v1.z + l2 * v2.z + t.offset;
+    const z = t.depthAt(w);
     const b0 = l0 * v0.inv_w;
     const b1 = l1 * v1.inv_w;
     const b2 = l2 * v2.inv_w;
@@ -837,14 +919,17 @@ fn fillQuads(r: *Raster, t: *const Tri, lod: *sampler.Lod, box: [4]i64, front: b
         var qx = box[0] & ~@as(i64, 1);
         while (qx < box[2]) : (qx += 2) {
             var w: [4][3]i64 = undefined;
-            var inside: [4]bool = undefined;
+            var inside: [4]u32 = undefined;
+            var depths: [4][multisample.max_samples]f32 = undefined;
             var any = false;
             for (0..4) |i| {
                 const px = qx + @as(i64, @intCast(i % 2));
                 const py = qy + @as(i64, @intCast(i / 2));
                 w[i] = t.weights(px, py);
-                inside[i] = px >= box[0] and px < box[2] and py >= box[1] and py < box[3] and t.covers(w[i]);
-                any = any or inside[i];
+                const in_box = px >= box[0] and px < box[2] and py >= box[1] and py < box[3];
+                inside[i] = if (in_box) t.coverage(r, w[i]) else 0;
+                depths[i] = r.sample_z;
+                any = any or inside[i] != 0;
             }
             if (!any) continue;
             lod.mode = .record;
@@ -856,10 +941,11 @@ fn fillQuads(r: *Raster, t: *const Tri, lod: *sampler.Lod, box: [4]i64, front: b
             }
             lod.mode = .apply;
             for (0..4) |i| {
-                if (!inside[i]) continue;
+                if (inside[i] == 0) continue;
+                r.sample_z = depths[i];
                 lod.begin(@intCast(i));
                 const at = interpolate(r, t, w[i]);
-                fragment(r, @intCast(qx + @as(i64, @intCast(i % 2))), @intCast(qy + @as(i64, @intCast(i / 2))), at.z, at.inv_w, front, .{ 0.5, 0.5 });
+                fragment(r, @intCast(qx + @as(i64, @intCast(i % 2))), @intCast(qy + @as(i64, @intCast(i / 2))), inside[i], at.z, at.inv_w, front, .{ 0.5, 0.5 });
             }
         }
     }
@@ -895,7 +981,7 @@ fn point(r: *Raster, v: Vert) void {
     // side of the viewport still draws the part that's on it.
     const p = v.pos;
     const w = p[3];
-    if (!(w > 0) or p[2] < -w or p[2] > w) return;
+    if (!(w > 0) or !(planeDist(r, p, 0) >= 0) or !(planeDist(r, p, 1) >= 0)) return;
     if (@abs(p[0]) > w * guard_band or @abs(p[1]) > w * guard_band) return;
     var wv = r.toWindow(v);
     // The center is on the subpixel grid, like triangle vertices.
@@ -908,6 +994,7 @@ fn point(r: *Raster, v: Vert) void {
     const left = wv.x - size / 2;
     const bottom = wv.y - size / 2;
     const inv_size = 1 / size;
+    if (r.target.samples > 1) return samplePoint(r, v, wv, left, bottom, size);
     // Pixels whose centers are in (left, left + size] x [bottom, bottom + size),
     // as Chrome draws them.
     const x0: i32 = @intFromFloat(@max(@floor(left - 0.5) + 1, @as(f32, @floatFromInt(r.x0))));
@@ -923,7 +1010,34 @@ fn point(r: *Raster, v: Vert) void {
             // gl_PointCoord's origin is the upper left.
             const pc: [2]f32 = .{ (cx - left) * inv_size, 1 - (cy - bottom) * inv_size };
             @memcpy(r.frag_vary, v.vary);
-            fragment(r, @intCast(x), @intCast(y), wv.z, wv.inv_w, true, pc);
+            fragment(r, @intCast(x), @intCast(y), 1, wv.z, wv.inv_w, true, pc);
+        }
+    }
+}
+
+/// A point on a multisampled target: the samples in the same square.
+fn samplePoint(r: *Raster, v: Vert, wv: WinVert, left: f32, bottom: f32, size: f32) void {
+    const x0: i32 = @intFromFloat(@max(@floor(left), @as(f32, @floatFromInt(r.x0))));
+    const y0: i32 = @intFromFloat(@max(@floor(bottom), @as(f32, @floatFromInt(r.y0))));
+    const x1: i32 = @intFromFloat(@min(@floor(left + size) + 1, @as(f32, @floatFromInt(r.x1))));
+    const y1: i32 = @intFromFloat(@min(@floor(bottom + size) + 1, @as(f32, @floatFromInt(r.y1))));
+    @memset(&r.sample_z, wv.z);
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            const px: f32 = @floatFromInt(x);
+            const py: f32 = @floatFromInt(y);
+            var mask: u32 = 0;
+            for (r.positions, 0..) |p, k| {
+                const sx = px + @as(f32, @floatFromInt(p[0])) / 16;
+                const sy = py + @as(f32, @floatFromInt(p[1])) / 16;
+                if (sx > left and sx <= left + size and sy >= bottom and sy < bottom + size) mask |= @as(u32, 1) << @intCast(k);
+            }
+            if (mask == 0) continue;
+            const pc: [2]f32 = .{ (px + 0.5 - left) / size, 1 - (py + 0.5 - bottom) / size };
+            @memcpy(r.frag_vary, v.vary);
+            fragment(r, @intCast(x), @intCast(y), mask, wv.z, wv.inv_w, true, pc);
         }
     }
 }
@@ -934,8 +1048,8 @@ fn clipLine(r: *Raster, a_: Vert, b_: Vert) ?[2]Vert {
     var a = a_;
     var b = b_;
     for (0..6) |plane| {
-        const da = planeDist(a.pos, plane);
-        const db = planeDist(b.pos, plane);
+        const da = planeDist(r, a.pos, plane);
+        const db = planeDist(r, b.pos, plane);
         if (da < 0 and db < 0) return null;
         if (da < 0) {
             a = lerpVert(r, a, b, da / (da - db)) orelse return null;
@@ -956,6 +1070,10 @@ fn line(r: *Raster, a: Vert, b: Vert) void {
     const dx = p1.x - p0.x;
     const dy = p1.y - p0.y;
     if (dx == 0 and dy == 0) return;
+    const width = std.math.clamp(r.s.line_width, 1, limits.current.max_line_width);
+    if (r.target.samples > 1) return rectLine(r, p0, p1, dx, dy, width, provoking);
+    // A wide line is that many pixels across the minor axis.
+    const across: i32 = @intFromFloat(@max(1, @round(width)));
     const x_major = @abs(dx) >= @abs(dy);
     const major0 = if (x_major) p0.x else p0.y;
     const major1 = if (x_major) p1.x else p1.y;
@@ -976,32 +1094,49 @@ fn line(r: *Raster, a: Vert, b: Vert) void {
         const c = @as(f32, @floatFromInt(i)) + 0.5;
         const minor = if (x_major) p0.y + dy * ((c - major0) / len) else p0.x + dx * ((c - major0) / len);
         // On a pixel edge, the pixel below or to the left (Chrome).
-        const m: i32 = @as(i32, @intFromFloat(@ceil(minor))) - 1;
-        const x = if (x_major) i else m;
-        const y = if (x_major) m else i;
-        if (x < r.x0 or x >= r.x1 or y < r.y0 or y >= r.y1) continue;
-        // The pixel center projected on the line (ES 3.0 eq. 3.7).
-        const cx = @as(f32, @floatFromInt(x)) + 0.5;
-        const cy = @as(f32, @floatFromInt(y)) + 0.5;
-        const t = ((cx - p0.x) * dx + (cy - p0.y) * dy) / len2;
-        // Perspective-correct interpolation along the line.
-        const b0 = (1 - t) * p0.inv_w;
-        const b1 = t * p1.inv_w;
-        const inv_w = b0 + b1;
-        const k0 = b0 / inv_w;
-        const k1 = b1 / inv_w;
-        for (r.frag_vary, 0..) |*o, k| {
-            if (r.flat[k]) {
-                o.* = provoking[k];
-                continue;
+        const first = @as(i32, @intFromFloat(@ceil(minor - @as(f32, @floatFromInt(across - 1)) / 2))) - 1;
+        var m = first;
+        while (m < first + across) : (m += 1) {
+            const x = if (x_major) i else m;
+            const y = if (x_major) m else i;
+            if (x < r.x0 or x >= r.x1 or y < r.y0 or y >= r.y1) continue;
+            // The pixel center projected on the line (ES 3.0 eq. 3.7).
+            const cx = @as(f32, @floatFromInt(x)) + 0.5;
+            const cy = @as(f32, @floatFromInt(y)) + 0.5;
+            const t = ((cx - p0.x) * dx + (cy - p0.y) * dy) / len2;
+            // Perspective-correct interpolation along the line.
+            const b0 = (1 - t) * p0.inv_w;
+            const b1 = t * p1.inv_w;
+            const inv_w = b0 + b1;
+            const k0 = b0 / inv_w;
+            const k1 = b1 / inv_w;
+            for (r.frag_vary, 0..) |*o, k| {
+                if (r.flat[k]) {
+                    o.* = provoking[k];
+                    continue;
+                }
+                const f0: f32 = @bitCast(p0.vary[k]);
+                const f1: f32 = @bitCast(p1.vary[k]);
+                o.* = @bitCast(k0 * f0 + k1 * f1);
             }
-            const f0: f32 = @bitCast(p0.vary[k]);
-            const f1: f32 = @bitCast(p1.vary[k]);
-            o.* = @bitCast(k0 * f0 + k1 * f1);
+            const z = p0.z + (p1.z - p0.z) * t;
+            fragment(r, @intCast(x), @intCast(y), 1, z, inv_w, true, .{ 0.5, 0.5 });
         }
-        const z = p0.z + (p1.z - p0.z) * t;
-        fragment(r, @intCast(x), @intCast(y), z, inv_w, true, .{ 0.5, 0.5 });
     }
+}
+
+/// A line on a multisampled target: a rectangle around it.
+fn rectLine(r: *Raster, a: WinVert, b: WinVert, dx: f32, dy: f32, width: f32, provoking: []const u32) void {
+    const scale = width / 2 / @sqrt(dx * dx + dy * dy);
+    const nx = -dy * scale;
+    const ny = dx * scale;
+    var v: [4]WinVert = .{ a, a, b, b };
+    for (&v, [4]f32{ 1, -1, -1, 1 }) |*p, side| {
+        p.x += nx * side;
+        p.y += ny * side;
+    }
+    fill(r, v[0], v[1], v[2], true, provoking, false);
+    fill(r, v[0], v[2], v[3], true, provoking, false);
 }
 
 // == Per-fragment operations ==
@@ -1032,11 +1167,28 @@ fn stencilOp(op: u32, v: u8, ref: u8) u8 {
     };
 }
 
-fn fragment(r: *Raster, x: u32, y: u32, z_in: f32, inv_w: f32, front: bool, point_coord: [2]f32) void {
+/// The first samples of `n` that a coverage value covers.
+fn coverageMask(value: f32, n: u32) u32 {
+    const covered: u32 = @intFromFloat(@floor(std.math.clamp(if (std.math.isNan(value)) 0 else value, 0, 1) * @as(f32, @floatFromInt(n)) + 0.5));
+    return (@as(u32, 1) << @intCast(covered)) - 1;
+}
+
+/// Shades a pixel at its center and gives the color to those of its samples
+/// in `coverage` (a bit each) that pass the tests.
+fn fragment(r: *Raster, x: u32, y: u32, coverage: u32, center_z: f32, inv_w: f32, front: bool, point_coord: [2]f32) void {
     const s = r.s;
-    const t = r.target;
-    var z = std.math.clamp(z_in, @min(r.depth_near, r.depth_far), @max(r.depth_near, r.depth_far));
-    if (std.math.isNan(z)) z = 0;
+    const t = &r.target;
+    const samples = t.samples;
+    var mask = coverage;
+    if (samples > 1 and s.sample_coverage) {
+        const covered = coverageMask(s.sample_coverage_value, samples);
+        mask &= if (s.sample_coverage_invert) ~covered else covered;
+        if (mask == 0) return;
+    } else if (samples == 1) r.sample_z[0] = center_z;
+
+    const depth_min = @min(r.depth_near, r.depth_far);
+    const depth_max = @max(r.depth_near, r.depth_far);
+    const z = clampDepth(center_z, depth_min, depth_max);
 
     const stencil_layer = if (s.stencil_test) t.stencil else null;
     const depth_layer = if (s.depth_test) t.depth else null;
@@ -1044,20 +1196,33 @@ fn fragment(r: *Raster, x: u32, y: u32, z_in: f32, inv_w: f32, front: bool, poin
     const writemask: u8 = @truncate(face.writemask);
     const ref = clampRef(face.ref);
 
-    var stencil_value: u8 = 0;
-    var stencil_pass = true;
+    var stencil_values: [multisample.max_samples]u8 = undefined;
+    var stencil_pass = mask;
     if (stencil_layer) |l| {
-        const i = l.offset() + idx(l, x, y);
-        stencil_value = l.image.loadStencil(i);
+        const base = l.offset() + idx(l, x, y);
         const m: u8 = @truncate(face.value_mask);
-        stencil_pass = compare(face.func, ref & m, stencil_value & m);
+        var bits = mask;
+        while (bits != 0) : (bits &= bits - 1) {
+            const k = @ctz(bits);
+            const v = l.image.loadStencil(base + k * l.plane());
+            stencil_values[k] = v;
+            if (!compare(face.func, ref & m, v & m)) stencil_pass &= ~(@as(u32, 1) << @intCast(k));
+        }
+    }
+    if (depth_layer != null) {
+        var bits = mask;
+        while (bits != 0) : (bits &= bits - 1) {
+            const k = @ctz(bits);
+            r.sample_z[k] = clampDepth(r.sample_z[k], depth_min, depth_max);
+        }
     }
     // Skip the shader when tests fail and nothing would be updated.
     if (!r.prog.writes_frag_depth) {
-        var depth_pass = true;
-        if (depth_layer) |l| depth_pass = compare(s.depth_func, l.image.quantizeDepth(z), l.image.loadDepth(l.offset() + idx(l, x, y)));
-        if (!stencil_pass and (stencil_layer == null or face.fail == gl.KEEP or writemask == 0)) return;
-        if (stencil_pass and !depth_pass and (stencil_layer == null or face.zfail == gl.KEEP or writemask == 0)) return;
+        const passed = depthPass(r, depth_layer, x, y, stencil_pass);
+        const updates = stencil_layer != null and writemask != 0;
+        const fails = stencil_pass != mask and updates and face.fail != gl.KEEP;
+        const zfails = passed != stencil_pass and updates and face.zfail != gl.KEEP;
+        if (passed == 0 and !fails and !zfails) return;
     }
 
     const in: glsl.FragmentIn = .{
@@ -1070,31 +1235,45 @@ fn fragment(r: *Raster, x: u32, y: u32, z_in: f32, inv_w: f32, front: bool, poin
     };
     var out: glsl.FragmentOut = .{};
     if (!r.exec.runFragment(&in, &out)) return;
-    if (out.depth) |d| z = std.math.clamp(if (std.math.isNan(d)) 0 else d, 0, 1);
+    if (out.depth) |d| @memset(&r.sample_z, std.math.clamp(if (std.math.isNan(d)) 0 else d, 0, 1));
+    if (samples > 1 and s.sample_alpha_to_coverage and r.outputs[0] == .float) {
+        mask &= coverageMask(@bitCast(out.colors[0][3]), samples);
+        stencil_pass &= mask;
+    }
 
+    const passed = depthPass(r, depth_layer, x, y, stencil_pass);
     if (stencil_layer) |l| {
-        if (!stencil_pass) {
-            writeStencil(l, x, y, stencil_value, stencilOp(face.fail, stencil_value, ref), writemask);
-            return;
+        const base = l.offset() + idx(l, x, y);
+        var bits = mask;
+        while (bits != 0) : (bits &= bits - 1) {
+            const k = @ctz(bits);
+            const bit = @as(u32, 1) << @intCast(k);
+            const op = if (stencil_pass & bit == 0) face.fail else if (passed & bit == 0) face.zfail else face.zpass;
+            const old = stencil_values[k];
+            const v = (old & ~writemask) | (stencilOp(op, old, ref) & writemask);
+            if (v != old) l.image.storeStencil(base + k * l.plane(), v);
         }
     }
-    if (depth_layer) |l| {
-        const i = l.offset() + idx(l, x, y);
-        if (!compare(s.depth_func, l.image.quantizeDepth(z), l.image.loadDepth(i))) {
-            if (stencil_layer) |sl| writeStencil(sl, x, y, stencil_value, stencilOp(face.zfail, stencil_value, ref), writemask);
-            return;
+    if (passed == 0) return;
+    s.samples_passed = true;
+    if (depth_layer) |l| if (s.depth_mask) {
+        const base = l.offset() + idx(l, x, y);
+        var bits = passed;
+        while (bits != 0) : (bits &= bits - 1) {
+            const k = @ctz(bits);
+            l.image.storeDepth(base + k * l.plane(), r.sample_z[k]);
         }
-        if (s.depth_mask) l.image.storeDepth(i, z);
-    }
-    if (stencil_layer) |l| writeStencil(l, x, y, stencil_value, stencilOp(face.zpass, stencil_value, ref), writemask);
+    };
 
     for (t.colors, 0..) |maybe, loc| {
         const l = maybe orelse continue;
         const kind = r.outputs[loc] orelse continue;
         const img = l.image;
-        const i = l.offset() + idx(l, x, y);
+        const base = l.offset() + idx(l, x, y);
         if (img.format.isInteger()) {
-            if (kind == .int or kind == .uint) img.storeInt(i, out.colors[loc], s.color_mask);
+            if (kind != .int and kind != .uint) continue;
+            var bits = passed;
+            while (bits != 0) : (bits &= bits - 1) img.storeInt(base + @ctz(bits) * l.plane(), out.colors[loc], s.color_mask);
             continue;
         }
         if (kind != .float) continue;
@@ -1105,9 +1284,31 @@ fn fragment(r: *Raster, x: u32, y: u32, z_in: f32, inv_w: f32, front: bool, poin
             // GPUs convert the color to the buffer's precision before blending.
             for (&src, 0..) |*c, ch| c.* = Image.quantize(img.format.quant[ch], std.math.clamp(if (std.math.isNan(c.*)) 0 else c.*, 0, 1));
         }
-        const color = if (s.blend) blend(s, src, img.loadColor(i), fixed_point) else src;
-        img.storeColor(i, color, s.color_mask);
+        var bits = passed;
+        while (bits != 0) : (bits &= bits - 1) {
+            const i = base + @ctz(bits) * l.plane();
+            const color = if (s.blend) blend(s, src, img.loadColor(i), fixed_point) else src;
+            img.storeColor(i, color, s.color_mask);
+        }
     }
+}
+
+fn clampDepth(z: f32, min: f32, max: f32) f32 {
+    return if (std.math.isNan(z)) 0 else std.math.clamp(z, min, max);
+}
+
+/// The samples of `mask` that pass the depth test.
+fn depthPass(r: *const Raster, layer: ?State.Target.Layer, x: u32, y: u32, mask: u32) u32 {
+    const l = layer orelse return mask;
+    const base = l.offset() + idx(l, x, y);
+    var out = mask;
+    var bits = mask;
+    while (bits != 0) : (bits &= bits - 1) {
+        const k = @ctz(bits);
+        const pass = compare(r.s.depth_func, l.image.quantizeDepth(r.sample_z[k]), l.image.loadDepth(base + k * l.plane()));
+        if (!pass) out &= ~(@as(u32, 1) << @intCast(k));
+    }
+    return out;
 }
 
 fn isNormalized(f: *const Image.Format) bool {
@@ -1119,11 +1320,6 @@ fn isNormalized(f: *const Image.Format) bool {
 
 fn idx(l: State.Target.Layer, x: u32, y: u32) usize {
     return @as(usize, y) * l.image.width + x;
-}
-
-fn writeStencil(l: State.Target.Layer, x: u32, y: u32, old: u8, new: u8, mask: u8) void {
-    const v = (old & ~mask) | (new & mask);
-    if (v != old) l.image.storeStencil(l.offset() + idx(l, x, y), v);
 }
 
 fn blend(s: *const State, src: [4]f32, dst: [4]f32, fixed_point: bool) [4]f32 {

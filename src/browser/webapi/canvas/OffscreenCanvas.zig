@@ -19,6 +19,7 @@
 const std = @import("std");
 const js = @import("../../js/js.zig");
 
+const Page = @import("../../Page.zig");
 const Blob = @import("../Blob.zig");
 const Canvas = @import("../element/html/Canvas.zig");
 const Surface = @import("Surface.zig");
@@ -27,7 +28,9 @@ const ImageBitmap = @import("ImageBitmap.zig");
 const OffscreenCanvasRenderingContext2D = @import("OffscreenCanvasRenderingContext2D.zig");
 const WebGLRenderingContext = @import("WebGLRenderingContext.zig");
 const WebGL2RenderingContext = @import("WebGL2RenderingContext.zig");
-const PermissionsPolicy = @import("../PermissionsPolicy.zig");
+const GPUCanvasContext = @import("GPUCanvasContext.zig");
+const ImageBitmapRenderingContext = @import("ImageBitmapRenderingContext.zig");
+const image_codec = @import("image_codec.zig");
 
 const Execution = js.Execution;
 const EventTarget = @import("../EventTarget.zig");
@@ -42,6 +45,13 @@ _proto: *EventTarget,
 _width: u32,
 _height: u32,
 _cached: ?DrawingContext = null,
+/// The <canvas> it was made from by transferControlToOffscreen, which shows
+/// what is drawn here.
+_placeholder: ?*Canvas = null,
+/// Moved to another context by postMessage: it has nothing left.
+_detached: bool = false,
+/// In the transfer list of the message being cloned.
+_transferring: bool = false,
 
 /// Since there's no base class rendering contexts inherit from,
 /// we're using tagged union.
@@ -49,6 +59,8 @@ const DrawingContext = union(enum) {
     @"2d": *OffscreenCanvasRenderingContext2D,
     webgl: *WebGLRenderingContext,
     webgl2: *WebGL2RenderingContext,
+    bitmaprenderer: *ImageBitmapRenderingContext,
+    webgpu: *GPUCanvasContext,
 };
 
 pub fn constructor(width: u32, height: u32, exec: *Execution) !*OffscreenCanvas {
@@ -88,16 +100,52 @@ fn sizeChanged(self: *OffscreenCanvas) void {
     switch (cached) {
         .@"2d" => |ctx| ctx._core.resize(self._width, self._height),
         // the drawing buffer follows the size when next used
-        .webgl, .webgl2 => {},
+        else => {},
     }
 }
 
-fn surface(self: *const OffscreenCanvas) Surface {
+/// The pixels it shows, see Canvas.contents.
+pub fn contents(self: *const OffscreenCanvas, allocator: std.mem.Allocator) !image_codec.Bitmap {
     if (self._cached) |cached| switch (cached) {
-        .@"2d" => |ctx| return ctx._core.surface,
-        .webgl, .webgl2 => {},
+        .@"2d" => |ctx| return ctx._core.bitmap(),
+        .bitmaprenderer => |ctx| return ctx.bitmap(),
+        .webgpu => {},
+        inline .webgl, .webgl2 => |ctx| return ctx.bitmap(allocator),
     };
-    return .{ .width = self._width, .height = self._height };
+    return .{ .width = self._width, .height = self._height, .pixels = &.{} };
+}
+
+pub fn isTainted(self: *const OffscreenCanvas) bool {
+    return switch (self._cached orelse return false) {
+        .@"2d" => |ctx| ctx._core.tainted,
+        .bitmaprenderer => |ctx| ctx._tainted,
+        .webgl, .webgl2, .webgpu => false,
+    };
+}
+
+/// It can only be moved. The buffer never leaves the process.
+pub fn structuredSerialize(self: *OffscreenCanvas, writer: *js.StructuredWriter) !void {
+    if (!self._transferring) return error.DataClone;
+    self._transferring = false;
+    writer.writeUint64(@intFromPtr(self));
+}
+
+pub fn structuredDeserialize(reader: *js.StructuredReader, _: *Page) !*OffscreenCanvas {
+    const from: *OffscreenCanvas = @ptrFromInt(try reader.readUint64());
+    return from.transferTo(&reader.local.ctx.execution);
+}
+
+/// A new object in another context takes over the size and the <canvas> it
+/// draws for.
+fn transferTo(self: *OffscreenCanvas, exec: *Execution) !*OffscreenCanvas {
+    const moved = try OffscreenCanvas.constructor(self._width, self._height, exec);
+    moved._placeholder = self._placeholder;
+    if (self._placeholder) |canvas| canvas._offscreen = moved;
+    self._placeholder = null;
+    self._detached = true;
+    self._width = 0;
+    self._height = 0;
+    return moved;
 }
 
 fn getContext(self: *OffscreenCanvas, context_type: []const u8, options: ?js.Value, exec: *Execution) !?DrawingContext {
@@ -108,12 +156,9 @@ fn getContext(self: *OffscreenCanvas, context_type: []const u8, options: ?js.Val
     } else {
         return exec.js.fail(error.TypeError, "Failed to execute 'getContext' on 'OffscreenCanvas': The provided value '{s}' is not a valid enum value of type OffscreenRenderingContextType.", .{context_type});
     }
+    if (self._detached) return exec.js.fail(error.InvalidStateError, "OffscreenCanvas object is detached", .{});
     if (self._cached) |cached| {
-        return switch (cached) {
-            .@"2d" => if (std.mem.eql(u8, context_type, "2d")) cached else null,
-            .webgl => if (std.mem.eql(u8, context_type, "webgl")) cached else null,
-            .webgl2 => if (std.mem.eql(u8, context_type, "webgl2")) cached else null,
-        };
+        return if (std.mem.eql(u8, context_type, @tagName(cached))) cached else null;
     }
 
     if (std.mem.eql(u8, context_type, "2d")) {
@@ -131,55 +176,93 @@ fn getContext(self: *OffscreenCanvas, context_type: []const u8, options: ?js.Val
         return self._cached;
     }
 
-    if (Canvas.isWebGL(context_type)) {
-        exec.page.status.noteUnsupported(.webgl);
-        // As a <canvas>'s, a WebGL context that renders nothing. In a window
-        // only: its calls take the frame.
-        const frame = PermissionsPolicy.executionFrame(exec) orelse return null;
-        if (std.mem.eql(u8, context_type, "webgl")) {
-            const attributes = try Canvas.webglAttributes(options, "OffscreenCanvas", frame);
-            const ctx = try exec._factory.create(WebGLRenderingContext{ ._canvas = .{ .offscreen = self } });
-            ctx.setAttributes(attributes);
-            self._cached = .{ .webgl = ctx };
-            return self._cached;
-        }
-        if (std.mem.eql(u8, context_type, "webgl2")) {
-            const attributes = try Canvas.webglAttributes(options, "OffscreenCanvas", frame);
-            const ctx = try exec._factory.create(WebGL2RenderingContext{ ._canvas = .{ .offscreen = self } });
-            ctx.setAttributes(attributes);
-            self._cached = .{ .webgl2 = ctx };
-            return self._cached;
-        }
+    // Drawn in software, see webgl_impl.zig.
+    if (std.mem.eql(u8, context_type, "webgl")) {
+        const attributes = try Canvas.webglAttributes(options, "OffscreenCanvas", exec);
+        const ctx = try exec._factory.create(WebGLRenderingContext{ ._canvas = .{ .offscreen = self } });
+        ctx.setAttributes(attributes);
+        self._cached = .{ .webgl = ctx };
+    } else if (std.mem.eql(u8, context_type, "webgl2")) {
+        const attributes = try Canvas.webglAttributes(options, "OffscreenCanvas", exec);
+        const ctx = try exec._factory.create(WebGL2RenderingContext{ ._canvas = .{ .offscreen = self } });
+        ctx.setAttributes(attributes);
+        self._cached = .{ .webgl2 = ctx };
+    } else if (std.mem.eql(u8, context_type, "bitmaprenderer")) {
+        self._cached = .{ .bitmaprenderer = try exec._factory.create(ImageBitmapRenderingContext{ ._canvas = .{ .offscreen = self } }) };
+    } else {
+        self._cached = .{ .webgpu = try exec._factory.create(GPUCanvasContext{ ._canvas = .{ .offscreen = self } }) };
     }
-    return null;
+    return self._cached;
 }
 
-/// Resolves to a PNG of the bitmap. A canvas with no pixels rejects with
-/// IndexSizeError, per spec. Other image types fall back to PNG.
-fn convertToBlob(self: *const OffscreenCanvas, _: ?js.Value, exec: *Execution) !js.Promise {
-    if (!Surface.hasBitmap(self._width, self._height)) {
-        return error.IndexSizeError;
+const ImageEncodeOptions = struct {
+    quality: f64 = 1,
+    type: []const u8 = "image/png",
+};
+
+/// Resolves to the bitmap as an image file.
+fn convertToBlob(self: *const OffscreenCanvas, options_: ?ImageEncodeOptions, exec: *Execution) !js.Promise {
+    const options = options_ orelse ImageEncodeOptions{};
+    if (self._detached) return exec.js.fail(error.InvalidStateError, "OffscreenCanvas object is detached.", .{});
+    if (self.isTainted()) return exec.js.fail(error.SecurityError, "Tainted \"OffscreenCanvas\" may not be exported.", .{});
+    if (self._width == 0 or self._height == 0) return exec.js.fail(error.IndexSizeError, "The size of the OffscreenCanvas is zero.", .{});
+    if (self._cached == null) return exec.js.fail(error.InvalidStateError, "The OffscreenCanvas has no rendering context.", .{});
+
+    const arena = exec.local_arena;
+    var b = try self.contents(arena);
+    if (!b.premultiplied) {
+        // Unlike toBlob, by way of premultiplied colors.
+        b.pixels = try b.as(arena, true);
+        b.premultiplied = true;
     }
-    const s = self.surface();
-    const bytes = (try context2d.encodeSurface(exec.local_arena, &s)) orelse return error.IndexSizeError;
-    const blob = try Blob.initFromBytes(bytes, "image/png", exec);
+    if (b.format == .rgba16f) b.is_opaque = false;
+    const format: image_codec.Format = .parse(options.type);
+    const bytes = (try image_codec.encode(arena, b, format, options.quality)) orelse {
+        return exec.js.fail(error.EncodingError, "Encoding of the source image has failed.", .{});
+    };
+    const blob = try Blob.initFromBytes(bytes, format.mime(), exec);
     return exec.js.local.?.resolvePromise(blob);
 }
 
 /// Hands the bitmap over to an ImageBitmap; the canvas starts again with a
 /// transparent one.
 fn transferToImageBitmap(self: *OffscreenCanvas, exec: *Execution) !*ImageBitmap {
-    const cached = self._cached orelse return error.InvalidStateError;
+    if (self._detached) return exec.js.fail(error.InvalidStateError, "Cannot transfer an ImageBitmap from a detached OffscreenCanvas", .{});
+    const cached = self._cached orelse {
+        return exec.js.fail(error.InvalidStateError, "Cannot transfer an ImageBitmap from an OffscreenCanvas with no context", .{});
+    };
+    if (!Surface.hasBitmap(self._width, self._height)) {
+        return exec.js.fail(error.UnknownError, "ImageBitmap construction failed", .{});
+    }
+    const tainted = self.isTainted();
+    const storage = exec._factory.storageAllocator();
+    var b: image_codec.Bitmap = undefined;
     switch (cached) {
         .@"2d" => |ctx| {
-            const s = &ctx._core.surface;
-            const pixels = s.pixels;
-            s.pixels = &.{};
-            return ImageBitmap.initWithPixels(self._width, self._height, pixels, exec);
+            b = ctx._core.bitmap();
+            if (b.format != .rgba8) {
+                // An ImageBitmap has bytes.
+                b.pixels = try b.as(storage, true);
+                b.format = .rgba8;
+                ctx._core.surface.resize(ctx._core.allocator, self._width, self._height);
+            } else {
+                ctx._core.surface.pixels = &.{};
+            }
         },
-        // nothing is rendered: a transparent bitmap
-        .webgl, .webgl2 => return ImageBitmap.initWithPixels(self._width, self._height, &.{}, exec),
+        .bitmaprenderer => |ctx| {
+            b = ctx.bitmap();
+            ctx._bitmap = null;
+            ctx._tainted = false;
+        },
+        .webgpu => b = .{ .width = self._width, .height = self._height, .pixels = &.{} },
+        inline .webgl, .webgl2 => |ctx| {
+            b = try ctx.bitmap(storage);
+            ctx._gl.clearDrawingBuffer();
+        },
     }
+    const bitmap = try ImageBitmap.initWithBitmap(b, exec);
+    bitmap._tainted = tainted;
+    return bitmap;
 }
 
 pub const JsApi = struct {

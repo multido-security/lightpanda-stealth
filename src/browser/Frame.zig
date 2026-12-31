@@ -152,6 +152,9 @@ _queued_events: *std.ArrayList(QueuedEvent) = undefined,
 _image_preloads: std.StringHashMapUnmanaged(*resource_load.ImagePreload) = .empty,
 _stylesheet_preloads: std.StringHashMapUnmanaged(*preload.Stylesheet) = .empty,
 
+// data: images a microtask gives their size to, see resource_load.dataImage.
+_settling_images: std.ArrayList(resource_load.SettlingImage) = .empty,
+
 // How many images have gone out at a higher priority, see
 // resource_load.imagePriority.
 _boosted_images: u8 = 0,
@@ -3206,6 +3209,11 @@ fn dispatchQueuedEvents(self: *Frame) !void {
                 continue;
             }
         }
+
+        // After the event's listeners.
+        defer if (html_element.is(Element.Html.Image)) |image| {
+            if (image._generation == queued.generation) image.settleDecodes(self);
+        };
 
         const element = html_element.asElement();
         switch (queued.kind) {

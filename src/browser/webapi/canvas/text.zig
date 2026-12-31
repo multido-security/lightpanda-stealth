@@ -24,10 +24,14 @@ const std = @import("std");
 
 const geom = @import("geom.zig");
 const truetype = @import("truetype.zig");
+const glyph_mask = @import("glyph_mask.zig");
 const hint = @import("hint.zig");
+const text_script = @import("text_script.zig");
 const font_index = @import("font_index.zig");
 const Path = @import("Path.zig");
+const upperCodepoint = @import("../element/Html.zig").upperCodepoint;
 const text_measure = @import("../../text_measure.zig");
+const computed = @import("../../css/computed.zig");
 
 const Allocator = std.mem.Allocator;
 const Transform = geom.Transform;
@@ -56,9 +60,25 @@ pub const Font = struct {
 };
 
 /// Parses a CSS font shorthand and writes Chrome's serialization of it to
-/// `out`. Null when the value isn't a valid font (and must be ignored).
+/// `out`, small-caps left out. Null when the value isn't a valid font (and must be ignored).
 /// `parent_size` resolves em, % and larger/smaller.
-pub fn parseFont(input: []const u8, parent_size: f64, out: *std.Io.Writer) ?Font {
+pub fn parseFont(input: []const u8, parent_size: f64, viewport: [2]f64, out: *std.Io.Writer) ?Font {
+    const lengths: computed.Lengths = .{
+        .font_size = parent_size,
+        .viewport_width = viewport[0],
+        .viewport_height = viewport[1],
+        .percent_base = parent_size,
+        .font_units = if (parent_size == 10) &default_font_units else &.{},
+    };
+    // The system fonts, all alike in a headless Chrome and on a Linux desktop
+    // without a font setting.
+    const whole = std.mem.trim(u8, input, " \t\n\r\x0c");
+    for ([_][]const u8{ "caption", "icon", "menu", "message-box", "small-caption", "status-bar" }) |name| {
+        if (!eqlIgnoreCase(whole, name)) continue;
+        out.writeAll("16px Arial") catch return null;
+        return .{ .size = 16 };
+    }
+
     var font: Font = .{};
     var s = Scanner{ .text = input };
     var seen_style = false;
@@ -70,12 +90,14 @@ pub fn parseFont(input: []const u8, parent_size: f64, out: *std.Io.Writer) ?Font
     // Up to four of style, variant, weight and stretch, in any order, then
     // the size.
     var size: ?f64 = null;
+    var size_start: usize = 0;
     while (true) {
         s.skipSpace();
         const start = s.pos;
         const word = s.token() orelse return null;
-        if (sizeOf(word, parent_size)) |px| {
+        if (sizeOf(word, lengths)) |px| {
             size = px;
+            size_start = start;
             break;
         }
         if (eqlIgnoreCase(word, "normal")) {
@@ -86,6 +108,17 @@ pub fn parseFont(input: []const u8, parent_size: f64, out: *std.Io.Writer) ?Font
         if (!seen_style and (eqlIgnoreCase(word, "italic") or eqlIgnoreCase(word, "oblique"))) {
             seen_style = true;
             font.style = .italic;
+            if (eqlIgnoreCase(word, "oblique")) {
+                // An angle this small doesn't lean the font.
+                const after = s.pos;
+                s.skipSpace();
+                const angle = s.token() orelse "";
+                const v = lengthOrNumber(angle);
+                if (v != null and eqlIgnoreCase(v.?.unit, "deg")) {
+                    if (@abs(v.?.value) > 90) return null;
+                    if (v.?.value < 14) font.style = .normal;
+                } else s.pos = after;
+            }
             continue;
         }
         if (!seen_variant and eqlIgnoreCase(word, "small-caps")) {
@@ -94,7 +127,7 @@ pub fn parseFont(input: []const u8, parent_size: f64, out: *std.Io.Writer) ?Font
             continue;
         }
         if (!seen_weight) {
-            if (weightOf(word)) |w| {
+            if (weightOf(word, lengths)) |w| {
                 seen_weight = true;
                 font.weight = w;
                 continue;
@@ -107,10 +140,10 @@ pub fn parseFont(input: []const u8, parent_size: f64, out: *std.Io.Writer) ?Font
                 continue;
             }
         }
-        _ = start;
         return null;
     }
     font.size = size.?;
+    const size_word = s.text[size_start..s.pos];
 
     // An optional line-height, which canvas ignores.
     s.skipSpace();
@@ -118,15 +151,22 @@ pub fn parseFont(input: []const u8, parent_size: f64, out: *std.Io.Writer) ?Font
         s.pos += 1;
         s.skipSpace();
         const lh = s.token() orelse return null;
-        if (!eqlIgnoreCase(lh, "normal") and lengthOrNumber(lh) == null) return null;
+        if (!eqlIgnoreCase(lh, "normal") and lengthOrNumber(lh) == null and computed.evalMath(lh, lengths) == null) return null;
     }
 
     if (font.style == .italic) out.writeAll("italic ") catch return null;
-    if (font.small_caps) out.writeAll("small-caps ") catch return null;
     if (font.weight == 700) {
         out.writeAll("bold ") catch return null;
     } else if (font.weight != 400) {
         out.print("{d} ", .{font.weight}) catch return null;
+    }
+    // A keyword is smaller in the monospace family alone.
+    var rest = s;
+    rest.skipSpace();
+    if (eqlIgnoreCase(std.mem.trim(u8, rest.text[rest.pos..], " \t\n\r\x0c"), "monospace")) {
+        for (size_keywords) |k| {
+            if (eqlIgnoreCase(size_word, k.name)) font.size = k.fixed;
+        }
     }
     writeNumber(out, font.size) catch return null;
     out.writeAll("px ") catch return null;
@@ -260,10 +300,13 @@ pub fn familiesOf(serialized: []const u8) []const u8 {
     return serialized[px + 3 ..];
 }
 
-fn weightOf(word: []const u8) ?u16 {
+fn weightOf(word: []const u8, lengths: computed.Lengths) ?u16 {
     if (eqlIgnoreCase(word, "bold")) return 700;
     if (eqlIgnoreCase(word, "bolder")) return 700;
     if (eqlIgnoreCase(word, "lighter")) return 100;
+    if (computed.evalMath(word, lengths)) |q| {
+        return if (q.px) null else @intFromFloat(std.math.clamp(@round(q.value), 1, 1000));
+    }
     const n = std.fmt.parseFloat(f64, word) catch return null;
     if (!std.ascii.isDigit(word[0])) return null;
     if (n < 1 or n > 1000 or n != @floor(n)) return null;
@@ -276,20 +319,32 @@ fn stretchOf(word: []const u8) ?Stretch {
     return std.meta.stringToEnum(Stretch, std.ascii.lowerString(&buf, word));
 }
 
-fn sizeOf(word: []const u8, parent: f64) ?f64 {
-    const keywords = [_]struct { name: []const u8, px: f64 }{
-        .{ .name = "xx-small", .px = 9 },
-        .{ .name = "x-small", .px = 10 },
-        .{ .name = "small", .px = 13 },
-        .{ .name = "medium", .px = 16 },
-        .{ .name = "large", .px = 18 },
-        .{ .name = "x-large", .px = 24 },
-        .{ .name = "xx-large", .px = 32 },
-        .{ .name = "xxx-large", .px = 48 },
-    };
-    for (keywords) |k| if (eqlIgnoreCase(word, k.name)) return k.px;
+/// Blink's kStrictFontSizeTable, for the default size and the fixed one.
+const size_keywords = [_]struct { name: []const u8, px: f64, fixed: f64 }{
+    .{ .name = "xx-small", .px = 9, .fixed = 9 },
+    .{ .name = "x-small", .px = 10, .fixed = 10 },
+    .{ .name = "small", .px = 13, .fixed = 12 },
+    .{ .name = "medium", .px = 16, .fixed = 13 },
+    .{ .name = "large", .px = 18, .fixed = 16 },
+    .{ .name = "x-large", .px = 24, .fixed = 20 },
+    .{ .name = "xx-large", .px = 32, .fixed = 26 },
+    .{ .name = "xxx-large", .px = 48, .fixed = 39 },
+};
+
+/// A canvas' font-relative units: its parent font is 10px sans-serif, and
+/// the root's 16px in the standard font. As Chrome has them with DejaVu Sans
+/// and Times New Roman.
+const default_font_units = [_]struct { []const u8, f64 }{
+    .{ "ex", 6 },        .{ "ch", 6.3623046875 }, .{ "cap", 8 },           .{ "ic", 10 },  .{ "lh", 11 },
+    .{ "rex", 7.34375 }, .{ "rch", 8 },           .{ "rcap", 10.4765625 }, .{ "ric", 16 }, .{ "rlh", 18 },
+};
+
+fn sizeOf(word: []const u8, lengths: computed.Lengths) ?f64 {
+    const parent = lengths.font_size;
+    for (size_keywords) |k| if (eqlIgnoreCase(word, k.name)) return k.px;
     if (eqlIgnoreCase(word, "larger")) return parent * 1.2;
     if (eqlIgnoreCase(word, "smaller")) return parent / 1.2;
+    if (computed.evalMath(word, lengths)) |q| return if (q.px) @max(0, q.value) else null;
     if (word.len == 0 or !(std.ascii.isDigit(word[0]) or word[0] == '.' or word[0] == '+' or word[0] == '-')) return null;
     const len = lengthOrNumber(word) orelse return null;
     const value = len.value;
@@ -297,11 +352,10 @@ fn sizeOf(word: []const u8, parent: f64) ?f64 {
     const unit = len.unit;
     if (unit.len == 0) return if (value == 0) 0 else null;
     if (std.mem.eql(u8, unit, "%")) return value * parent / 100;
-    const px = unitToPx(unit, parent) orelse return null;
-    return value * px;
+    return value * (lengths.factor(unit) orelse return null);
 }
 
-fn unitToPx(unit: []const u8, parent: f64) ?f64 {
+fn unitToPx(unit: []const u8) ?f64 {
     const units = [_]struct { name: []const u8, px: f64 }{
         .{ .name = "px", .px = 1 },
         .{ .name = "pt", .px = 4.0 / 3.0 },
@@ -310,13 +364,8 @@ fn unitToPx(unit: []const u8, parent: f64) ?f64 {
         .{ .name = "cm", .px = 96.0 / 2.54 },
         .{ .name = "mm", .px = 96.0 / 25.4 },
         .{ .name = "q", .px = 96.0 / 101.6 },
-        .{ .name = "rem", .px = 16 },
-        .{ .name = "vw", .px = 0 },
     };
-    for (units) |u| if (eqlIgnoreCase(unit, u.name)) return if (u.px == 0) null else u.px;
-    if (eqlIgnoreCase(unit, "em")) return parent;
-    if (eqlIgnoreCase(unit, "ex")) return parent * 0.5;
-    if (eqlIgnoreCase(unit, "ch")) return parent * 0.5;
+    for (units) |u| if (eqlIgnoreCase(unit, u.name)) return u.px;
     return null;
 }
 
@@ -345,16 +394,58 @@ fn lengthOrNumber(word: []const u8) ?Length {
 
 /// letterSpacing / wordSpacing: a CSS length, serialized with a lowercase
 /// unit. Null when invalid.
-pub fn parseSpacing(input: []const u8, font_size: f64, out: *std.Io.Writer) ?f64 {
+pub fn parseSpacing(input: []const u8, out: *std.Io.Writer) ?Spacing {
     const word = std.mem.trim(u8, input, " \t\n\r\x0c");
     const len = lengthOrNumber(word) orelse return null;
-    if (len.unit.len == 0) return null;
-    if (std.mem.eql(u8, len.unit, "%")) return null;
-    const px = unitToPx(len.unit, font_size) orelse return null;
+    var buf: [8]u8 = undefined;
+    if (len.unit.len > buf.len) return null;
+    const unit = std.meta.stringToEnum(Spacing.Unit, std.ascii.lowerString(&buf, len.unit)) orelse return null;
     writeNumber(out, len.value) catch return null;
-    for (len.unit) |ch| out.writeByte(std.ascii.toLower(ch)) catch return null;
-    return len.value * px;
+    out.writeAll(@tagName(unit)) catch return null;
+    return .{ .value = len.value, .unit = unit };
 }
+
+/// A letterSpacing or wordSpacing, which follows the font it is used with.
+pub const Spacing = struct {
+    value: f64 = 0,
+    unit: Unit = .px,
+
+    // zig fmt: off
+    const Unit = enum {
+        px, pt, pc, in, cm, mm, q,
+        em, rem, ex, rex, ch, rch, cap, rcap, ic, ric, lh, rlh,
+        vw, vh, vi, vb, vmin, vmax,
+        svw, svh, svi, svb, svmin, svmax,
+        lvw, lvh, lvi, lvb, lvmin, lvmax,
+        dvw, dvh, dvi, dvb, dvmin, dvmax,
+        cqw, cqh, cqi, cqb, cqmin, cqmax,
+    };
+    // zig fmt: on
+
+    /// In pixels, cut to the 16.16 steps of Blink's text runs.
+    pub fn px(self: Spacing, io: std.Io, font: Font, families: []const u8) f64 {
+        if (self.value == 0) return 0;
+        const one: f64 = switch (self.unit) {
+            .px, .pt, .pc, .in, .cm, .mm, .q => unitToPx(@tagName(self.unit)).?,
+            .em, .rem, .ic, .ric => font.size,
+            .ex, .rex, .ch, .rch, .cap, .rcap => blk: {
+                var names: FamilyNames = .{};
+                names.init(families);
+                const m = font_index.match(io, .{ .families = names.slice(), .weight = font.weight, .italic = font.style == .italic }) orelse break :blk font.size / 2;
+                const units: i16 = switch (self.unit) {
+                    .ex, .rex => m.font.x_height,
+                    .cap, .rcap => m.font.cap_height,
+                    else => break :blk advanceOf(m.font, m.font.glyphIndex('0'), @floor(fontCacheSize(font.size) * 64) / 64),
+                };
+                if (units <= 0) break :blk font.size / 2;
+                break :blk @as(f64, @floatFromInt(units)) * font.size / @as(f64, @floatFromInt(m.font.units_per_em));
+            },
+            // Nothing in a canvas has a line height or a viewport.
+            else => 0,
+        };
+        return @trunc(std.math.clamp(self.value * one, -32768, 32767) * 65536) / 65536;
+    }
+};
 
 /// CSS serializes numbers with six significant digits.
 pub fn writeNumber(out: *std.Io.Writer, value: f64) !void {
@@ -390,12 +481,23 @@ const Scanner = struct {
         while (self.pos < self.text.len and isSpace(self.text[self.pos])) self.pos += 1;
     }
 
-    /// A run of characters up to whitespace, '/' or ','.
+    /// A run of characters up to whitespace, '/' or ',', or a function with
+    /// its arguments.
     fn token(self: *Scanner) ?[]const u8 {
         const start = self.pos;
         while (self.pos < self.text.len) : (self.pos += 1) {
             const ch = self.text[self.pos];
             if (isSpace(ch) or ch == '/' or ch == ',' or ch == '"' or ch == '\'') break;
+            if (ch != '(') continue;
+            var depth: usize = 0;
+            while (self.pos < self.text.len) : (self.pos += 1) {
+                if (self.text[self.pos] == '(') depth += 1;
+                if (self.text[self.pos] == ')') depth -= 1;
+                if (depth > 0) continue;
+                self.pos += 1;
+                return self.text[start..self.pos];
+            }
+            return null;
         }
         if (self.pos == start) return null;
         return self.text[start..self.pos];
@@ -428,8 +530,19 @@ pub const Glyph = struct {
     /// px per font unit.
     scale: f64,
     synthetic_italic: bool,
+    /// The size Skia's font is made at (see Run.font_size).
+    size: f32,
     /// Where the glyph's character starts in the text.
     byte: u32 = 0,
+    /// A color bitmap font the family list names: fontconfig has it without
+    /// antialiasing, and so Blink with whole-pixel advances and positions.
+    whole: bool = false,
+    /// Below the baseline (a mark's offset).
+    y: f64 = 0,
+    /// Bold requested, the face isn't: drawn thicker.
+    synthetic_bold: bool = false,
+    /// Drawn as designed, off the pixel grid.
+    unhinted: bool = false,
 };
 
 pub const Run = struct {
@@ -458,6 +571,37 @@ pub const Options = struct {
     letter_spacing: f64 = 0,
     word_spacing: f64 = 0,
     kerning: bool = true,
+    /// Whether spaces kern too. They don't where Blink shapes a word at a
+    /// time (canvas text without features that need more).
+    kern_spaces: bool = true,
+    caps: Caps = .normal,
+    /// The text's base direction.
+    rtl: bool = false,
+};
+
+/// font-variant-caps, made up out of capitals at 0.7 of the size: few fonts
+/// have any of their own.
+pub const Caps = enum {
+    normal,
+    @"small-caps",
+    @"all-small-caps",
+    @"petite-caps",
+    @"all-petite-caps",
+    unicase,
+    @"titling-caps",
+
+    /// The character drawn for `cp`, and whether it is a small one.
+    fn apply(self: Caps, cp: u21) struct { u21, bool } {
+        const small: u21 = switch (self) {
+            .normal, .@"titling-caps" => return .{ cp, false },
+            else => if (cp == 0xDF) 'S' else upperCodepoint(cp),
+        };
+        return switch (self) {
+            .unicase => .{ cp, small == cp },
+            .@"small-caps", .@"petite-caps" => .{ small, small != cp },
+            else => .{ small, true },
+        };
+    }
 };
 
 /// A serialized family list split into the names font_index takes.
@@ -564,6 +708,8 @@ pub fn layout(allocator: Allocator, io: std.Io, text: []const u8, font: Font, fa
     // FreeType takes that in 26.6 fixed point (Skia truncates to it).
     const keyed = fontCacheSize(font.size);
     const size = @floor(keyed * 64) / 64;
+    const keyed_small = @round(@as(f32, @floatCast(font.size)) * @as(f32, 0.7));
+    const size_small = @floor(keyed_small * 64) / 64;
     const pf = primary.font;
     const asc: f64 = @floatFromInt(ascenderOf(pf));
     const desc: f64 = @floatFromInt(-descenderOf(pf));
@@ -583,135 +729,224 @@ pub fn layout(allocator: Allocator, io: std.Io, text: []const u8, font: Font, fa
 
     // Exact: the advances are 16.16 (Blink sums them so, as
     // TextRunLayoutUnits, and makes the total a float).
-    var pen: f64 = 0;
-    var prev: ?struct { font: *const truetype.Font, id: u16 } = null;
-    var joins_cluster = false;
-    var pending_flag = false;
-    // A color font's cluster: its glyphs, for the font's ligature.
-    var cluster: [16]u16 = undefined;
-    var cluster_len: usize = 0;
-    var others: [8]font_index.Match = undefined;
-    var others_len: usize = 0;
-    var others_ready = false;
-    var utf8 = std.unicode.Utf8View.initUnchecked(text).iterator();
-    while (true) {
-        const byte = utf8.i;
-        const cp_ = utf8.nextCodepoint() orelse break;
-        // The spec replaces ASCII whitespace with spaces.
-        const cp: u21 = switch (cp_) {
-            '\t', '\n', 0x0c, '\r' => ' ',
-            else => cp_,
-        };
-        // Variation selectors and joiners take no room of their own.
-        if (isIgnorable(cp)) {
-            if (cp == 0x200D) joins_cluster = true;
-            continue;
-        }
-        var m = primary;
-        var id = primary.font.glyphIndex(cp);
-        // U+FE0F after a character asks for its emoji presentation.
-        if (std.mem.startsWith(u8, utf8.bytes[utf8.i..], "\u{FE0F}")) {
-            if (font_index.match(io, .{ .families = &.{"emoji"}, .weight = 400, .italic = false })) |emoji| {
-                if (emoji.font.hasColorGlyphs()) {
-                    const eid = emoji.font.glyphIndex(cp);
-                    if (eid != 0) {
-                        m = emoji;
-                        id = eid;
-                    }
-                }
-            }
-        }
-        // A cluster: emoji joined by U+200D, a flag's second regional
-        // indicator or a skin tone is one glyph of the color font (its
-        // ligature), which takes no more room.
-        if (prev) |p| {
-            if (p.font.hasColorGlyphs() and p.font.glyphIndex(cp) != 0 and (joins_cluster or (isRegionalIndicator(cp) and pending_flag) or isSkinTone(cp))) {
-                if (cluster_len > 0 and cluster_len + 2 <= cluster.len) {
-                    const zwj = p.font.glyphIndex(0x200D);
-                    if (joins_cluster and zwj != 0) {
-                        cluster[cluster_len] = zwj;
-                        cluster_len += 1;
-                    }
-                    cluster[cluster_len] = p.font.glyphIndex(cp);
-                    cluster_len += 1;
-                }
-                joins_cluster = false;
-                pending_flag = false;
-                continue;
-            }
-        }
-        joins_cluster = false;
-        pending_flag = isRegionalIndicator(cp) and !pending_flag;
-        // The list's other families before the system's fallback, as
-        // Chrome does.
-        if (id == 0 and cp > 0x20) {
-            if (!others_ready) {
-                others_ready = true;
-                const none = font_index.match(io, .{ .families = &.{"\"lp no such family\""}, .weight = font.weight, .italic = italic });
-                for (names[0..count]) |name| {
-                    const om = font_index.match(io, .{ .families = &.{name}, .weight = font.weight, .italic = italic }) orelse continue;
-                    if (om.font == primary.font) continue;
-                    if (none) |n| {
-                        // An unknown family resolves to the default font.
-                        if (om.font == n.font and name.len > 0 and name[0] == '"') continue;
-                    }
-                    if (others_len == others.len) break;
-                    others[others_len] = om;
-                    others_len += 1;
-                }
-            }
-            for (others[0..others_len]) |om| {
-                const oid = om.font.glyphIndex(cp);
-                if (oid != 0) {
-                    m = om;
-                    id = oid;
-                    break;
-                }
-            }
-        }
-        if (id == 0 and cp > 0x20) {
-            if (font_index.fallbackFor(io, cp, font.weight, italic)) |fb| {
-                const fid = fb.font.glyphIndex(cp);
-                if (fid != 0) {
-                    m = fb;
-                    id = fid;
-                }
-            }
-        }
-        pen = applyLigature(&run, cluster[0..cluster_len], pen, size, keyed);
-        cluster_len = 0;
-        if (m.font.hasColorGlyphs()) {
-            cluster[0] = id;
-            cluster_len = 1;
-        }
-        const f = m.font;
-        const glyph_size = sizeFor(f, size, keyed);
-        const scale = glyph_size / @as(f64, @floatFromInt(f.units_per_em));
-        if (opts.kerning) {
-            if (prev) |p| {
-                if (p.font == f) {
-                    const kern = harfBuzzScale(f.kerning(p.id, id), keyed, f.units_per_em);
-                    pen += kern;
-                }
-            }
-        }
-        try run.glyphs.append(allocator, .{
-            .font = f,
-            .id = id,
-            .x = pen,
-            .scale = scale,
-            .synthetic_italic = m.synthetic_italic,
-            .byte = @intCast(byte),
-        });
-        pen += advanceOf(f, id, glyph_size);
-        pen += opts.letter_spacing;
-        if (cp == ' ') pen += opts.word_spacing;
-        prev = .{ .font = f, .id = id };
-    }
-    pen = applyLigature(&run, cluster[0..cluster_len], pen, size, keyed);
+    var layouter: Layouter = .{
+        .allocator = allocator,
+        .io = io,
+        .fonts = .{ .io = io, .names = names[0..count], .weight = font.weight, .italic = italic, .primary = primary },
+        .run = &run,
+        .opts = opts,
+        .text = text,
+        .size = size,
+        .size_small = size_small,
+        .keyed = keyed,
+        .keyed_small = keyed_small,
+    };
+    const pen = if (!opts.rtl and text_script.isSimple(text)) try layouter.simple(0, text.len, 0) else try layouter.mixed();
     run.width = @as(f32, @floatCast(pen));
     return run;
 }
+
+const Layouter = struct {
+    allocator: Allocator,
+    io: std.Io,
+    fonts: ListFonts,
+    run: *Run,
+    opts: Options,
+    text: []const u8,
+    size: f64,
+    size_small: f64,
+    keyed: f64,
+    keyed_small: f64,
+
+    /// Text with scripts that need shaping, or in both directions: its
+    /// pieces, in the order they show.
+    fn mixed(self: *Layouter) !f64 {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        var pen: f64 = 0;
+        for (try text_script.pieces(arena.allocator(), self.text, self.opts.rtl)) |piece| {
+            pen = if (piece.shaped)
+                try self.shaped(arena.allocator(), piece.start, piece.end, piece.isRtl(), pen)
+            else
+                try self.simple(piece.start, piece.end, pen);
+        }
+        return pen;
+    }
+
+    /// Whether fontconfig's files turn hinting off for a font the list names
+    /// (20-unhint-small-dejavu-*.conf, 25-wqy-zenhei.conf). Blink doesn't ask
+    /// about one it falls back to.
+    fn unhinted(self: *Layouter, m: font_index.Match, size: f64) bool {
+        const off = if (std.mem.startsWith(u8, m.family, "DejaVu ")) size < 7.5 else std.mem.eql(u8, m.family, "WenQuanYi Zen Hei");
+        return off and self.fonts.has(m.font);
+    }
+
+    /// A piece through HarfBuzz, a font at a time.
+    fn shaped(self: *Layouter, scratch: Allocator, start: usize, end: usize, rtl: bool, pen_: f64) !f64 {
+        const Part = struct { m: font_index.Match, start: usize, end: usize };
+        var parts: std.ArrayList(Part) = .empty;
+        var i = start;
+        while (i < end) {
+            const n = std.unicode.utf8ByteSequenceLength(self.text[i]) catch 1;
+            const cp = std.unicode.utf8Decode(self.text[i..@min(i + n, end)]) catch 0xFFFD;
+            const last = if (parts.items.len > 0) &parts.items[parts.items.len - 1] else null;
+            // What a font has of a cluster, joiners included, stays with it.
+            const stays = if (last) |l| isIgnorable(cp) or (text_script.isMark(cp) and l.m.font.glyphIndex(cp) != 0) else false;
+            const m, _ = if (stays) .{ last.?.m, 0 } else self.fonts.select(cp);
+            if (last) |l| {
+                if (l.m.font == m.font) {
+                    l.end = i + n;
+                    i += n;
+                    continue;
+                }
+            }
+            try parts.append(scratch, .{ .m = m, .start = i, .end = i + n });
+            i += n;
+        }
+        if (rtl) std.mem.reverse(Part, parts.items);
+        var pen = pen_;
+        for (parts.items) |part| {
+            const face = part.m.font.hinted orelse {
+                pen = try self.simple(part.start, part.end, pen);
+                continue;
+            };
+            const glyphs = try hint.shape(scratch, face, self.text[part.start..part.end], @floatCast(self.keyed), .{
+                .rtl = rtl,
+                .kerning = self.opts.kerning,
+                .ligatures = self.opts.letter_spacing == 0,
+            });
+            const scale = self.size / @as(f64, @floatFromInt(part.m.font.units_per_em));
+            for (glyphs, 0..) |g, at| {
+                const byte = part.start + g.cluster;
+                if (std.math.cast(u16, g.id)) |id| try self.run.glyphs.append(self.allocator, .{
+                    .font = part.m.font,
+                    .id = id,
+                    .x = pen + @as(f64, @floatFromInt(g.x)) / 65536,
+                    .y = -@as(f64, @floatFromInt(g.y)) / 65536,
+                    .scale = scale,
+                    .synthetic_italic = part.m.synthetic_italic,
+                    .synthetic_bold = part.m.synthetic_bold,
+                    .size = @floatCast(self.keyed),
+                    .byte = @intCast(byte),
+                    .unhinted = self.unhinted(part.m, self.keyed),
+                });
+                pen += @as(f64, @floatFromInt(g.advance)) / 65536;
+                // Spacing goes after a cluster.
+                if (at + 1 == glyphs.len or glyphs[at + 1].cluster != g.cluster) {
+                    const cp = std.unicode.utf8Decode(self.text[byte..][0 .. std.unicode.utf8ByteSequenceLength(self.text[byte]) catch 1]) catch 0;
+                    if (!text_script.isCursive(cp)) pen += self.opts.letter_spacing;
+                    if (self.text[byte] == ' ') pen += self.opts.word_spacing;
+                }
+            }
+        }
+        return pen;
+    }
+
+    /// A piece a character at a time, left to right.
+    fn simple(self: *Layouter, start: usize, end: usize, pen_: f64) !f64 {
+        const run = self.run;
+        const size = self.size;
+        const keyed = self.keyed;
+        const opts = self.opts;
+        var pen = pen_;
+        var prev: ?struct { font: *const truetype.Font, id: u16, cp: u21, small: bool } = null;
+        var joins_cluster = false;
+        var pending_flag = false;
+        // A color font's cluster: its glyphs, for the font's ligature.
+        var cluster: [16]u16 = undefined;
+        var cluster_len: usize = 0;
+        var utf8 = std.unicode.Utf8View.initUnchecked(self.text[start..end]).iterator();
+        var second_s = false;
+        while (true) {
+            const byte = start + utf8.i;
+            const cp_ = if (second_s) 0xDF else utf8.nextCodepoint() orelse break;
+            // The spec replaces ASCII whitespace with spaces.
+            const cp: u21, const small = opts.caps.apply(switch (cp_) {
+                '\t', '\n', 0x0c, '\r' => ' ',
+                else => cp_,
+            });
+            // A capital ß is SS.
+            second_s = small and cp_ == 0xDF and !second_s;
+            // Variation selectors and joiners take no room of their own.
+            if (isIgnorable(cp)) {
+                if (cp == 0x200D) joins_cluster = true;
+                continue;
+            }
+            var m, var id = self.fonts.select(cp);
+            // U+FE0F after a character asks for its emoji presentation.
+            if (std.mem.startsWith(u8, utf8.bytes[utf8.i..], "\u{FE0F}")) {
+                if (font_index.match(self.io, .{ .families = &.{"emoji"}, .weight = 400, .italic = false })) |emoji| {
+                    if (emoji.font.hasColorGlyphs()) {
+                        const eid = emoji.font.glyphIndex(cp);
+                        if (eid != 0) {
+                            m = emoji;
+                            m.synthetic_italic = self.fonts.italic;
+                            id = eid;
+                        }
+                    }
+                }
+            }
+            // A cluster: emoji joined by U+200D, a flag's second regional
+            // indicator or a skin tone is one glyph of the color font (its
+            // ligature), which takes no more room.
+            if (prev) |p| {
+                if (p.font.hasColorGlyphs() and p.font.glyphIndex(cp) != 0 and (joins_cluster or (isRegionalIndicator(cp) and pending_flag) or isSkinTone(cp))) {
+                    if (cluster_len > 0 and cluster_len + 2 <= cluster.len) {
+                        const zwj = p.font.glyphIndex(0x200D);
+                        if (joins_cluster and zwj != 0) {
+                            cluster[cluster_len] = zwj;
+                            cluster_len += 1;
+                        }
+                        cluster[cluster_len] = p.font.glyphIndex(cp);
+                        cluster_len += 1;
+                    }
+                    joins_cluster = false;
+                    pending_flag = false;
+                    continue;
+                }
+            }
+            joins_cluster = false;
+            pending_flag = isRegionalIndicator(cp) and !pending_flag;
+            pen = applyLigature(run, cluster[0..cluster_len], pen, size, keyed);
+            cluster_len = 0;
+            const whole = isBitmapOnly(m.font) and self.fonts.has(m.font);
+            if (m.font.hasColorGlyphs()) {
+                cluster[0] = id;
+                cluster_len = 1;
+            }
+            const f = m.font;
+            const own_keyed = if (small) self.keyed_small else keyed;
+            const glyph_size = sizeFor(f, if (small) self.size_small else size, own_keyed);
+            const scale = glyph_size / @as(f64, @floatFromInt(f.units_per_em));
+            if (opts.kerning) {
+                if (prev) |p| {
+                    if (p.font == f and p.small == small and (opts.kern_spaces or (cp != ' ' and p.cp != ' '))) {
+                        const kern = harfBuzzScale(f.kerning(p.id, id), own_keyed, f.units_per_em);
+                        pen += kern;
+                    }
+                }
+            }
+            try run.glyphs.append(self.allocator, .{
+                .font = f,
+                .id = id,
+                .x = pen,
+                .scale = scale,
+                .synthetic_italic = m.synthetic_italic,
+                .synthetic_bold = m.synthetic_bold,
+                .size = @floatCast(own_keyed),
+                .byte = @intCast(byte),
+                .whole = whole,
+                .unhinted = self.unhinted(m, own_keyed),
+            });
+            pen += glyphAdvance(f, id, glyph_size, whole);
+            pen += opts.letter_spacing;
+            if (cp == ' ') pen += opts.word_spacing;
+            prev = .{ .font = f, .id = id, .cp = cp, .small = small };
+        }
+        pen = applyLigature(run, cluster[0..cluster_len], pen, size, keyed);
+        return pen;
+    }
+};
 
 /// The last glyph of `run` as its cluster's ligature, when the font has
 /// one (a flag, a ZWJ sequence, a skin tone): the pen moves by the
@@ -721,10 +956,83 @@ fn applyLigature(run: *Run, cluster: []const u16, pen: f64, size: f64, keyed: f6
     const g = &run.glyphs.items[run.glyphs.items.len - 1];
     const lig = g.font.ligature(cluster) orelse return pen;
     const glyph_size = sizeFor(g.font, size, keyed);
-    const before = advanceOf(g.font, g.id, glyph_size);
+    const before = glyphAdvance(g.font, g.id, glyph_size, g.whole);
     g.id = lig.glyph;
-    return pen + advanceOf(g.font, g.id, glyph_size) - before;
+    return pen + glyphAdvance(g.font, g.id, glyph_size, g.whole) - before;
 }
+
+fn glyphAdvance(f: *const truetype.Font, id: u16, size: f64, whole: bool) f64 {
+    const advance = advanceOf(f, id, size);
+    return if (whole) @round(advance) else advance;
+}
+
+/// The fonts of a family list, past the first.
+const ListFonts = struct {
+    io: std.Io,
+    names: []const []const u8,
+    weight: u16,
+    italic: bool,
+    primary: font_index.Match,
+    matches: [9]font_index.Match = undefined,
+    len: usize = 0,
+    ready: bool = false,
+
+    /// They end with the standard font.
+    fn others(self: *ListFonts) []const font_index.Match {
+        if (!self.ready) {
+            self.ready = true;
+            const standard = font_index.match(self.io, .{ .families = &.{"\"lp no such family\""}, .weight = self.weight, .italic = self.italic });
+            for (self.names) |name| {
+                const m = font_index.match(self.io, .{ .families = &.{name}, .weight = self.weight, .italic = self.italic }) orelse continue;
+                if (m.font == self.primary.font) continue;
+                if (standard) |s| {
+                    // An unknown family resolves to the default font.
+                    if (m.font == s.font and name.len > 0 and name[0] == '"') continue;
+                }
+                if (self.len == self.matches.len - 1) break;
+                self.matches[self.len] = m;
+                self.len += 1;
+            }
+            if (standard) |s| {
+                self.matches[self.len] = s;
+                self.len += 1;
+            }
+        }
+        return self.matches[0..self.len];
+    }
+
+    /// The font that draws `cp` and its glyph there: the list's first that
+    /// has it, then the system's fallback.
+    fn select(self: *ListFonts, cp: u21) struct { font_index.Match, u16 } {
+        const id = self.primary.font.glyphIndex(cp);
+        if (id != 0 or cp <= 0x20) return .{ self.primary, id };
+        for (self.others()) |m| {
+            const other = m.font.glyphIndex(cp);
+            if (other != 0) return .{ m, other };
+        }
+        // The first family's regular face, made bold or slanted
+        // (FontCache::FallbackOnStandardFontStyle).
+        if (self.names.len > 0 and (self.weight >= 600 or self.italic)) {
+            if (font_index.regularFor(self.io, self.names[0], cp, self.weight, self.italic)) |m| {
+                return .{ m, m.font.glyphIndex(cp) };
+            }
+        }
+        if (font_index.fallbackFor(self.io, cp, self.weight, self.italic)) |m| {
+            const other = m.font.glyphIndex(cp);
+            if (other != 0) return .{ m, other };
+        }
+        return .{ self.primary, 0 };
+    }
+
+    /// Whether the list has `font`, rather than the system's fallback.
+    fn has(self: *ListFonts, font: *const truetype.Font) bool {
+        if (font == self.primary.font) return true;
+        for (self.others()) |m| {
+            if (m.font == font) return true;
+        }
+        return false;
+    }
+};
 
 /// A canvas font's ascent and descent, as Blink's
 /// FontMetrics::AscentDescentWithHacks makes them with subpixel ascent and
@@ -807,7 +1115,9 @@ fn descenderOf(f: *const truetype.Font) i32 {
 
 fn isIgnorable(cp: u21) bool {
     return switch (cp) {
-        0x200B...0x200D, 0xFE00...0xFE0F, 0xE0100...0xE01EF => true,
+        0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0xFE00...0xFE0F, 0xE0100...0xE01EF => true,
+        // As Blink has them (Character::TreatAsZeroWidthSpace).
+        0x00...0x08, 0x0B, 0x0E...0x1F, 0x7F...0x9F, 0xAD, 0xFEFF, 0xFFFC => true,
         else => false,
     };
 }
@@ -905,13 +1215,16 @@ pub fn inkBounds(run: *const Run) Bounds {
         }
         if (g.font.hinted) |face| hinted: {
             const size: f32 = @floatCast(g.scale * @as(f64, @floatFromInt(g.font.units_per_em)));
-            const box = hint.glyphBox(face, size, if (g.synthetic_italic) -italic_skew else 0, g.id) orelse break :hinted;
+            var box = hint.glyphBox(face, size, if (g.synthetic_italic) -italic_skew else 0, !g.unhinted, g.id) orelse break :hinted;
             if (box.isEmpty()) continue;
+            if (g.synthetic_bold) {
+                if (boldBox(g, size)) |bold| box = bold;
+            }
             any = true;
             b.left = @min(b.left, g.x + box.left);
             b.right = @max(b.right, g.x + box.right);
-            b.ascent = @max(b.ascent, -box.top);
-            b.descent = @max(b.descent, box.bottom);
+            b.ascent = @max(b.ascent, -box.top - g.y);
+            b.descent = @max(b.descent, box.bottom + g.y);
             continue;
         }
         const box = g.font.glyphBox(g.id) orelse continue;
@@ -937,6 +1250,14 @@ pub fn inkBounds(run: *const Run) Bounds {
     return b;
 }
 
+/// The box of a glyph Skia makes bold itself: its thickened outline's.
+fn boldBox(g: Glyph, size: f32) ?hint.Box {
+    var strike = glyph_mask.Strike.init(.{}, size, if (g.synthetic_italic) -italic_skew else 0) orelse return null;
+    if (g.unhinted) strike.hinted = false;
+    const r = (glyph_mask.boundsOf(std.heap.smp_allocator, &strike, g.font.hinted.?, g.id, glyph_mask.boldFrame(null, size)) catch return null) orelse return null;
+    return .{ .left = @floor(r.left), .top = @floor(r.top), .right = @ceil(r.right), .bottom = @ceil(r.bottom) };
+}
+
 /// Skia's fake italic: x skewed by a quarter of y.
 const italic_skew = 0.25;
 
@@ -946,7 +1267,7 @@ pub fn appendOutlines(run: *const Run, allocator: Allocator, path: *Path, t: Tra
     for (run.glyphs.items) |g| {
         if (!g.font.has_glyf) continue;
         // Font units (y up) to the run's space, then through t.
-        var glyph_t: Transform = .{ .a = g.scale * x_scale, .b = 0, .c = 0, .d = -g.scale, .e = g.x * x_scale, .f = 0 };
+        var glyph_t: Transform = .{ .a = g.scale * x_scale, .b = 0, .c = 0, .d = -g.scale, .e = g.x * x_scale, .f = g.y };
         if (g.synthetic_italic) glyph_t.c = g.scale * italic_skew * x_scale;
         var sink: OutlineSink = .{ .allocator = allocator, .path = path, .t = t.multiply(glyph_t) };
         g.font.outline(g.id, &sink) catch |err| switch (err) {
@@ -984,7 +1305,7 @@ const testing = std.testing;
 fn expectFont(expected: ?[]const u8, input: []const u8) !void {
     var buf: [256]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    const parsed = parseFont(input, 10, &w);
+    const parsed = parseFont(input, 10, .{ 1920, 1080 }, &w);
     if (expected) |e| {
         try testing.expect(parsed != null);
         try testing.expectEqualStrings(e, w.buffered());
@@ -999,7 +1320,8 @@ test "canvas.text: font serialization" {
     try expectFont("20px Arial", "20px/1.5 Arial");
     try expectFont("bold 10px Arial", "700 10px Arial");
     try expectFont("10px \"Times New Roman\", serif", "10px \"Times New Roman\", serif");
-    try expectFont("small-caps 10px serif", "small-caps 10px serif");
+    // The getter puts small-caps back, from the state.
+    try expectFont("10px serif", "small-caps 10px serif");
     try expectFont("100 10px a", "100 10px a");
     try expectFont("italic 10px a", "oblique 10px a");
     try expectFont("10px a", "condensed 10px a");
@@ -1021,6 +1343,14 @@ test "canvas.text: font serialization" {
     try expectFont("0px x", "0px x");
     try expectFont(null, "-1px x");
     try expectFont("10px quoted", "10px 'quoted'");
+    try expectFont("16px Arial", "caption");
+    try expectFont("20px Arial", "calc(10px + 1em)/2 Arial");
+    try expectFont("6px a", "calc(50% + 1px) a");
+    try expectFont("500 9px a", "calc(400 + 100) calc((1px + 2px) * 3)a");
+    try expectFont("0px a", "calc(10px - 20px) a");
+    try expectFont(null, "calc(1px+2px) a");
+    try expectFont(null, "calc(10) a");
+    try expectFont("19.2px a", "1vw a");
     try expectFont("27.77px aanotafontaa", "27.77px aanotafontaa");
 }
 
@@ -1035,10 +1365,12 @@ test "canvas.text: families" {
 test "canvas.text: spacing" {
     var buf: [32]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try testing.expectEqual(1.5, parseSpacing("1.5PX", 10, &w).?);
+    const spacing = parseSpacing("1.5PX", &w).?;
+    try testing.expectEqual(1.5, spacing.value);
+    try testing.expectEqual(.px, spacing.unit);
     try testing.expectEqualStrings("1.5px", w.buffered());
-    try testing.expectEqual(null, parseSpacing("0", 10, &w));
-    try testing.expectEqual(null, parseSpacing("normal", 10, &w));
+    try testing.expectEqual(null, parseSpacing("0", &w));
+    try testing.expectEqual(null, parseSpacing("normal", &w));
 }
 
 test "canvas.text: Chrome's advance and kerning rounding" {

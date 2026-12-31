@@ -39,8 +39,8 @@ const C = impl.Common(WebGLRenderingContext, 1);
 
 /// getContext's options (WebGLContextAttributes), before first use.
 pub const setAttributes = C.setAttributes;
-/// The drawing buffer as top-down, unpremultiplied RGBA8.
-pub const drawingBuffer = C.drawingBuffer;
+/// What the canvas shows, for whoever draws or encodes it.
+pub const bitmap = C.bitmap;
 
 pub const JsApi = gen.WebGLRenderingContextApi(WebGLRenderingContext, C);
 

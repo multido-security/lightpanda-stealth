@@ -24,6 +24,7 @@
 const std = @import("std");
 
 const geom = @import("geom.zig");
+const skgeom = @import("skgeom.zig");
 
 const BlinkPath = @import("blink_path.zig");
 
@@ -145,7 +146,7 @@ pub fn close(self: *Path, allocator: Allocator) !void {
 /// Appends `other` with its points mapped through `t` (Path2D.addPath, and
 /// a Path2D drawn under the current transform).
 pub fn append(self: *Path, allocator: Allocator, other: *const Path, t: Transform) !void {
-    self.sk.markInexact();
+    try self.sk.addPath(allocator, &other.sk, .{ .a = t.a, .b = t.b, .c = t.c, .d = t.d, .e = t.e, .f = t.f });
     try self.verbs.ensureUnusedCapacity(allocator, other.verbs.items.len);
     try self.points.ensureUnusedCapacity(allocator, other.points.items.len);
     self.verbs.appendSliceAssumeCapacity(other.verbs.items);
@@ -728,7 +729,7 @@ fn segmentCount(err: f64, tolerance: f64) usize {
 /// Parses SVG path data into `self` (the Path2D(string) constructor). Per
 /// SVG's error handling, everything up to the first error is kept.
 pub fn parseSvg(self: *Path, allocator: Allocator, data: []const u8) !void {
-    self.sk.markInexact();
+    const sk = &self.sk;
     var s: SvgScanner = .{ .data = data };
     var command: u8 = 0;
     var last_control: ?Point = null;
@@ -760,55 +761,63 @@ pub fn parseSvg(self: *Path, allocator: Allocator, data: []const u8) !void {
         var next_quad: ?Point = null;
         switch (std.ascii.toUpper(command)) {
             'M' => {
-                const p = (s.point() orelse return).add(base);
+                const p = (s.point() orelse return).add(base).round32();
                 try self.moveTo(allocator, p);
+                try sk.moveTo(allocator, p.x, p.y);
                 current = p;
                 subpath_start = p;
             },
             'L' => {
-                const p = (s.point() orelse return).add(base);
+                const p = (s.point() orelse return).add(base).round32();
                 try self.lineTo(allocator, p);
+                try sk.lineTo(allocator, p.x, p.y);
                 current = p;
             },
             'H' => {
                 const x = s.number() orelse return;
-                const p: Point = .{ .x = x + base.x, .y = current.y };
+                const p: Point = .{ .x = @as(f32, @floatCast(x + base.x)), .y = current.y };
                 try self.lineTo(allocator, p);
+                try sk.lineTo(allocator, p.x, p.y);
                 current = p;
             },
             'V' => {
                 const y = s.number() orelse return;
-                const p: Point = .{ .x = current.x, .y = y + base.y };
+                const p: Point = .{ .x = current.x, .y = @as(f32, @floatCast(y + base.y)) };
                 try self.lineTo(allocator, p);
+                try sk.lineTo(allocator, p.x, p.y);
                 current = p;
             },
             'C' => {
-                const c1 = (s.point() orelse return).add(base);
-                const c2 = (s.point() orelse return).add(base);
-                const p = (s.point() orelse return).add(base);
+                const c1 = (s.point() orelse return).add(base).round32();
+                const c2 = (s.point() orelse return).add(base).round32();
+                const p = (s.point() orelse return).add(base).round32();
                 try self.cubicTo(allocator, c1, c2, p);
+                try sk.cubicTo(allocator, c1.x, c1.y, c2.x, c2.y, p.x, p.y);
                 next_control = c2;
                 current = p;
             },
             'S' => {
-                const c2 = (s.point() orelse return).add(base);
-                const p = (s.point() orelse return).add(base);
-                const c1 = if (last_control) |lc| current.scale(2).sub(lc) else current;
+                const c2 = (s.point() orelse return).add(base).round32();
+                const p = (s.point() orelse return).add(base).round32();
+                const c1 = if (last_control) |lc| current.scale(2).sub(lc).round32() else current;
                 try self.cubicTo(allocator, c1, c2, p);
+                try sk.cubicTo(allocator, c1.x, c1.y, c2.x, c2.y, p.x, p.y);
                 next_control = c2;
                 current = p;
             },
             'Q' => {
-                const c1 = (s.point() orelse return).add(base);
-                const p = (s.point() orelse return).add(base);
+                const c1 = (s.point() orelse return).add(base).round32();
+                const p = (s.point() orelse return).add(base).round32();
                 try self.quadTo(allocator, c1, p);
+                try sk.quadTo(allocator, c1.x, c1.y, p.x, p.y);
                 next_quad = c1;
                 current = p;
             },
             'T' => {
-                const p = (s.point() orelse return).add(base);
-                const c1 = if (last_quad) |lq| current.scale(2).sub(lq) else current;
+                const p = (s.point() orelse return).add(base).round32();
+                const c1 = if (last_quad) |lq| current.scale(2).sub(lq).round32() else current;
                 try self.quadTo(allocator, c1, p);
+                try sk.quadTo(allocator, c1.x, c1.y, p.x, p.y);
                 next_quad = c1;
                 current = p;
             },
@@ -818,12 +827,14 @@ pub fn parseSvg(self: *Path, allocator: Allocator, data: []const u8) !void {
                 const angle = s.number() orelse return;
                 const large = s.flag() orelse return;
                 const sweep = s.flag() orelse return;
-                const p = (s.point() orelse return).add(base);
+                const p = (s.point() orelse return).add(base).round32();
                 try self.svgArc(allocator, identity, current, rx, ry, angle, large, sweep, p);
+                try sk.svgArcTo(allocator, rx, ry, angle, large, sweep, p.x, p.y);
                 current = p;
             },
             'Z' => {
                 try self.close(allocator);
+                try sk.closePath(allocator);
                 current = subpath_start;
             },
             else => return,

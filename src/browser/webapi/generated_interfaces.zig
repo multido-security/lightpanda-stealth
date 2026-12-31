@@ -151,7 +151,6 @@ pub fn registerTypes() []const type {
         InterestEvent,
         InteractionContentfulPaint,
         InputDeviceInfo,
-        ImageBitmapRenderingContext,
         IIRFilterNode,
         HTMLSelectedContentElement,
         HTMLMenuElement,
@@ -236,7 +235,6 @@ pub fn registerTypes() []const type {
         GPUBindGroup,
         GPUBindGroupLayout,
         GPUBuffer,
-        GPUCanvasContext,
         GPUCommandBuffer,
         GPUCommandEncoder,
         GPUCompilationInfo,
@@ -4178,22 +4176,6 @@ pub const InputDeviceInfo = struct {
     };
 };
 
-pub const ImageBitmapRenderingContext = struct {
-    _: u8 = 0,
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(ImageBitmapRenderingContext);
-
-        pub const Meta = struct {
-            pub const name = "ImageBitmapRenderingContext";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-
-        pub const canvas = bridge.stubAccessor(.{});
-        pub const transferFromImageBitmap = bridge.stubFunction(1, .{});
-    };
-};
-
 pub const IIRFilterNode = struct {
     _proto: *AudioNode,
 
@@ -6005,25 +5987,6 @@ pub const GPUBuffer = struct {
         pub const getMappedRange = bridge.stubFunction(0, .{});
         pub const mapAsync = bridge.stubFunction(1, .{});
         pub const unmap = bridge.stubFunction(0, .{});
-    };
-};
-
-pub const GPUCanvasContext = struct {
-    _: u8 = 0,
-
-    pub const JsApi = struct {
-        pub const bridge = js.Bridge(GPUCanvasContext);
-
-        pub const Meta = struct {
-            pub const name = "GPUCanvasContext";
-            pub var class_id: bridge.ClassId = undefined;
-        };
-
-        pub const canvas = bridge.stubAccessor(.{});
-        pub const configure = bridge.stubFunction(1, .{});
-        pub const getConfiguration = bridge.stubFunction(0, .{});
-        pub const getCurrentTexture = bridge.stubFunction(0, .{});
-        pub const unconfigure = bridge.stubFunction(0, .{});
     };
 };
 

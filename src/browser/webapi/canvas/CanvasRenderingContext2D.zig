@@ -171,6 +171,14 @@ test "WebApi: canvas drawing" {
     try testing.htmlRunner("canvas/drawing.html", .{});
 }
 
+test "WebApi: canvas pixels match Chrome" {
+    try testing.htmlRunner("canvas/chrome_pixels.html", .{});
+}
+
+test "WebApi: canvas SVG images" {
+    try testing.htmlRunner("canvas/svg_image.html", .{ .load_resources = .{ .image = true } });
+}
+
 test "WebApi: canvas text" {
     try testing.htmlRunner("canvas/text.html", .{});
 }

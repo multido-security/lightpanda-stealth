@@ -27,6 +27,7 @@ const log = lp.log;
 const PageStatus = @This();
 
 pub const Unsupported = enum {
+    // Rendered now, so it stays 0: clients of LP.getPageStatus read the key.
     webgl,
     canvas2d,
 };
